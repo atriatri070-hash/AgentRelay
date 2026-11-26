@@ -294,6 +294,8 @@ export const App: React.FC = () => {
             <AgentManager
               agents={store.agents}
               roles={store.roles}
+              workspacePath={store.workspace?.currentPath}
+              standbyWorkers={store.standbyWorkers}
               onUpdateAgent={store.updateAgent}
               onCreateAgent={store.createAgent}
               onDeleteAgent={store.deleteAgent}

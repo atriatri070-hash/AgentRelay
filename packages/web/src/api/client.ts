@@ -1,6 +1,7 @@
 import type {
   AgentConfig,
   AgentModelDiscoveryResponse,
+  AntigravityStandbyResult,
   CreateRunRequest,
   DirectMessage,
   DoctorReport,
@@ -165,6 +166,11 @@ export const apiClient = {
   deleteAgent: (id: string) =>
     request<{ ok?: boolean }>(`/api/agents/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+  prepareAntigravityStandby: (workspacePath: string, modelTag?: string, confirmWorkspace = false) =>
+    request<AntigravityStandbyResult>('/api/agents/antigravity/desktop-standby', {
+      method: 'POST',
+      body: JSON.stringify({ workspacePath, modelTag, confirmWorkspace }),
     }),
   discoverAgentModels: (
     id: string,

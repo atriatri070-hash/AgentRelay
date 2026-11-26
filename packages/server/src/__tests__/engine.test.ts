@@ -1845,6 +1845,57 @@ describe('可视化流水线编辑器 customSteps 与模板删除', () => {
   });
 });
 
+describe('Antigravity 桌面待命启动', () => {
+  it('验证控制台会话、工作区和模型标签，优先复用已登记的桌面端', async (t) => {
+    const workspace = createTempDir('agent-relay-standby-launch-ws-');
+    const otherWorkspace = createTempDir('agent-relay-standby-launch-other-');
+    const dataDir = createTempDir('agent-relay-standby-launch-data-');
+    const instance = createServerApp({ repoRoot: workspace, dataDir });
+    t.after(() => instance.close());
+    await new Promise<void>((resolve) => instance.server.listen(0, '127.0.0.1', resolve));
+    const address = instance.server.address();
+    assert.ok(address && typeof address === 'object');
+    const baseUrl = 'http://127.0.0.1:' + address.port;
+    const route = baseUrl + '/api/agents/antigravity/desktop-standby';
+
+    assert.equal((await fetch(route, { method: 'POST' })).status, 401);
+    const session = await fetch(baseUrl + '/api/session', {
+      method: 'POST',
+      headers: { 'Sec-Fetch-Site': 'same-origin', 'X-AgentRelay-Session': '1', Origin: baseUrl },
+    });
+    const cookie = session.headers.get('set-cookie')?.split(';')[0];
+    assert.ok(cookie);
+    const prepare = (body: object) => fetch(route, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify(body),
+    });
+    assert.equal((await prepare({ workspacePath: otherWorkspace })).status, 403);
+    assert.equal((await prepare({ workspacePath: workspace, modelTag: 'bad tag' })).status, 400);
+
+    instance.store.updateAgent('antigravity', { enabled: false });
+    assert.equal((await prepare({ workspacePath: workspace })).status, 409);
+    instance.store.updateAgent('antigravity', { enabled: true, mode: 'real', driver: 'standby-bridge' });
+
+    const registeredWorkspace = fs.realpathSync.native(workspace);
+    const stopWorker = new AbortController();
+    const waiting = instance.registry.standby.wait({
+      workerId: 'desktop-standby-launch-test',
+      agentId: 'antigravity',
+      workspacePath: registeredWorkspace,
+      modelTag: 'neon',
+    }, 20_000, stopWorker.signal);
+    try {
+      const result = await prepare({ workspacePath: workspace, modelTag: 'neon' });
+      assert.equal(result.status, 200);
+      assert.deepEqual(await result.json(), { status: 'online', workspacePath: registeredWorkspace, modelTag: 'neon' });
+    } finally {
+      stopWorker.abort();
+      await waiting;
+    }
+  });
+});
+
 describe('智能随窗关机与一键关闭服务', () => {
   async function startTestServer(options: {
     autoExitOnClose?: boolean;

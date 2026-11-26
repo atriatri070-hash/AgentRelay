@@ -20,13 +20,17 @@ import type {
   AgentExecutionMode,
   AgentModelDiscoveryResponse,
   RolePreset,
+  StandbyWorkerInfo,
 } from '@agent-relay/shared';
 import { apiClient, type CreateAgentPayload, type CreateRolePayload } from '../api/client';
 import { getAgentVisual } from '../utils/agentStyle';
+import { AntigravityStandbyControls } from './AntigravityStandbyControls';
 
 interface AgentManagerProps {
   agents: AgentConfig[];
   roles: RolePreset[];
+  workspacePath?: string;
+  standbyWorkers: StandbyWorkerInfo[];
   onUpdateAgent: (id: string, patch: Partial<AgentConfig>) => Promise<AgentConfig>;
   onCreateAgent: (payload: CreateAgentPayload) => Promise<AgentConfig>;
   onDeleteAgent: (id: string) => Promise<void>;
@@ -40,6 +44,8 @@ type ManagerTab = 'agents' | 'roles';
 export const AgentManager: React.FC<AgentManagerProps> = ({
   agents,
   roles,
+  workspacePath,
+  standbyWorkers,
   onUpdateAgent,
   onCreateAgent,
   onDeleteAgent,
@@ -122,6 +128,8 @@ export const AgentManager: React.FC<AgentManagerProps> = ({
               key={agent.id}
               agent={agent}
               roles={roles}
+              workspacePath={workspacePath}
+              standbyWorkers={standbyWorkers}
               onSave={onUpdateAgent}
               onDelete={onDeleteAgent}
             />
@@ -169,9 +177,11 @@ export const AgentManager: React.FC<AgentManagerProps> = ({
 const AgentEditorCard: React.FC<{
   agent: AgentConfig;
   roles: RolePreset[];
+  workspacePath?: string;
+  standbyWorkers: StandbyWorkerInfo[];
   onSave: (id: string, patch: Partial<AgentConfig>) => Promise<AgentConfig>;
   onDelete: (id: string) => Promise<void>;
-}> = ({ agent, roles, onSave, onDelete }) => {
+}> = ({ agent, roles, workspacePath, standbyWorkers, onSave, onDelete }) => {
   const [command, setCommand] = useState(agent.command);
   const [argsText, setArgsText] = useState(agent.argsTemplate.join(' '));
   const [mode, setMode] = useState<AgentExecutionMode>(agent.mode);
@@ -212,34 +222,34 @@ const AgentEditorCard: React.FC<{
 
   const visual = getAgentVisual(agent.id, [agent]);
 
+  const saveConfiguration = async (activateDesktop = false) => {
+    await onSave(agent.id, {
+      driver: activateDesktop || standby ? 'standby-bridge' : agent.id === 'antigravity' && agent.driver === 'standby-bridge' ? 'antigravity-cli' : agent.driver,
+      command: command.trim(),
+      argsTemplate: argsText.trim().split(/\s+/).filter(Boolean),
+      mode: activateDesktop ? 'real' : mode,
+      defaultRoleId: defaultRoleId || undefined,
+      cooldownMs: Number(cooldownMs) || 0,
+      timeoutMs: Number(timeoutMs) || 60000,
+      enabled: activateDesktop || enabled,
+      systemPrompt,
+      model: model.trim(),
+      availableModels: availableModels.split(/[,，\r\n]+/).map((item) => item.trim()).filter(Boolean),
+      ...(agent.driver === 'openai-compat'
+        ? {
+            apiBaseUrl: apiBaseUrl.trim() || undefined,
+            apiKeyEnv: apiKeyEnv.trim(),
+          }
+        : {}),
+    });
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setSaveError(null);
     try {
-      const parsedArgs = argsText
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean);
-      await onSave(agent.id, {
-        driver: standby ? 'standby-bridge' : agent.id === 'antigravity' && agent.driver === 'standby-bridge' ? 'antigravity-cli' : agent.driver,
-        command: command.trim(),
-        argsTemplate: parsedArgs,
-        mode,
-        defaultRoleId: defaultRoleId || undefined,
-        cooldownMs: Number(cooldownMs) || 0,
-        timeoutMs: Number(timeoutMs) || 60000,
-        enabled,
-        systemPrompt,
-        model: model.trim(),
-        availableModels: availableModels.split(/[,，\r\n]+/).map((item) => item.trim()).filter(Boolean),
-        ...(agent.driver === 'openai-compat'
-          ? {
-              apiBaseUrl: apiBaseUrl.trim() || undefined,
-              apiKeyEnv: apiKeyEnv.trim(),
-            }
-          : {}),
-      });
+      await saveConfiguration();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : '保存失败');
     } finally {
@@ -581,10 +591,28 @@ const AgentEditorCard: React.FC<{
         )}
 
         {agent.id === 'antigravity' && (
-          <label className="flex items-center gap-2 text-xs text-[var(--text-primary)]">
-            <input type="checkbox" checked={standby} onChange={(event) => setStandby(event.target.checked)} />
-            通过 Antigravity 桌面待命接棒（无需 CLI，由桌面会话原生自动唤醒）
-          </label>
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-xs text-[var(--text-primary)]">
+              <input type="checkbox" checked={standby} onChange={(event) => setStandby(event.target.checked)} />
+              通过 Antigravity 桌面待命接棒
+            </label>
+            <AntigravityStandbyControls
+              key={workspacePath}
+              workspacePath={workspacePath}
+              workers={standbyWorkers}
+              modelChoices={availableModels.split(/[,，\r\n]+/).map((item) => item.trim()).filter(Boolean)}
+              disabled={saving}
+              onEnable={async () => {
+                if (agent.enabled && agent.mode === 'real' && agent.driver === 'standby-bridge') return;
+                setSaving(true);
+                try {
+                  await saveConfiguration(true);
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            />
+          </div>
         )}
 
         {saveError && <p role="alert" className="text-xs text-[var(--status-danger)]">{saveError}</p>}

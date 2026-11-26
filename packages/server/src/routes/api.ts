@@ -16,6 +16,8 @@ import type {
   WorkspaceInfo,
   WsMessageType,
 } from '@agent-relay/shared';
+import { buildStandbyPrompt, isModelId } from '@agent-relay/shared';
+import { prepareAntigravityDesktop } from '../adapters/antigravityDesktop.js';
 import type { StandbyBroker } from '../engine/standbyBroker.js';
 import type { ConfigStore } from '../config/store.js';
 import type { EnvironmentDoctor } from '../doctor/doctor.js';
@@ -73,6 +75,12 @@ function requiredText(value: unknown, field: string, limit = 160): string {
 export function createApiRouter(deps: ApiRouterDeps): Router {
   const { store, hubManager, gitManager, orchestrator, doctor, broadcast, standby } = deps;
   const router = express.Router();
+  let preparingAntigravity = false;
+  const standbyConfig = (req: Request) => ({
+    entryPath: path.join(store.repoRoot, 'packages', 'mcp', 'dist', 'wait-handoff.js'),
+    serverUrl: `http://127.0.0.1:${req.socket.localPort || 4789}`,
+    tokenFile: deps.mcpTokenFile,
+  });
   const resolveMcpWorkspace = (requested: unknown): string => {
     const { currentPath, recentPaths } = store.getWorkspaceState();
     if (requested !== undefined && (typeof requested !== 'string' || !requested.trim())) {
@@ -547,10 +555,42 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     { name: 'relay_renew_handoff', description: '延长正在执行的领取租约' },
   );
 
+  router.post('/agents/antigravity/desktop-standby', asyncHandler(async (req, res) => {
+    const { workspacePath: requestedWorkspace, modelTag: requestedModel, confirmWorkspace } = (req.body ?? {}) as {
+      workspacePath?: unknown; modelTag?: unknown; confirmWorkspace?: unknown;
+    };
+    const workspacePath = resolveMcpWorkspace(requestedWorkspace);
+    const modelTag = optionalText(requestedModel, '模型标签', 120);
+    if (modelTag && !isModelId(modelTag)) throw new HttpError(400, '待命模型标签格式无效');
+
+    const agent = store.getAgent('antigravity');
+    if (!agent?.enabled || agent.driver !== 'standby-bridge' || agent.mode !== 'real') {
+      throw new HttpError(409, '请先为 Antigravity 启用真实桌面待命模式。');
+    }
+
+    const existing = standby.listWorkers().some((worker) =>
+      worker.agentId === agent.id && worker.modelTag === modelTag &&
+      path.relative(worker.workspacePath, workspacePath) === '',
+    );
+    if (existing) {
+      res.json({ status: 'online', workspacePath, modelTag });
+      return;
+    }
+    if (preparingAntigravity) throw new HttpError(409, '正在准备 Antigravity 桌面待命，请稍等。');
+
+    const prompt = buildStandbyPrompt({ ...standbyConfig(req), agentId: agent.id, workspacePath, modelTag });
+    preparingAntigravity = true;
+    try {
+      const result = await prepareAntigravityDesktop(store.repoRoot, store.dataDir, workspacePath, prompt, confirmWorkspace === true);
+      res.json({ ...result, workspacePath, modelTag, prompt });
+    } finally {
+      preparingAntigravity = false;
+    }
+  }));
+
   router.get('/mcp/config', (req, res) => {
     const mcpEntryPath = path.join(store.repoRoot, 'packages', 'mcp', 'dist', 'index.js');
-    const standbyEntryPath = path.join(store.repoRoot, 'packages', 'mcp', 'dist', 'wait-handoff.js');
-    const serverUrl = `http://127.0.0.1:${req.socket.localPort || 4789}`;
+    const { entryPath: standbyEntryPath, serverUrl } = standbyConfig(req);
 
     const buildClientConfig = (agentId: string) =>
       JSON.stringify(

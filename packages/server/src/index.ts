@@ -316,17 +316,17 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
 }
 
 function findAppBrowserExecutable(): string | undefined {
-  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const pf86 = process.env['ProgramFiles(x86)'];
+  const pf = process.env.ProgramW6432 || process.env.ProgramFiles;
   const localAppData = process.env.LOCALAPPDATA;
   const candidates = [
-    path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-    path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-    path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    pf86 && path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    pf && path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    pf && path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    pf86 && path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
     ...(localAppData ? [path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
   ];
-  return candidates.find((candidate) => fs.existsSync(candidate));
+  return candidates.find((candidate) => candidate && fs.existsSync(candidate));
 }
 
 const isMainEntry =

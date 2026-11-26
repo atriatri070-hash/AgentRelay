@@ -1,7 +1,7 @@
 # RFC-002: 不丢单交接队列（Claim/Ack）、桌面端原生待命唤醒（Standby Bridge）与按任务指定模型路由
 
 - **状态**: 待评审（提交给 GPT/Codex 评审，并由人类指挥官拍板）
-- **目标仓库**: `E:\AgentRelay`
+- **目标仓库**: `AgentRelay`
 - **关联文档**: [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **前置已落地能力**: `.agent-hub/` 省 Token 轻索引 + 水位线、4 家 CLI/API 适配器、零风险本地 MCP Bridge（`@agent-relay/mcp`）、角色帽子库（Role Presets）、去原始 CoT 的 `[INTENT]`/`[DID]` 行动简报。
 
@@ -111,8 +111,8 @@ export interface HandoffTask {
 借鉴开源社区 `agent-bridge` 的原生后台唤醒模式，并结合 Antigravity 原生自带的「后台任务完成自动唤醒（Reactive Wakeup）」机制：
 
 1. 用户在**原装 Antigravity 桌面端**打开会话，发一句待命指令（或使用快捷 Skill）。
-2. Antigravity 在会话内以后台命令运行本地轻量脚本：`node E:\AgentRelay\packages\mcp\dist\wait-handoff.js --agent antigravity [--model <modelTag>] --server http://127.0.0.1:4789`。
-   - 脚本仅向 `127.0.0.1:4789` 发起本地 HTTP 长轮询（`GET /api/standby/wait`）。
+2. Antigravity 在会话内执行「MCP 桥接」生成的后台命令。命令的脚本入口是仓库内的 `packages/mcp/dist/wait-handoff.js`，控制台会按本机安装位置、当前工作区和待命模型生成参数。
+   - 脚本向本机控制塔的 `POST /api/mcp/wait-handoff` 发起 HTTP 长轮询。
    - 等待期间 **0 Token 消耗、0 外部网络请求、不触碰任何登录态**。
 3. 当流水线轮到 Antigravity（或任何通过 `standby-bridge` 接入的桌面端）时：
    - `Orchestrator` 调度新增的 `StandbyAdapter`；

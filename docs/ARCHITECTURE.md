@@ -15,7 +15,7 @@ AgentRelay 是一个本地运行的多 AI Agent 协作编排与可视化工作�
 
 ## 2. Monorepo 目录结构
 ```text
-E:\AgentRelay\
+AgentRelay/
 ├── package.json              # npm workspaces
 ├── tsconfig.base.json        # 共享 TS 编译基线
 ├── start.bat                 # Windows 一键启动并打开浏览器

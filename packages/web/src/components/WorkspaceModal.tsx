@@ -69,7 +69,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
           <div className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--status-info)]/40 bg-[var(--status-info-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-info)]" />
             <span>
-              只需填入你电脑上任意已有项目的文件夹路径（例如 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">E:\my-project</code>），无需把项目文件搬进 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">E:\AgentRelay</code>；系统只会在目标项目内创建隐藏的 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">.agent-hub/</code> 目录并自动加入 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">.gitignore</code>。
+              填入本机已有项目的文件夹路径即可。AgentRelay 会在该项目内创建 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">.agent-hub/</code>，并将它加入 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">.gitignore</code>。
             </span>
           </div>
 
@@ -81,7 +81,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
               type="text"
               value={pathInput}
               onChange={(e) => setPathInput(e.target.value)}
-              placeholder="例如：E:\MyProject 或 D:\workspace\app"
+              placeholder="粘贴项目文件夹的完整路径"
               className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             />
           </div>

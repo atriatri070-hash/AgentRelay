@@ -37,15 +37,19 @@
 > `http://127.0.0.1:4789`
 
 ### 方式二：命令行开发模式
+
+在仓库根目录打开两个终端。
+
 ```powershell
-cd E:\AgentRelay
 npm run dev:server   # 终端 1：后端 API + WS (端口 4789)
 npm run dev:web      # 终端 2：前端 Vite 热更新 (端口 5173)
 ```
 
 ### 方式三：生产构建与测试
+
+在仓库根目录执行。
+
 ```powershell
-cd E:\AgentRelay
 npm run build        # 构建 shared、server、mcp、web
 npm test             # 运行服务端与 MCP 测试
 ```
@@ -62,6 +66,10 @@ npm test             # 运行服务端与 MCP 测试
 4. 使用桌面 MCP 时，从控制台复制最新配置并重载客户端。自定义数据目录使用配置中生成的 `--token-file` 路径。
 
 ## 让 Antigravity 桌面端接棒
+
+在 Windows 上，可以在「成员与拓展管理 → Antigravity」点击「启用并打开待命」。AgentRelay 打开桌面端并尝试在目标项目的空白会话中预填指令。确认模型后发送，侧栏显示在线后即可接棒。如果已有项目的路径需要核对，先在 Antigravity 选择对应项目，再点击「已确认工作区，重试填写」。
+
+也可以按以下步骤手动设置。
 
 1. 在「成员与拓展管理」中启用 Antigravity 的桌面待命模式。为需要区分的会话填写模型 ID。每条流水线步骤可单独选择 Agent、模型和角色。
 2. 在 Antigravity 打开与控制台一致的工作区并选好模型。在「MCP 桥接」选 Antigravity，复制待命指令到这个会话，批准所需的本机命令与 MCP 工具。侧栏出现待命端之后，AgentRelay 就能向该会话派单。

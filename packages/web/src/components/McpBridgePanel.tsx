@@ -12,6 +12,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { AgentConfig, RolePreset } from '@agent-relay/shared';
+import { buildStandbyPrompt, isModelId } from '@agent-relay/shared';
 import type { McpBridgeConfig } from '../api/client';
 import { getAgentVisual } from '../utils/agentStyle';
 
@@ -73,18 +74,16 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
     null;
   const standbyAgent = agents.find((agent) => agent.id === activeClient?.agentId);
   const standbyModelId = standbyModel.trim();
-  const validStandbyModel = !standbyModelId || /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}$/.test(standbyModelId);
+  const validStandbyModel = !standbyModelId || isModelId(standbyModelId);
   const standbyPrompt = config?.standbyEntryPath && activeClient && workspacePath && validStandbyModel
-    ? [
-        '请先确认此会话在下方工作区，且当前模型符合待命模型标签（留空时使用当前模型）。将下列命令作为一个后台任务运行，然后结束当前回合等待系统回传任务结束事件。',
-        ['node', config.standbyEntryPath, '--server', config.serverUrl, '--agent', activeClient.agentId,
-          '--workspace', workspacePath, '--token-file', config.mcpTokenFile,
-          ...(standbyModelId ? ['--model', standbyModelId] : [])
-        ].map((value, idx) => (idx === 0 ? value : `"${value.replaceAll('"', '\\"')}"`)).join(' '),
-        '收到 wake: true 后，使用 task 中的工作区和指令。任务已经领取，保留 task.id 与 claimToken，并用 relay_read_hub 获取规则。后续 MCP 调用都传入 task.workspacePath。',
-        '完成后调用 relay_ack_handoff，提供 taskId、claimToken、workspacePath、实际模型，并用 resultSummary 提交给界面展示的精简简报；若需向下一棒完整传递长方案或含方括号的代码/原句，请同时填入 verbatimContent（原样落盘并交棒，不做转义），有产物文件时可传 artifactPath。审查用 lgtm/changes_requested，普通完成用 done，动态交棒用 handoff 并指定 nextAgentId。等待人的决定用 need_human。发布简报时不要包含领取凭据。',
-        '需要更长时间时调用 relay_renew_handoff。任务失败或被停止时调用 relay_fail_handoff。每次提交完成或失败后，重新运行待命命令。',
-      ].join('\n')
+    ? buildStandbyPrompt({
+        entryPath: config.standbyEntryPath,
+        serverUrl: config.serverUrl,
+        agentId: activeClient.agentId,
+        workspacePath,
+        tokenFile: config.mcpTokenFile,
+        modelTag: standbyModelId,
+      })
     : '';
 
   const activeAgentDefaultRole = useMemo(() => {

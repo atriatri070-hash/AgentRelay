@@ -32,6 +32,7 @@ export interface ApiRouterDeps {
   broadcast: <T>(type: WsMessageType, payload: T) => void;
   mcpTokenFile: string;
   standby: StandbyBroker;
+  onShutdownRequested?: () => void;
 }
 
 class HttpError extends Error {
@@ -115,6 +116,19 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
       nodeVersion: process.version,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  router.post('/shutdown', (_req, res) => {
+    const hadActiveRuns = orchestrator.hasActiveRuns();
+    res.status(202).json({
+      ok: true,
+      shuttingDown: true,
+      hadActiveRuns,
+    });
+    const timer = setTimeout(() => {
+      deps.onShutdownRequested?.();
+    }, 120);
+    timer.unref?.();
   });
 
   // Workspace

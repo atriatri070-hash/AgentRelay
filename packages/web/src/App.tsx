@@ -1,4 +1,6 @@
 import React, { useState } from 'react';
+import { Power, RefreshCw } from 'lucide-react';
+import { apiClient } from './api/client';
 import { useRelayStore } from './hooks/useRelayStore';
 import { Sidebar } from './components/Sidebar';
 import { PipelineHeader } from './components/PipelineHeader';
@@ -17,6 +19,67 @@ export const App: React.FC = () => {
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
+  const [shuttingDown, setShuttingDown] = useState(false);
+  const [serverShutDown, setServerShutDown] = useState(false);
+
+  const hasActiveRuns = store.runs.some(
+    (run) =>
+      run.status === 'running' ||
+      run.status === 'waiting_worker' ||
+      run.status === 'pausing' ||
+      run.status === 'cancelling',
+  );
+
+  const handleShutdownServer = async () => {
+    if (shuttingDown || serverShutDown) return;
+    setShuttingDown(true);
+    try {
+      await apiClient.shutdownServer();
+      store.disconnectWs();
+      setServerShutDown(true);
+    } catch (err) {
+      store.pushToast({
+        level: 'error',
+        title: '关闭服务失败',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setShuttingDown(false);
+    }
+  };
+
+  if (serverShutDown) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] px-4 text-[var(--text-primary)]">
+        <div className="w-full max-w-md rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-7 text-center shadow-xl">
+          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[var(--status-success-soft)] text-[var(--status-success)]">
+            <Power className="h-6 w-6" />
+          </div>
+          <h1 className="text-lg font-semibold text-[var(--text-primary)]">控制塔已安全关闭</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+            后台服务已优雅停止并释放本地端口。您可以直接关闭此窗口；若后续重新启动了服务，刷新页面即可重新连接。
+          </p>
+          <div className="mt-6 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              刷新重连
+            </button>
+            <button
+              type="button"
+              onClick={() => window.close()}
+              className="rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-medium text-white transition hover:opacity-90"
+            >
+              关闭窗口
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const activeDirectMessages = store.activeDirectChannelId
     ? store.directMessages[store.activeDirectChannelId] ?? []
@@ -42,6 +105,9 @@ export const App: React.FC = () => {
         onReconnectWs={store.reconnectWs}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
+        hasActiveRuns={hasActiveRuns}
+        shuttingDown={shuttingDown}
+        onShutdownServer={handleShutdownServer}
       />
 
       {/* 中间主工作区 */}

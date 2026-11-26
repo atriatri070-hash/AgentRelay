@@ -393,6 +393,17 @@ export function useRelayStore() {
     ws.onclose = reconnect;
   }, [pushToast, refreshAll, refreshGitDiff, refreshHub]);
 
+  const disconnectWs = useCallback(() => {
+    connectionGenerationRef.current += 1;
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    wsRef.current?.close();
+    wsRef.current = null;
+    setWsStatus('disconnected');
+  }, []);
+
   useEffect(() => {
     void connectWs();
     return () => {
@@ -592,6 +603,7 @@ export function useRelayStore() {
     loading,
     wsStatus,
     reconnectWs: connectWs,
+    disconnectWs,
     workspace,
     switchWorkspace,
     agents,

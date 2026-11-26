@@ -139,6 +139,10 @@ export interface CreateAgentPayload {
 
 export const apiClient = {
   health: () => request<{ ok: boolean; status?: string }>('/api/health'),
+  shutdownServer: () =>
+    request<{ ok: boolean; shuttingDown: boolean; hadActiveRuns: boolean }>('/api/shutdown', {
+      method: 'POST',
+    }),
 
   getWorkspace: () => request<WorkspaceInfo>('/api/workspace'),
   switchWorkspace: (path: string) =>

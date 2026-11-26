@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,6 +22,10 @@ export interface ServerAppOptions {
   server?: http.Server;
   simCooldownMs?: number;
   simDelayMs?: number;
+  autoExitOnClose?: boolean;
+  idleExitGraceMs?: number;
+  initialConnectGraceMs?: number;
+  onShutdownRequested?: () => void;
 }
 
 export interface ServerAppInstance {
@@ -119,6 +123,84 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   };
   registry.standby.onWorkersChanged = (workers) => broadcast('standby:updated', workers);
 
+  const autoExitOnClose = options?.autoExitOnClose ?? false;
+  const idleExitGraceMs = options?.idleExitGraceMs ?? 5000;
+  const initialConnectGraceMs = options?.initialConnectGraceMs ?? 30000;
+  let hadClient = false;
+  let closed = false;
+  let shutdownTriggered = false;
+  let initialTimer: NodeJS.Timeout | undefined;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let pollTimer: NodeJS.Timeout | undefined;
+  let closePromise: Promise<void> | undefined;
+  let orchestratorRef: Orchestrator | undefined;
+  let closeFn: () => Promise<void> = async () => undefined;
+
+  const clearExitTimers = () => {
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = undefined;
+    }
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+  };
+
+  const triggerShutdown = () => {
+    if (closed || shutdownTriggered) return;
+    shutdownTriggered = true;
+    clearExitTimers();
+    if (options?.onShutdownRequested) {
+      options.onShutdownRequested();
+    } else {
+      void closeFn();
+    }
+  };
+
+  const evaluateIdleExit = () => {
+    if (closed || shutdownTriggered) return;
+    if (wss.clients.size > 0) {
+      clearExitTimers();
+      return;
+    }
+    if (!orchestratorRef?.hasActiveRuns()) {
+      triggerShutdown();
+      return;
+    }
+    if (!pollTimer) {
+      const intervalMs = Math.max(10, Math.min(idleExitGraceMs, 2000));
+      pollTimer = setInterval(() => {
+        if (closed || shutdownTriggered) {
+          clearExitTimers();
+          return;
+        }
+        if (wss.clients.size > 0) {
+          clearExitTimers();
+          return;
+        }
+        if (!orchestratorRef?.hasActiveRuns()) {
+          triggerShutdown();
+        }
+      }, intervalMs);
+      pollTimer.unref?.();
+    }
+  };
+
+  if (autoExitOnClose) {
+    initialTimer = setTimeout(() => {
+      initialTimer = undefined;
+      if (!hadClient && wss.clients.size === 0) {
+        evaluateIdleExit();
+      }
+    }, initialConnectGraceMs);
+    initialTimer.unref?.();
+  }
+
   wss.on('connection', (socket) => {
     const hello: WsEnvelope<{ connected: boolean }> = {
       type: 'notification',
@@ -126,6 +208,23 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
       timestamp: new Date().toISOString(),
     };
     socket.send(JSON.stringify(hello));
+
+    if (autoExitOnClose) {
+      hadClient = true;
+      clearExitTimers();
+      socket.once('close', () => {
+        queueMicrotask(() => {
+          if (closed || shutdownTriggered) return;
+          if (hadClient && wss.clients.size === 0 && !idleTimer && !pollTimer) {
+            idleTimer = setTimeout(() => {
+              idleTimer = undefined;
+              evaluateIdleExit();
+            }, idleExitGraceMs);
+            idleTimer.unref?.();
+          }
+        });
+      });
+    }
   });
 
   const orchestrator = new Orchestrator({
@@ -143,6 +242,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
       onNotification: (note) => broadcast('notification', note),
     },
   });
+  orchestratorRef = orchestrator;
 
   app.use(
     '/api',
@@ -155,6 +255,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
       broadcast,
       mcpTokenFile: mcpCredential.tokenFile,
       standby: registry.standby,
+      onShutdownRequested: triggerShutdown,
     }),
   );
 
@@ -177,19 +278,27 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   }
 
   const close = async (): Promise<void> => {
-    await orchestrator.close();
-    for (const client of wss.clients) {
-      client.close();
-    }
-    await new Promise<void>((resolve) => {
-      wss.close(() => resolve());
-    });
-    if (server.listening) {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      closed = true;
+      clearExitTimers();
+      await orchestrator.close();
+      for (const client of wss.clients) {
+        client.close();
+      }
+      await new Promise<void>((resolve) => {
+        wss.close(() => resolve());
       });
-    }
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+          server.closeIdleConnections?.();
+        });
+      }
+    })();
+    return closePromise;
   };
+  closeFn = close;
 
   return {
     app,
@@ -206,6 +315,20 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   };
 }
 
+function findAppBrowserExecutable(): string | undefined {
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const localAppData = process.env.LOCALAPPDATA;
+  const candidates = [
+    path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    ...(localAppData ? [path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
 const isMainEntry =
   typeof process.argv[1] === 'string' &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
@@ -215,14 +338,43 @@ if (isMainEntry) {
   const repoRoot = findRepoRoot();
   const dataDir = process.env.AGENT_RELAY_DATA_DIR ?? path.join(repoRoot, 'data');
   const consoleUrl = `http://127.0.0.1:${port}`;
-  const shouldOpenBrowser = process.platform === 'win32' && process.argv.includes('--open-browser', 2);
-  const openBrowser = () => {
+  const cliArgs = process.argv.slice(2);
+  const shouldOpenAppWindow = process.platform === 'win32' && cliArgs.includes('--app-window');
+  const shouldOpenBrowser =
+    process.platform === 'win32' && (shouldOpenAppWindow || cliArgs.includes('--open-browser'));
+  const autoExitOnClose = cliArgs.includes('--auto-exit-on-close');
+
+  const openDefaultBrowser = () => {
     execFile('cmd.exe', ['/d', '/c', 'start', '""', consoleUrl], {
       windowsHide: true,
       windowsVerbatimArguments: true,
     }, (err) => {
       if (err) console.warn(`[AgentRelay] Could not open the browser. Open ${consoleUrl} manually.`);
     });
+  };
+
+  const openBrowser = () => {
+    if (shouldOpenAppWindow) {
+      const browserExe = findAppBrowserExecutable();
+      if (browserExe) {
+        try {
+          const child = spawn(browserExe, [`--app=${consoleUrl}`], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: false,
+          });
+          child.once('error', () => {
+            console.warn(`[AgentRelay] Could not open app window with ${browserExe}, falling back to default browser.`);
+            openDefaultBrowser();
+          });
+          child.unref();
+          return;
+        } catch {
+          console.warn(`[AgentRelay] Could not open app window with ${browserExe}, falling back to default browser.`);
+        }
+      }
+    }
+    openDefaultBrowser();
   };
 
   // Claim the port before loading the store, which can recover interrupted runs.
@@ -247,10 +399,20 @@ if (isMainEntry) {
     process.exitCode = 1;
   });
   server.listen(port, '127.0.0.1', () => {
-    const instance = createServerApp({ repoRoot, dataDir, server });
-    const shutdown = () => void instance.close().catch((err) => {
-      console.error('[AgentRelay] Shutdown failed:', err);
-      process.exitCode = 1;
+    let instance: ServerAppInstance | undefined;
+    const shutdown = () => {
+      if (!instance) return;
+      void instance.close().catch((err) => {
+        console.error('[AgentRelay] Shutdown failed:', err);
+        process.exitCode = 1;
+      });
+    };
+    instance = createServerApp({
+      repoRoot,
+      dataDir,
+      server,
+      autoExitOnClose,
+      onShutdownRequested: shutdown,
     });
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
@@ -258,7 +420,9 @@ if (isMainEntry) {
     console.log(`[AgentRelay] WebSocket endpoint at ws://127.0.0.1:${port}/ws`);
     console.log(`[AgentRelay] Data directory: ${instance.store.dataDir}`);
     if (shouldOpenBrowser) {
-      console.log('[AgentRelay] Keep this window open while using AgentRelay.');
+      if (!autoExitOnClose) {
+        console.log('[AgentRelay] Keep this window open while using AgentRelay.');
+      }
       openBrowser();
     }
   });

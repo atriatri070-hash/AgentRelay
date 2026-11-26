@@ -668,6 +668,17 @@ export class Orchestrator {
     return this.store.getRun(runId);
   }
 
+  public hasActiveRuns(): boolean {
+    if (this.activeControls.size > 0) return true;
+    return this.store.getRuns().some(
+      (run) =>
+        run.status === 'running' ||
+        run.status === 'waiting_worker' ||
+        run.status === 'pausing' ||
+        run.status === 'cancelling',
+    );
+  }
+
   public async close(): Promise<void> {
     const controls = [...this.activeControls];
     for (const [runId, control] of controls) {

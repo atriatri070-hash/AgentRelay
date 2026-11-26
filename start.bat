@@ -48,7 +48,7 @@ if /i "%~1"=="--check" exit /b 0
 
 :START_SERVER
 echo [AgentRelay] Starting local server...
-node "packages\server\dist\index.js" --open-browser
+node "packages\server\dist\index.js" --app-window --auto-exit-on-close
 set "agentRelayExit=%errorlevel%"
 if "%agentRelayExit%"=="0" exit /b 0
 echo.

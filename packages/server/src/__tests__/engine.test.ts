@@ -1744,3 +1744,230 @@ describe('可视化流水线编辑器 customSteps 与模板删除', () => {
     assert.equal(list.some((p) => p.id === 'my-custom-tpl'), false);
   });
 });
+
+describe('智能随窗关机与一键关闭服务', () => {
+  async function startTestServer(options: {
+    autoExitOnClose?: boolean;
+    idleExitGraceMs?: number;
+    initialConnectGraceMs?: number;
+    onShutdownRequested?: () => void;
+    simDelayMs?: number;
+    simCooldownMs?: number;
+  }) {
+    const dataDir = createTempDir('agent-relay-shutdown-data-');
+    const workspace = createTempDir('agent-relay-shutdown-ws-');
+    const appInstance = createServerApp({
+      dataDir,
+      repoRoot: workspace,
+      ...options,
+    });
+    await new Promise<void>((resolve) => {
+      appInstance.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
+    return { appInstance, baseUrl, wsUrl, workspace };
+  }
+
+  async function obtainSessionCookie(baseUrl: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/api/session`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'same-origin',
+        'X-AgentRelay-Session': '1',
+        Origin: baseUrl,
+      },
+    });
+    assert.equal(res.status, 204);
+    const cookie = res.headers.get('set-cookie')?.split(';')[0];
+    assert.ok(cookie);
+    return cookie;
+  }
+
+  async function connectWsClient(baseUrl: string, wsUrl: string, cookie: string): Promise<WebSocket> {
+    const ws = new WebSocket(wsUrl, { headers: { Origin: baseUrl, Cookie: cookie } });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    return ws;
+  }
+
+  it('POST /api/shutdown 未授权返回 401，授权后返回 202 并触发 onShutdownRequested', async (t) => {
+    let shutdownCalls = 0;
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const { appInstance, baseUrl } = await startTestServer({
+      onShutdownRequested: () => {
+        shutdownCalls += 1;
+        resolveShutdown();
+      },
+    });
+    t.after(() => appInstance.close());
+
+    const unauthorized = await fetch(`${baseUrl}/api/shutdown`, { method: 'POST' });
+    assert.equal(unauthorized.status, 401);
+    assert.equal(shutdownCalls, 0);
+
+    const cookie = await obtainSessionCookie(baseUrl);
+    const authorized = await fetch(`${baseUrl}/api/shutdown`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(authorized.status, 202);
+    const payload = (await authorized.json()) as {
+      ok: boolean;
+      shuttingDown: boolean;
+      hadActiveRuns: boolean;
+    };
+    assert.equal(payload.ok, true);
+    assert.equal(payload.shuttingDown, true);
+    assert.equal(payload.hadActiveRuns, false);
+
+    await shutdownPromise;
+    assert.equal(shutdownCalls, 1);
+  });
+
+  it('autoExitOnClose: 无活跃任务时 WS 断开后触发关机', async (t) => {
+    let shutdownCalls = 0;
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const { appInstance, baseUrl, wsUrl } = await startTestServer({
+      autoExitOnClose: true,
+      idleExitGraceMs: 80,
+      initialConnectGraceMs: 5000,
+      onShutdownRequested: () => {
+        shutdownCalls += 1;
+        resolveShutdown();
+      },
+    });
+    t.after(() => appInstance.close());
+
+    const cookie = await obtainSessionCookie(baseUrl);
+    const ws = await connectWsClient(baseUrl, wsUrl, cookie);
+    assert.equal(shutdownCalls, 0);
+
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close();
+    });
+
+    await shutdownPromise;
+    assert.equal(shutdownCalls, 1);
+  });
+
+  it('autoExitOnClose: 宽限期内重新连接 WS（模拟 F5 刷新）取消关机不误杀', async (t) => {
+    let shutdownCalls = 0;
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const { appInstance, baseUrl, wsUrl } = await startTestServer({
+      autoExitOnClose: true,
+      idleExitGraceMs: 140,
+      initialConnectGraceMs: 5000,
+      onShutdownRequested: () => {
+        shutdownCalls += 1;
+        resolveShutdown();
+      },
+    });
+    t.after(() => appInstance.close());
+
+    const cookie = await obtainSessionCookie(baseUrl);
+    const ws1 = await connectWsClient(baseUrl, wsUrl, cookie);
+
+    await new Promise<void>((resolve) => {
+      ws1.once('close', () => resolve());
+      ws1.close();
+    });
+
+    await delay(30);
+    const ws2 = await connectWsClient(baseUrl, wsUrl, cookie);
+    await delay(220);
+    assert.equal(shutdownCalls, 0, 'F5 重连后绝不能在宽限期到期时误杀服务');
+
+    await new Promise<void>((resolve) => {
+      ws2.once('close', () => resolve());
+      ws2.close();
+    });
+    await shutdownPromise;
+    assert.equal(shutdownCalls, 1);
+  });
+
+  it('autoExitOnClose: 有活跃运行中任务时 WS 断开不立即关机，任务结束后才触发关机', async (t) => {
+    let shutdownCalls = 0;
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const { appInstance, baseUrl, wsUrl, workspace } = await startTestServer({
+      autoExitOnClose: true,
+      idleExitGraceMs: 80,
+      initialConnectGraceMs: 5000,
+      simCooldownMs: 0,
+      simDelayMs: 5,
+      onShutdownRequested: () => {
+        shutdownCalls += 1;
+        resolveShutdown();
+      },
+    });
+    t.after(() => appInstance.close());
+
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    let enterTurn!: () => void;
+    const enteredTurn = new Promise<void>((resolve) => {
+      enterTurn = resolve;
+    });
+
+    appInstance.registry.execute = async () => {
+      enterTurn();
+      await turnGate;
+      return { output: '[INTENT: 完成测试]\n[DID: 已完成]\n[DONE]', summary: '完成', exitCode: 0 };
+    };
+
+    const cookie = await obtainSessionCookie(baseUrl);
+    const ws = await connectWsClient(baseUrl, wsUrl, cookie);
+
+    const run = await appInstance.orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '验证运行中任务不断线误杀',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'only-step', name: '执行步骤', kind: 'handoff', agentId: 'claude', instruction: '执行' },
+      ],
+    });
+    await enteredTurn;
+    assert.equal(appInstance.orchestrator.hasActiveRuns(), true);
+
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close();
+    });
+
+    await delay(240);
+    assert.equal(shutdownCalls, 0, '存在活跃运行中任务时断开 WS 绝不能误杀服务');
+
+    releaseTurn();
+    const completed = await appInstance.orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(appInstance.orchestrator.hasActiveRuns(), false);
+
+    await shutdownPromise;
+    assert.equal(shutdownCalls, 1);
+  });
+});

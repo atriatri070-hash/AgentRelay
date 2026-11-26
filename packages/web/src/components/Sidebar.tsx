@@ -7,6 +7,7 @@ import {
   MessageSquareCode,
   PanelRight,
   Plug,
+  Power,
   Radio,
   RefreshCw,
   Stethoscope,
@@ -42,6 +43,9 @@ interface SidebarProps {
   onReconnectWs: () => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
+  hasActiveRuns: boolean;
+  shuttingDown?: boolean;
+  onShutdownServer: () => Promise<void> | void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -61,7 +65,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onReconnectWs,
   inspectorOpen,
   onToggleInspector,
+  hasActiveRuns,
+  shuttingDown = false,
+  onShutdownServer,
 }) => {
+  const [confirmingShutdown, setConfirmingShutdown] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission>(
     typeof window !== 'undefined' && 'Notification' in window
       ? window.Notification.permission
@@ -321,6 +329,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       {/* 底部 WS 连接状态与桌面通知 */}
       <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-3 py-2.5">
+        {confirmingShutdown && (
+          <div className="mb-2 rounded-[var(--radius-sm)] border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] p-2 text-[11px] text-[var(--text-primary)]">
+            <div className="leading-relaxed text-[var(--status-warning)]">
+              当前有正在运行的 AI 任务，确认安全中止并关闭后台服务？
+            </div>
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmingShutdown(false)}
+                className="rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--bg-hover)]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={shuttingDown}
+                onClick={() => {
+                  setConfirmingShutdown(false);
+                  void onShutdownServer();
+                }}
+                className="rounded bg-[var(--status-danger)] px-2 py-0.5 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+              >
+                {shuttingDown ? '关闭中...' : '确认关闭'}
+              </button>
+            </div>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2 text-xs">
             <span
@@ -363,6 +398,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               )}
             </button>
             <Activity className="h-3.5 w-3.5 text-[var(--text-disabled)]" />
+            <button
+              type="button"
+              disabled={shuttingDown}
+              onClick={() => {
+                if (hasActiveRuns) {
+                  setConfirmingShutdown((prev) => !prev);
+                } else {
+                  void onShutdownServer();
+                }
+              }}
+              title="安全关闭后台服务"
+              aria-label="关闭服务"
+              className="rounded p-1 text-[var(--text-muted)] transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50"
+            >
+              <Power className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
       </div>

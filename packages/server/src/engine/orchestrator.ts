@@ -751,7 +751,7 @@ export class Orchestrator {
           type: 'status',
           content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「重要任务严格暂停」策略交由人工决策。`,
         });
-        const needHumanMsg = `[NEED_HUMAN: 步骤「${step.name}」原会话 (${failedSessionId}) 续接失败（${result.error}）。为避免丢失上下文影响质量，已暂停等待你决定：点击「批准继续」或「补充指令并重跑」将携带 .agent-hub/runs/${run.id}.md 交接记录新开会话重新执行本步（不会跳过），或点击「拒绝并终止」。]`;
+        const needHumanMsg = `[NEED_HUMAN: 步骤「${step.name}」原会话 (${failedSessionId}) 续接失败（${result.error}）。为避免丢失上下文影响质量，已暂停等待你决定：点击「批准继续」或「补充指令并重跑」将携带 .agent-hub/runs/${run.id}/decisions.md 交接记录新开会话重新执行本步（不会跳过），或点击「拒绝并终止」。]`;
         return needHumanMsg;
       }
     }
@@ -950,15 +950,33 @@ export class Orchestrator {
       }
     }
 
-    latestStep.summary = output.slice(0, 240);
+    latestStep.summary = this.buildUiStepSummary(latestStep, output);
 
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
-      nextStep.handoffNote = this.buildHandoffSummary(latestStep, output);
+      this.applyStepHandoff(latestRun, latestStep, nextStep, output, {
+        artifactPaths: stepDef?.outputArtifact ? [`.agent-hub/public/${stepDef.outputArtifact}`] : undefined,
+      });
       this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
-        nextStep: `交棒给 ${nextStep.agentId} 执行「${nextStep.name}」`,
+        nextStep: `交棒给 ${nextStep.agentId} 执行「${nextStep.name}」（交接原文: .agent-hub/${nextStep.handoffFilePath}）`,
       });
       latestRun.hopsUsed = control.circuitBreaker.recordHop();
+    } else {
+      this.hubManager.writeRunHandoff(latestRun.workspacePath, latestRun.id, {
+        stepDefId: latestStep.stepDefId,
+        stepName: latestStep.name,
+        fromAgentId: latestStep.agentId,
+        fromAgentName: agent.name,
+        round: latestStep.round,
+        kind: latestStep.kind,
+        model: latestStep.actualModel || latestStep.requestedModel,
+        roleLabel: latestStep.roleName ? `${latestStep.roleIcon ?? ''} ${latestStep.roleName}`.trim() : undefined,
+        intent: latestStep.intent,
+        didWhat: latestStep.didWhat,
+        artifactPaths: stepDef?.outputArtifact ? [`.agent-hub/public/${stepDef.outputArtifact}`] : undefined,
+        verbatimContent: output,
+      });
+      this.emitIndexUpdated(latestRun.workspacePath);
     }
     this.completeStep(latestRun, latestStep);
   }
@@ -1028,7 +1046,12 @@ export class Orchestrator {
           latestRun.steps[i].status = 'pending';
           latestRun.steps[i].finishedAt = undefined;
         }
-        latestRun.steps[targetIndex].handoffNote = `[审查打回 Round ${latestStep.round}] ${output}`;
+        this.applyStepHandoff(latestRun, latestStep, latestRun.steps[targetIndex], output, {
+          headerLabel: `审查打回 Round ${latestStep.round}`,
+        });
+        this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
+          nextStep: `审查第 ${latestStep.round} 轮打回给 ${latestRun.steps[targetIndex].agentId} 修复（原文: .agent-hub/${latestRun.steps[targetIndex].handoffFilePath}）`,
+        });
         latestRun.currentStepIndex = targetIndex;
         latestRun.hopsUsed = control.circuitBreaker.recordHop();
         latestRun.updatedAt = new Date().toISOString();
@@ -1062,12 +1085,30 @@ export class Orchestrator {
       }
     }
 
-    latestStep.summary = output.slice(0, 240);
+    latestStep.summary = this.buildUiStepSummary(latestStep, output);
 
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
-      nextStep.handoffNote = this.buildHandoffSummary(latestStep, output);
+      this.applyStepHandoff(latestRun, latestStep, nextStep, output);
+      this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
+        nextStep: `审查通过，交棒给 ${nextStep.agentId} 执行「${nextStep.name}」（原文: .agent-hub/${nextStep.handoffFilePath}）`,
+      });
       latestRun.hopsUsed = control.circuitBreaker.recordHop();
+    } else {
+      this.hubManager.writeRunHandoff(latestRun.workspacePath, latestRun.id, {
+        stepDefId: latestStep.stepDefId,
+        stepName: latestStep.name,
+        fromAgentId: latestStep.agentId,
+        fromAgentName: reviewer.name,
+        round: latestStep.round,
+        kind: latestStep.kind,
+        model: latestStep.actualModel || latestStep.requestedModel,
+        roleLabel: latestStep.roleName ? `${latestStep.roleIcon ?? ''} ${latestStep.roleName}`.trim() : undefined,
+        intent: latestStep.intent,
+        didWhat: latestStep.didWhat,
+        verbatimContent: output,
+      });
+      this.emitIndexUpdated(latestRun.workspacePath);
     }
     this.completeStep(latestRun, latestStep);
   }
@@ -1238,11 +1279,13 @@ export class Orchestrator {
       return;
     }
 
-    latestStep.summary = (lastSummary || '对线完成').slice(0, 240);
+    latestStep.summary = this.buildUiStepSummary(latestStep, lastSummary || '对线完成');
 
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
-      nextStep.handoffNote = this.buildHandoffSummary(latestStep, lastSummary);
+      this.applyStepHandoff(latestRun, latestStep, nextStep, lastSummary || '对线完成', {
+        artifactPaths: ['.agent-hub/public/plan.md'],
+      });
       latestRun.hopsUsed = control.circuitBreaker.recordHop();
     }
     this.completeStep(latestRun, latestStep);
@@ -1290,7 +1333,7 @@ export class Orchestrator {
       return;
     }
 
-    latestStep.summary = output.slice(0, 240);
+    latestStep.summary = this.buildUiStepSummary(latestStep, output);
 
     if (parsed.handoff) {
       const targetId = parsed.handoff.targetAgentId;
@@ -1320,8 +1363,10 @@ export class Orchestrator {
         status: 'pending',
         round: 0,
         maxRounds: 1,
-        handoffNote: this.buildHandoffSummary(latestStep, parsed.handoff.reason),
       };
+      this.applyStepHandoff(latestRun, latestStep, nextStep, output, {
+        headerLabel: `动态交棒原因: ${parsed.handoff.reason}`,
+      });
       latestRun.steps.push(nextStep);
     }
 
@@ -1355,17 +1400,81 @@ export class Orchestrator {
     return model;
   }
 
-  private buildHandoffSummary(step: StepExecution, detailText: string): string {
+  private buildUiStepSummary(step: StepExecution, fallbackOutput: string): string {
+    if (step.didWhat?.trim()) {
+      return step.didWhat.trim().slice(0, 200);
+    }
+    if (step.intent?.trim()) {
+      return step.intent.trim().slice(0, 200);
+    }
+    return fallbackOutput.replace(/\s+/g, ' ').trim().slice(0, 180);
+  }
+
+  private applyStepHandoff(
+    run: RunRecord,
+    fromStep: StepExecution,
+    toStep: StepExecution,
+    fullOutput: string,
+    options?: {
+      headerLabel?: string;
+      artifactPaths?: string[];
+    },
+  ): void {
+    const fromAgent = this.store.getAgent(fromStep.agentId);
+    const { relPath } = this.hubManager.writeRunHandoff(run.workspacePath, run.id, {
+      stepDefId: fromStep.stepDefId,
+      stepName: fromStep.name,
+      fromAgentId: fromStep.agentId,
+      fromAgentName: fromAgent?.name ?? fromStep.agentId,
+      toAgentId: toStep.agentId,
+      round: fromStep.round,
+      kind: fromStep.kind,
+      model: fromStep.actualModel || fromStep.requestedModel,
+      roleLabel: fromStep.roleName ? `${fromStep.roleIcon ?? ''} ${fromStep.roleName}`.trim() : undefined,
+      intent: fromStep.intent,
+      didWhat: fromStep.didWhat,
+      artifactPaths: options?.artifactPaths,
+      verbatimContent: fullOutput,
+    });
+    this.emitIndexUpdated(run.workspacePath);
+    toStep.handoffFilePath = relPath;
+    toStep.handoffNote = this.buildHandoffPayload(fromStep, fullOutput, relPath, options?.headerLabel);
+  }
+
+  private buildHandoffPayload(
+    step: StepExecution,
+    fullOutput: string,
+    handoffRelPath: string,
+    headerLabel?: string,
+  ): string {
+    const INLINE_LIMIT = 4000;
     const parts: string[] = [];
+    if (headerLabel) {
+      parts.push(`【${headerLabel}】`);
+    }
+    parts.push(`【交接原文文件】.agent-hub/${handoffRelPath}`);
     if (step.intent) {
       parts.push(`【上一棒意图】${step.intent}`);
     }
     if (step.didWhat) {
-      parts.push(`【上一棒实际改动】${step.didWhat}`);
+      parts.push(`【上一棒简报】${step.didWhat}`);
     }
-    const trimmedDetail = detailText.trim();
-    if (trimmedDetail) {
-      parts.push(`【交接上下文】${trimmedDetail.slice(-500)}`);
+    const trimmed = fullOutput.trim();
+    if (trimmed) {
+      if (trimmed.length <= INLINE_LIMIT) {
+        parts.push(`【上一棒完整交接原文】\n${trimmed}`);
+      } else {
+        const head = trimmed.slice(0, 1800);
+        const tail = trimmed.slice(-1200);
+        parts.push(
+          [
+            `【交接原文较长 (${trimmed.length} 字符)，动手前必须先读取完整文件: .agent-hub/${handoffRelPath}】`,
+            `--- 原文开头摘录 ---\n${head}`,
+            `--- (中间省略 ${trimmed.length - 3000} 字符，请直接读取 .agent-hub/${handoffRelPath}) ---`,
+            `--- 原文结尾摘录 ---\n${tail}`,
+          ].join('\n'),
+        );
+      }
     }
     return parts.join('\n');
   }
@@ -1427,26 +1536,28 @@ export class Orchestrator {
       runRecordMd
         ? [
             '',
-            `=== 4.5 本轮运行决策与排坑记录 (.agent-hub/runs/${run.id}.md) ===`,
+            `=== 4.5 本轮运行决策与排坑记录 (.agent-hub/runs/${run.id}/decisions.md) ===`,
             '请严格遵守已确认决定与人类追加限制，严禁改回「已排除/失败的方案」中已否决的做法：',
             runRecordMd,
           ].join('\n')
         : '',
       '',
-      '=== 5. 当前任务与上一棒交接简报 ===',
+      '=== 5. 当前任务与上一棒交接原文 ===',
       `用户原始需求: ${run.prompt}`,
       `当前步骤: ${step.name} (round=${step.round})`,
       `步骤指令: ${stepInstruction}`,
       prevDidWhatSection,
-      step.handoffNote ? `上一棒 Handoff 摘要:\n${step.handoffNote}` : '',
+      step.handoffFilePath ? `上一棒完整交接文件路径（必读参考）: .agent-hub/${step.handoffFilePath}` : '',
+      step.handoffNote ? `上一棒交接内容:\n${step.handoffNote}` : '',
       `最近 Git 状态:\n${diffStat}`,
       '',
-      '=== 6. 透明行动简报与结构化协议要求 (严禁输出原始思维链) ===',
-      '请在公开回复中明确包含以下行动简报标签，方便人类指挥官审阅与下一棒无缝配合：',
+      '=== 6. 透明行动简报、原句引用与结构化协议要求 (严禁输出原始思维链) ===',
+      '1. 【逐条引用原句回执】若上一棒交接原文包含明确限制、接口要求或审查意见，请在回复中直接引用关键原句，并写清你做了什么改动、跑了什么验证；如有歧义请针对原句用 [NEED_HUMAN: 问题] 提问，严禁擅自改写原要求。',
+      '2. 【公开行动简报】请在公开回复中包含以下简报标签，方便人类在界面快速审阅（界面展示简报，交接文件保留你的原文）：',
       '- [INTENT: 一句话说明你打算干什么]',
       '- [DID: 简述你实际做了哪些改动、改了什么文件、遇到了什么取舍或注意点]',
       '- 可选记录（重要决策或踩坑时强烈建议）：[DECISION: 选了什么方案及原因]、[REJECTED: 试过并排除的方案及失败原因]、[VERIFIED: 测试/构建结果]',
-      '并在输出末尾附带结构化协议标记：[DONE] / [LGTM] / [CHANGES_REQUESTED] / [HANDOFF @agentId: reason] / [NEED_HUMAN: question]。',
+      '3. 输出末尾附带结构化协议标记：[DONE] / [LGTM] / [CHANGES_REQUESTED] / [HANDOFF @agentId: reason] / [NEED_HUMAN: question]。',
     ]
       .filter(Boolean)
       .join('\n');

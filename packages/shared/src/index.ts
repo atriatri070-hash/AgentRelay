@@ -194,6 +194,8 @@ export interface StepExecution {
   finishedAt?: string;
   summary?: string;
   handoffNote?: string;
+  /** Relative path under .agent-hub/ to the full verbatim handoff document for this step */
+  handoffFilePath?: string;
   channelId?: string;
   gateOutput?: string;
   error?: string;

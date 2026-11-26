@@ -1167,4 +1167,110 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
       );
     }
   });
+
+  it('长交接原文完整落盘 .agent-hub/runs/<runId>/handoffs/，开头关键限制不截断，界面与公共区仍只展示简报', async () => {
+    const ws = createTempDir('relay-ws-verbatim-');
+    const dataDir = createTempDir('relay-data-verbatim-');
+    const store = new ConfigStore({ dataDir });
+    const hub = new HubManager();
+    const git = new GitManager();
+    const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+
+    const CRITICAL_HEAD_RULE = '关键限制：必须保留旧接口 /api/v1/users 的返回字段，并修复 src/auth.ts 第 42 行空值处理。';
+    const LONG_FILLER = '背景分析与模块说明细节。'.repeat(180); // ~2160 chars (> 500 char old truncation limit)
+    const VERY_LONG_FILLER = '详细实现变更日志与排查过程记录。'.repeat(280); // ~4480 chars (> 4000 inline limit)
+    const SECOND_HEAD_RULE = '实现核心限制：绝不能修改既有数据库迁移脚本 001_init.sql。';
+
+    const capturedPrompts: Record<string, string> = {};
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      const stepKey = step?.stepDefId ?? ctx.stepId;
+      capturedPrompts[stepKey] = ctx.prompt;
+
+      if (stepKey === 'plan') {
+        return {
+          output: [
+            CRITICAL_HEAD_RULE,
+            LONG_FILLER,
+            '[INTENT: 输出完整架构方案与接口限制]',
+            '[DID: 已输出方案并明确第 42 行空值修复要求]',
+            '[DONE]',
+          ].join('\n'),
+          summary: '计划完成',
+          exitCode: 0,
+        };
+      }
+      if (stepKey === 'implement') {
+        return {
+          output: [
+            SECOND_HEAD_RULE,
+            VERY_LONG_FILLER,
+            '[INTENT: 按方案修复第 42 行空值处理]',
+            '[DID: 已保留旧接口并修复 auth.ts:42 空值判断，单测全过]',
+            '[DONE]',
+          ].join('\n'),
+          summary: '实现完成',
+          exitCode: 0,
+        };
+      }
+      if (stepKey === 'review') {
+        return {
+          output: '[INTENT: 核对原句限制与实现改动]\n[DID: 确认旧接口保留且第 42 行已修复]\n[LGTM]',
+          summary: '审查通过',
+          exitCode: 0,
+        };
+      }
+      return {
+        output: '[INTENT: 运行回归验证]\n[DID: 回归验证全部通过]\n[DONE]',
+        summary: '验证通过',
+        exitCode: 0,
+      };
+    };
+
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager: hub,
+      gitManager: git,
+      registry,
+      simCooldownMs: 0,
+    });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '验证长交接不截断开头限制',
+      workspacePath: ws,
+      simulationMode: false,
+      autoApprove: true,
+    });
+
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.ok(completed);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.handoffRecordPath, `runs/${run.id}/decisions.md`);
+
+    // 1. 中等长度 (>500 且 <=4000)：implement 步直接收到 plan 开头的完整关键原句，并附带原句引用要求与交接文件路径
+    assert.ok(capturedPrompts.implement.includes(CRITICAL_HEAD_RULE), '下一棒必须完整收到开头关键限制原句');
+    assert.ok(capturedPrompts.implement.includes('逐条引用原句回执'), '提示词应要求下一棒引用关键原句');
+    const implStep = completed.steps.find((s) => s.stepDefId === 'implement')!;
+    assert.ok(implStep.handoffFilePath?.startsWith(`runs/${run.id}/handoffs/01-plan.md`));
+    const handoff1Content = hub.readHubFile(ws, implStep.handoffFilePath!);
+    assert.ok(handoff1Content.includes(CRITICAL_HEAD_RULE));
+    assert.ok(handoff1Content.includes(LONG_FILLER));
+
+    // 2. 超长原文 (>4000)：review 步既收到开头关键限制原句，也收到必读完整文件路径，且磁盘文件 100% 完整无删减
+    assert.ok(capturedPrompts.review.includes(SECOND_HEAD_RULE), '超长交接也必须保留开头关键原句');
+    assert.ok(capturedPrompts.review.includes('动手前必须先读取完整文件'), '超长交接应提示必读完整交接文件');
+    const reviewStep = completed.steps.find((s) => s.stepDefId === 'review')!;
+    assert.ok(reviewStep.handoffFilePath?.startsWith(`runs/${run.id}/handoffs/02-implement.md`));
+    const handoff2Content = hub.readHubFile(ws, reviewStep.handoffFilePath!);
+    assert.ok(handoff2Content.includes(VERY_LONG_FILLER), '落盘文件必须保存 100% 完整原文');
+
+    // 3. 界面看简报（step.summary 与公共区消息不包含大段刷屏原文）
+    const planStep = completed.steps.find((s) => s.stepDefId === 'plan')!;
+    assert.ok((planStep.summary ?? '').length <= 200);
+    assert.ok(!(planStep.summary ?? '').includes(LONG_FILLER));
+    const publicMsgs = hub.getPublicMessages(ws);
+    assert.ok(publicMsgs.every((m) => !m.content.includes(LONG_FILLER) && !m.content.includes(VERY_LONG_FILLER)));
+  });
 });

@@ -47,6 +47,13 @@ interface ActiveRunControl {
   runningPromise?: Promise<void>;
 }
 
+interface TurnResult {
+  output: string;
+  summary?: string;
+  handoffContent?: string;
+  artifactPaths?: string[];
+}
+
 export class Orchestrator {
   private readonly store: ConfigStore;
   private readonly hubManager: HubManager;
@@ -581,7 +588,7 @@ export class Orchestrator {
     control: ActiveRunControl;
     role: 'primary' | 'partner' | 'diplomat' | 'counterpart';
     forceLgtmInSim?: boolean;
-  }): Promise<string> {
+  }): Promise<TurnResult> {
     const { run, step, agent, instruction, control, role, forceLgtmInSim } = options;
 
     if (!agent.enabled) {
@@ -752,7 +759,7 @@ export class Orchestrator {
           content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「重要任务严格暂停」策略交由人工决策。`,
         });
         const needHumanMsg = `[NEED_HUMAN: 步骤「${step.name}」原会话 (${failedSessionId}) 续接失败（${result.error}）。为避免丢失上下文影响质量，已暂停等待你决定：点击「批准继续」或「补充指令并重跑」将携带 .agent-hub/runs/${run.id}/decisions.md 交接记录新开会话重新执行本步（不会跳过），或点击「拒绝并终止」。]`;
-        return needHumanMsg;
+        return { output: needHumanMsg };
       }
     }
 
@@ -889,7 +896,17 @@ export class Orchestrator {
       content: result.summary || `${agent.name} 完成本轮响应`,
     });
 
-    return result.output;
+    return {
+      output: result.output,
+      summary: result.summary,
+      handoffContent: result.handoffContent,
+      artifactPaths: result.artifactPaths,
+    };
+  }
+
+  private mergeArtifactPaths(base?: string[], extra?: string[]): string[] | undefined {
+    const merged = Array.from(new Set([...(base ?? []), ...(extra ?? [])].filter(Boolean)));
+    return merged.length > 0 ? merged : undefined;
   }
 
   private async executeHandoffStep(
@@ -909,7 +926,7 @@ export class Orchestrator {
     run.updatedAt = new Date().toISOString();
     this.saveAndBroadcastRun(run);
 
-    const output = await this.runAgentTurn({
+    const turn = await this.runAgentTurn({
       run,
       step,
       agent,
@@ -922,7 +939,12 @@ export class Orchestrator {
 
     const latestRun = this.store.getRun(run.id) ?? run;
     const latestStep = latestRun.steps[latestRun.currentStepIndex];
-    const parsed = parseTurnOutcome(output);
+    const parsed = parseTurnOutcome(turn.output);
+    const handoffText = turn.handoffContent ?? turn.output;
+    const artifactPaths = this.mergeArtifactPaths(
+      stepDef?.outputArtifact ? [`.agent-hub/public/${stepDef.outputArtifact}`] : undefined,
+      turn.artifactPaths,
+    );
 
     if (parsed.needHuman) {
       this.pauseForHuman(latestRun, latestStep, parsed.needHuman);
@@ -950,12 +972,12 @@ export class Orchestrator {
       }
     }
 
-    latestStep.summary = this.buildUiStepSummary(latestStep, output);
+    latestStep.summary = this.buildUiStepSummary(latestStep, turn.output, turn.summary);
 
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
-      this.applyStepHandoff(latestRun, latestStep, nextStep, output, {
-        artifactPaths: stepDef?.outputArtifact ? [`.agent-hub/public/${stepDef.outputArtifact}`] : undefined,
+      this.applyStepHandoff(latestRun, latestStep, nextStep, handoffText, {
+        artifactPaths,
       });
       this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
         nextStep: `交棒给 ${nextStep.agentId} 执行「${nextStep.name}」（交接原文: .agent-hub/${nextStep.handoffFilePath}）`,
@@ -973,8 +995,8 @@ export class Orchestrator {
         roleLabel: latestStep.roleName ? `${latestStep.roleIcon ?? ''} ${latestStep.roleName}`.trim() : undefined,
         intent: latestStep.intent,
         didWhat: latestStep.didWhat,
-        artifactPaths: stepDef?.outputArtifact ? [`.agent-hub/public/${stepDef.outputArtifact}`] : undefined,
-        verbatimContent: output,
+        artifactPaths,
+        verbatimContent: handoffText,
       });
       this.emitIndexUpdated(latestRun.workspacePath);
     }
@@ -1000,7 +1022,7 @@ export class Orchestrator {
     run.updatedAt = new Date().toISOString();
     this.saveAndBroadcastRun(run);
 
-    const output = await this.runAgentTurn({
+    const turn = await this.runAgentTurn({
       run,
       step,
       agent: reviewer,
@@ -1013,7 +1035,8 @@ export class Orchestrator {
 
     const latestRun = this.store.getRun(run.id) ?? run;
     const latestStep = latestRun.steps[latestRun.currentStepIndex];
-    const parsed = parseTurnOutcome(output);
+    const parsed = parseTurnOutcome(turn.output);
+    const handoffText = turn.handoffContent ?? turn.output;
 
     if (parsed.needHuman) {
       this.pauseForHuman(latestRun, latestStep, parsed.needHuman);
@@ -1025,7 +1048,7 @@ export class Orchestrator {
       fromAgentId: reviewer.id,
       toAgentId: partnerId,
       roleTag: 'reviewer',
-      content: output,
+      content: handoffText,
       round: latestStep.round,
       runId: latestRun.id,
     });
@@ -1046,8 +1069,9 @@ export class Orchestrator {
           latestRun.steps[i].status = 'pending';
           latestRun.steps[i].finishedAt = undefined;
         }
-        this.applyStepHandoff(latestRun, latestStep, latestRun.steps[targetIndex], output, {
+        this.applyStepHandoff(latestRun, latestStep, latestRun.steps[targetIndex], handoffText, {
           headerLabel: `审查打回 Round ${latestStep.round}`,
+          artifactPaths: turn.artifactPaths,
         });
         this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
           nextStep: `审查第 ${latestStep.round} 轮打回给 ${latestRun.steps[targetIndex].agentId} 修复（原文: .agent-hub/${latestRun.steps[targetIndex].handoffFilePath}）`,
@@ -1085,11 +1109,13 @@ export class Orchestrator {
       }
     }
 
-    latestStep.summary = this.buildUiStepSummary(latestStep, output);
+    latestStep.summary = this.buildUiStepSummary(latestStep, turn.output, turn.summary);
 
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
-      this.applyStepHandoff(latestRun, latestStep, nextStep, output);
+      this.applyStepHandoff(latestRun, latestStep, nextStep, handoffText, {
+        artifactPaths: turn.artifactPaths,
+      });
       this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
         nextStep: `审查通过，交棒给 ${nextStep.agentId} 执行「${nextStep.name}」（原文: .agent-hub/${nextStep.handoffFilePath}）`,
       });
@@ -1106,7 +1132,8 @@ export class Orchestrator {
         roleLabel: latestStep.roleName ? `${latestStep.roleIcon ?? ''} ${latestStep.roleName}`.trim() : undefined,
         intent: latestStep.intent,
         didWhat: latestStep.didWhat,
-        verbatimContent: output,
+        artifactPaths: turn.artifactPaths,
+        verbatimContent: handoffText,
       });
       this.emitIndexUpdated(latestRun.workspacePath);
     }
@@ -1135,6 +1162,9 @@ export class Orchestrator {
 
     let agreed = false;
     let lastSummary = '';
+    let lastOutput = '';
+    let lastUiSummary: string | undefined;
+    let lastArtifactPaths: string[] | undefined;
 
     for (let r = step.round + 1; r <= step.maxRounds; r++) {
       if (control.pauseRequested || control.cancelRequested) return;
@@ -1143,7 +1173,7 @@ export class Orchestrator {
       this.saveAndBroadcastRun(this.syncStepIntoRun(run.id, step));
 
       // 1. Diplomat opening / constraint reminder
-      const diplomatOutput = await this.runAgentTurn({
+      const diplomatTurn = await this.runAgentTurn({
         run,
         step,
         agent: diplomat,
@@ -1157,18 +1187,19 @@ export class Orchestrator {
 
       if (control.pauseRequested || control.cancelRequested) return;
 
+      const diplomatContent = diplomatTurn.handoffContent ?? diplomatTurn.output;
       const diplomatDm = this.hubManager.appendDirectMessage(run.workspacePath, {
         channelId,
         fromAgentId: diplomat.id,
         toAgentId: partner.id,
         roleTag: 'diplomat',
-        content: diplomatOutput,
+        content: diplomatContent,
         round: r,
         runId: run.id,
       });
       this.callbacks.onDirectMessage?.(diplomatDm);
 
-      const diplomatParsed = parseTurnOutcome(diplomatOutput);
+      const diplomatParsed = parseTurnOutcome(diplomatTurn.output);
       if (diplomatParsed.needHuman) {
         const latest = this.syncStepIntoRun(run.id, step);
         this.pauseForHuman(latest, latest.steps[latest.currentStepIndex], diplomatParsed.needHuman);
@@ -1177,31 +1208,35 @@ export class Orchestrator {
 
       if (r >= 2 && diplomatParsed.lgtm && !diplomatParsed.changesRequested) {
         agreed = true;
-        lastSummary = diplomatOutput;
+        lastSummary = diplomatContent;
+        lastOutput = diplomatTurn.output;
+        lastUiSummary = diplomatTurn.summary;
+        lastArtifactPaths = diplomatTurn.artifactPaths;
         break;
       }
 
       // 2. Counterpart response
-      const counterpartOutput = await this.runAgentTurn({
+      const counterpartTurn = await this.runAgentTurn({
         run,
         step,
         agent: partner,
-        instruction: `外交官 @${diplomat.id} 要求如下：\n${diplomatOutput}\n请给出具体到文件、行号与 diff 的可执行技术方案，严禁空泛安全套话；达成一致时在末尾输出 [LGTM]。`,
+        instruction: `外交官 @${diplomat.id} 要求如下：\n${diplomatContent}\n请给出具体到文件、行号与 diff 的可执行技术方案，严禁空泛安全套话；达成一致时在末尾输出 [LGTM]。`,
         control,
         role: 'counterpart',
       });
 
       if (control.pauseRequested || control.cancelRequested) return;
 
-      const fluffCheck = detectGenericSafetyFluff(counterpartOutput);
-      const counterpartParsed = parseTurnOutcome(counterpartOutput);
+      const counterpartContent = counterpartTurn.handoffContent ?? counterpartTurn.output;
+      const fluffCheck = detectGenericSafetyFluff(counterpartContent);
+      const counterpartParsed = parseTurnOutcome(counterpartTurn.output);
 
       const counterpartDm = this.hubManager.appendDirectMessage(run.workspacePath, {
         channelId,
         fromAgentId: partner.id,
         toAgentId: diplomat.id,
         roleTag: 'counterpart',
-        content: counterpartOutput,
+        content: counterpartContent,
         round: r,
         runId: run.id,
       });
@@ -1234,22 +1269,23 @@ export class Orchestrator {
       if (counterpartParsed.lgtm && !counterpartParsed.changesRequested) {
         // Final diplomat confirmation to persist plan.md artifact
         step.round = r + 1;
-        const confirmOutput = await this.runAgentTurn({
+        const confirmTurn = await this.runAgentTurn({
           run,
           step,
           agent: diplomat,
-          instruction: `对方已输出可执行方案并确认 [LGTM]：\n${counterpartOutput}\n请汇总定稿并写入 .agent-hub/public/plan.md，末尾输出 [LGTM]。`,
+          instruction: `对方已输出可执行方案并确认 [LGTM]：\n${counterpartContent}\n请汇总定稿并写入 .agent-hub/public/plan.md，末尾输出 [LGTM]。`,
           control,
           role: 'diplomat',
         });
         if (control.abortController.signal.aborted) return;
-        const confirmation = parseTurnOutcome(confirmOutput);
+        const confirmContent = confirmTurn.handoffContent ?? confirmTurn.output;
+        const confirmation = parseTurnOutcome(confirmTurn.output);
         const confirmDm = this.hubManager.appendDirectMessage(run.workspacePath, {
           channelId,
           fromAgentId: diplomat.id,
           toAgentId: partner.id,
           roleTag: 'diplomat',
-          content: confirmOutput,
+          content: confirmContent,
           round: r,
           runId: run.id,
         });
@@ -1260,11 +1296,14 @@ export class Orchestrator {
           return;
         }
         agreed = confirmation.lgtm && !confirmation.changesRequested;
-        lastSummary = confirmOutput;
+        lastSummary = confirmContent;
+        lastOutput = confirmTurn.output;
+        lastUiSummary = confirmTurn.summary;
+        lastArtifactPaths = confirmTurn.artifactPaths;
         break;
       }
 
-      step.handoffNote = counterpartOutput;
+      step.handoffNote = counterpartContent;
     }
 
     const latestRun = this.syncStepIntoRun(run.id, step);
@@ -1279,12 +1318,12 @@ export class Orchestrator {
       return;
     }
 
-    latestStep.summary = this.buildUiStepSummary(latestStep, lastSummary || '对线完成');
+    latestStep.summary = this.buildUiStepSummary(latestStep, lastOutput || lastSummary || '对线完成', lastUiSummary);
 
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
       this.applyStepHandoff(latestRun, latestStep, nextStep, lastSummary || '对线完成', {
-        artifactPaths: ['.agent-hub/public/plan.md'],
+        artifactPaths: this.mergeArtifactPaths(['.agent-hub/public/plan.md'], lastArtifactPaths),
       });
       latestRun.hopsUsed = control.circuitBreaker.recordHop();
     }
@@ -1307,7 +1346,7 @@ export class Orchestrator {
     run.updatedAt = new Date().toISOString();
     this.saveAndBroadcastRun(run);
 
-    const output = await this.runAgentTurn({
+    const turn = await this.runAgentTurn({
       run,
       step,
       agent,
@@ -1322,7 +1361,8 @@ export class Orchestrator {
 
     const latestRun = this.store.getRun(run.id) ?? run;
     const latestStep = latestRun.steps[latestRun.currentStepIndex];
-    const parsed = parseTurnOutcome(output);
+    const parsed = parseTurnOutcome(turn.output);
+    const handoffText = turn.handoffContent ?? turn.output;
 
     if (parsed.needHuman) {
       this.pauseForHuman(latestRun, latestStep, parsed.needHuman);
@@ -1333,7 +1373,7 @@ export class Orchestrator {
       return;
     }
 
-    latestStep.summary = this.buildUiStepSummary(latestStep, output);
+    latestStep.summary = this.buildUiStepSummary(latestStep, turn.output, turn.summary);
 
     if (parsed.handoff) {
       const targetId = parsed.handoff.targetAgentId;
@@ -1364,8 +1404,9 @@ export class Orchestrator {
         round: 0,
         maxRounds: 1,
       };
-      this.applyStepHandoff(latestRun, latestStep, nextStep, output, {
+      this.applyStepHandoff(latestRun, latestStep, nextStep, handoffText, {
         headerLabel: `动态交棒原因: ${parsed.handoff.reason}`,
+        artifactPaths: turn.artifactPaths,
       });
       latestRun.steps.push(nextStep);
     }
@@ -1400,9 +1441,13 @@ export class Orchestrator {
     return model;
   }
 
-  private buildUiStepSummary(step: StepExecution, fallbackOutput: string): string {
+  private buildUiStepSummary(step: StepExecution, fallbackOutput: string, explicitSummary?: string): string {
     if (step.didWhat?.trim()) {
       return step.didWhat.trim().slice(0, 200);
+    }
+    const agent = this.store.getAgent(step.agentId);
+    if (agent?.driver === 'standby-bridge' && explicitSummary?.trim()) {
+      return explicitSummary.trim().slice(0, 200);
     }
     if (step.intent?.trim()) {
       return step.intent.trim().slice(0, 200);
@@ -1511,6 +1556,30 @@ export class Orchestrator {
             .join('\n')
         : '(无未读公共区新消息)';
 
+    let handoffPathLine = step.handoffFilePath
+      ? `上一棒完整交接文件路径（必读参考）: .agent-hub/${step.handoffFilePath}`
+      : '';
+    let handoffContentLine = step.handoffNote ? `上一棒交接内容:\n${step.handoffNote}` : '';
+    if (agent.driver === 'openai-compat' && step.handoffFilePath) {
+      try {
+        const rawHandoff = this.hubManager.readHubFile(run.workspacePath, step.handoffFilePath).trim();
+        const API_INLINE_MAX = 64_000;
+        const inlineHandoff = rawHandoff.length > API_INLINE_MAX
+          ? `${rawHandoff.slice(0, API_INLINE_MAX)}\n\n[注：交接原文已达 ${API_INLINE_MAX} 字符安全上限，超出部分已截断]`
+          : rawHandoff;
+        const headerMatch = step.handoffNote?.match(/^【(?!交接原文|上一棒)[^】]+】/);
+        const headerPrefix = headerMatch ? `${headerMatch[0]}\n` : '';
+        const extraFeedback =
+          step.handoffNote && !step.handoffNote.includes('【交接原文文件】')
+            ? `\n补充人工指令:\n${step.handoffNote}`
+            : '';
+        handoffPathLine = `上一棒完整交接文件（已为 API Agent 完整内联）: .agent-hub/${step.handoffFilePath}`;
+        handoffContentLine = `上一棒完整交接原文:\n${headerPrefix}${inlineHandoff}${extraFeedback}`;
+      } catch {
+        // Fallback to step.handoffNote when handoff file is unavailable
+      }
+    }
+
     const runRecordMd = this.hubManager.getRunRecordMarkdown(run.workspacePath, run.id).trim();
     const prompt = [
       '=== 1. Agent 基础说明与当前所戴角色帽子 ===',
@@ -1547,8 +1616,8 @@ export class Orchestrator {
       `当前步骤: ${step.name} (round=${step.round})`,
       `步骤指令: ${stepInstruction}`,
       prevDidWhatSection,
-      step.handoffFilePath ? `上一棒完整交接文件路径（必读参考）: .agent-hub/${step.handoffFilePath}` : '',
-      step.handoffNote ? `上一棒交接内容:\n${step.handoffNote}` : '',
+      handoffPathLine,
+      handoffContentLine,
       `最近 Git 状态:\n${diffStat}`,
       '',
       '=== 6. 透明行动简报、原句引用与结构化协议要求 (严禁输出原始思维链) ===',

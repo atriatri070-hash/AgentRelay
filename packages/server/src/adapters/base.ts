@@ -46,6 +46,8 @@ export interface AdapterRunContext {
 export interface AdapterRunResult {
   output: string;
   summary?: string;
+  handoffContent?: string;
+  artifactPaths?: string[];
   actualModel?: string;
   sessionId?: string;
   resumeFailed?: boolean;
@@ -297,6 +299,33 @@ export function extractSessionIdFromLine(line: string): string | undefined {
   }
 }
 
+const SESSION_RESUME_ERROR_PATTERNS: RegExp[] = [
+  /\b(?:sessions?|threads?|conversations?)(?:[_\s-]+id)?\b[^.!?\r\n]{0,40}\b(?:not\s+found|invalid|expired|unknown|missing|does\s+not\s+exist|do\s+not\s+exist|doesn't\s+exist|no\s+such|corrupt(?:ed)?|unavailable)\b/i,
+  /\b(?:not\s+found|invalid|expired|unknown|missing|no\s+such|corrupt(?:ed)?|unavailable)\b[^.!?\r\n]{0,40}\b(?:sessions?|threads?|conversations?)(?:[_\s-]+id)?\b/i,
+  /\bno\s+(?:sessions?|threads?|conversations?)\b[^.!?\r\n]{0,40}\bfound\b/i,
+  /\b(?:failed\s+to\s+resume|cannot\s+resume|can't\s+resume|unable\s+to\s+resume|could\s+not\s+resume)\b/i,
+  /\bresume(?:\s+(?:session|thread|conversation|id))?\b[^.!?\r\n]{0,30}\b(?:not\s+found|invalid|expired|missing|does\s+not\s+exist|do\s+not\s+exist|doesn't\s+exist|no\s+such|corrupt(?:ed)?|failed)\b/i,
+  /(?:会话|线程|对话|续接)[^\r\n。！？]{0,20}(?:无法找到|找不到|未找到|已失效|失效|已过期|过期|不存在|无效|损坏)/,
+  /(?:无法找到|找不到|未找到|无效|损坏)[^\r\n。！？]{0,20}(?:会话|线程|对话)/,
+];
+
+/**
+ * Determine whether CLI stderr/error text explicitly indicates a broken/missing
+ * session or thread rather than a generic auth, rate-limit, network, or flag/model error.
+ */
+export function isSessionResumeError(errText: string): boolean {
+  const trimmed = errText.trim();
+  if (!trimmed) return false;
+  for (const line of trimmed.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean) continue;
+    if (SESSION_RESUME_ERROR_PATTERNS.some((re) => re.test(clean))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function spawnCliProcess(options: CliSpawnOptions): Promise<AdapterRunResult> {
   const { ctx, parseStdoutLine } = options;
   const { agent, workspacePath, prompt, signal, runId, stepId, onEvent } = ctx;
@@ -493,14 +522,16 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
         return;
       }
       if (code !== 0) {
-        const errDetail = stderrLines.slice(-5).join('\n') || `进程退出码 ${code}`;
+        const stderrDetail = stderrLines.slice(-5).join('\n');
+        const fallbackStdout = !hasSideEffectOrOutput ? stdoutLines.slice(-5).join('\n') : '';
+        const errDetail = stderrDetail || fallbackStdout || `进程退出码 ${code}`;
         const msg = `CLI 执行失败 (exit=${code}): ${errDetail}`;
         onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
         finish({
           output,
           sessionId: capturedSessionId,
-          // Only safe to treat as resume startup failure if no tool/file/message progress occurred
-          resumeFailed: Boolean(ctx.resumeSessionId) && !hasSideEffectOrOutput,
+          // Only treat as resume failure when no progress occurred and the error explicitly indicates session/thread invalidity
+          resumeFailed: Boolean(ctx.resumeSessionId) && !hasSideEffectOrOutput && isSessionResumeError(errDetail),
           error: msg,
           exitCode: code ?? 1,
         });

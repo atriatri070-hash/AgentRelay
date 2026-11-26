@@ -627,8 +627,27 @@ export class HubManager {
 
   private resolveSafeRunPath(workspacePath: string, ...segments: string[]): string {
     const hubDir = this.getHubDir(workspacePath);
+    if (fs.lstatSync(hubDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error('.agent-hub 的存储路径不能使用符号链接');
+    }
     const rel = segments.length > 0 ? path.join('runs', ...segments) : 'runs';
     return this.resolveSafePath(hubDir, rel);
+  }
+
+  private normalizeRunRecord(raw: Partial<RunHandoffRecord>, fallbackId: string): RunHandoffRecord {
+    const list = (val: unknown): string[] =>
+      Array.isArray(val) ? val.filter((item): item is string => typeof item === 'string') : [];
+    return {
+      runId: typeof raw.runId === 'string' && raw.runId.trim() ? raw.runId : fallbackId,
+      pipelineName: typeof raw.pipelineName === 'string' && raw.pipelineName.trim() ? raw.pipelineName : '运行任务',
+      goal: typeof raw.goal === 'string' ? raw.goal : '',
+      decisions: list(raw.decisions),
+      rejected: list(raw.rejected),
+      humanConstraints: list(raw.humanConstraints),
+      verifications: list(raw.verifications),
+      nextStep: typeof raw.nextStep === 'string' ? raw.nextStep : undefined,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+    };
   }
 
   public initRunRecord(
@@ -645,6 +664,12 @@ export class HubManager {
     fs.mkdirSync(handoffsDir, { recursive: true });
     const existing = this.getRunRecord(workspacePath, safeId);
     if (existing) {
+      const newJsonPath = this.resolveSafeRunPath(workspacePath, safeId, 'decisions.json');
+      const newMdPath = this.resolveSafeRunPath(workspacePath, safeId, 'decisions.md');
+      if (!fs.existsSync(newJsonPath) || !fs.existsSync(newMdPath)) {
+        this.writeRunRecord(workspacePath, existing);
+        this.refreshIndex(workspacePath);
+      }
       return { record: existing, relPath: `runs/${safeId}/decisions.md` };
     }
     const record: RunHandoffRecord = {
@@ -665,9 +690,16 @@ export class HubManager {
   public getRunRecord(workspacePath: string, runId: string): RunHandoffRecord | undefined {
     const safeId = this.sanitizeChannelId(runId);
     const jsonPath = this.resolveSafeRunPath(workspacePath, safeId, 'decisions.json');
-    if (!fs.existsSync(jsonPath)) return undefined;
+    const legacyJsonPath = this.resolveSafeRunPath(workspacePath, `${safeId}.json`);
+    const targetPath = fs.existsSync(jsonPath)
+      ? jsonPath
+      : fs.existsSync(legacyJsonPath)
+        ? legacyJsonPath
+        : undefined;
+    if (!targetPath) return undefined;
     try {
-      return JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as RunHandoffRecord;
+      const parsed = JSON.parse(fs.readFileSync(targetPath, 'utf8')) as Partial<RunHandoffRecord>;
+      return this.normalizeRunRecord(parsed, safeId);
     } catch {
       return undefined;
     }
@@ -676,12 +708,23 @@ export class HubManager {
   public getRunRecordMarkdown(workspacePath: string, runId: string): string {
     const safeId = this.sanitizeChannelId(runId);
     const mdPath = this.resolveSafeRunPath(workspacePath, safeId, 'decisions.md');
-    if (!fs.existsSync(mdPath)) return '';
-    try {
-      return fs.readFileSync(mdPath, 'utf8');
-    } catch {
-      return '';
+    if (fs.existsSync(mdPath)) {
+      try {
+        return fs.readFileSync(mdPath, 'utf8');
+      } catch {
+        return '';
+      }
     }
+    const legacyMdPath = this.resolveSafeRunPath(workspacePath, `${safeId}.md`);
+    if (fs.existsSync(legacyMdPath)) {
+      try {
+        return fs.readFileSync(legacyMdPath, 'utf8');
+      } catch {
+        return '';
+      }
+    }
+    const legacyRecord = this.getRunRecord(workspacePath, safeId);
+    return legacyRecord ? this.renderRunRecordMarkdown(legacyRecord) : '';
   }
 
   public writeRunHandoff(
@@ -800,19 +843,11 @@ export class HubManager {
     return updated;
   }
 
-  private writeRunRecord(workspacePath: string, record: RunHandoffRecord): void {
-    const runDir = this.resolveSafeRunPath(workspacePath, record.runId);
-    fs.mkdirSync(runDir, { recursive: true });
-    const jsonPath = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.json');
-    const mdPath = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.md');
-    const tmpJson = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.json.tmp');
-    fs.writeFileSync(tmpJson, JSON.stringify(record, null, 2), 'utf8');
-    fs.renameSync(tmpJson, jsonPath);
-
+  private renderRunRecordMarkdown(record: RunHandoffRecord): string {
     const renderList = (items: string[], emptyText: string) =>
       items.length > 0 ? items.map((item) => `- ${item}`).join('\n') : `- ${emptyText}`;
 
-    const markdown = [
+    return [
       `# 运行交接与决策记录 (${record.runId})`,
       '',
       `- 流程: ${record.pipelineName}`,
@@ -835,7 +870,18 @@ export class HubManager {
       record.nextStep ? `- ${record.nextStep}` : '- （按流水线继续推进）',
       '',
     ].join('\n');
+  }
 
+  private writeRunRecord(workspacePath: string, record: RunHandoffRecord): void {
+    const runDir = this.resolveSafeRunPath(workspacePath, record.runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const jsonPath = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.json');
+    const mdPath = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.md');
+    const tmpJson = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.json.tmp');
+    fs.writeFileSync(tmpJson, JSON.stringify(record, null, 2), 'utf8');
+    fs.renameSync(tmpJson, jsonPath);
+
+    const markdown = this.renderRunRecordMarkdown(record);
     const tmpMd = this.resolveSafeRunPath(workspacePath, record.runId, 'decisions.md.tmp');
     fs.writeFileSync(tmpMd, markdown, 'utf8');
     fs.renameSync(tmpMd, mdPath);

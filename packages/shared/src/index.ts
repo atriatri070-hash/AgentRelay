@@ -237,6 +237,8 @@ export type HandoffAction = 'done' | 'lgtm' | 'changes_requested' | 'need_human'
 export interface HandoffResult {
   outcome: HandoffAction;
   summary: string;
+  verbatimContent?: string;
+  artifactPath?: string;
   nextAgentId?: string;
   actualModel?: string;
   intent?: string;

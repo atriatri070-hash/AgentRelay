@@ -81,6 +81,21 @@ function startMockControlTower() {
         );
         return;
       }
+      if (url === '/api/mcp/ack-handoff') {
+        res.end(
+          JSON.stringify({
+            id: body.taskId,
+            status: 'acked',
+            result: {
+              outcome: body.outcome ?? 'done',
+              summary: body.resultSummary,
+              verbatimContent: body.verbatimContent,
+              artifactPath: body.artifactPath,
+            },
+          }),
+        );
+        return;
+      }
 
       res.statusCode = 404;
       res.end(JSON.stringify({ error: 'Not Found' }));
@@ -223,6 +238,35 @@ describe('MCP JSON-RPC 协议与工具调度', () => {
       assert.equal(requests[0].body.workspacePath, 'E:\\DemoRepo');
       assert.equal(requests[5].body.fromAgentId, 'antigravity');
       assert.equal(requests[5].body.toAgentId, 'claude');
+
+      // Verify relay_ack_handoff forwards verbatimContent (without escaping brackets) and artifactPath
+      const ackTool = tools.find((t) => t.name === 'relay_ack_handoff') as unknown as {
+        inputSchema: { properties: Record<string, unknown> };
+      };
+      assert.ok(ackTool.inputSchema.properties.verbatimContent);
+      assert.ok(ackTool.inputSchema.properties.artifactPath);
+      const verbatimPayload = 'const x = arr[0];\n[KEEP_RAW]\n' + '明细。'.repeat(1600);
+      const ackResp = await handle({
+        jsonrpc: '2.0',
+        id: 16,
+        method: 'tools/call',
+        params: {
+          name: 'relay_ack_handoff',
+          arguments: {
+            taskId: 'ho_1',
+            claimToken: 'tok_1',
+            resultSummary: '已完成修复（简报）',
+            verbatimContent: verbatimPayload,
+            artifactPath: '.agent-hub/public/plan.md',
+            outcome: 'done',
+          },
+        },
+      });
+      assert.equal((ackResp?.result as { isError?: boolean }).isError, undefined);
+      assert.equal(requests[6].url, '/api/mcp/ack-handoff');
+      assert.equal(requests[6].body.resultSummary, '已完成修复（简报）');
+      assert.equal(requests[6].body.verbatimContent, verbatimPayload);
+      assert.equal(requests[6].body.artifactPath, '.agent-hub/public/plan.md');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

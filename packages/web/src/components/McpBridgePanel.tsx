@@ -82,7 +82,7 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
           ...(standbyModelId ? ['--model', standbyModelId] : [])
         ].map((value, idx) => (idx === 0 ? value : `"${value.replaceAll('"', '\\"')}"`)).join(' '),
         '收到 wake: true 后，使用 task 中的工作区和指令。任务已经领取，保留 task.id 与 claimToken，并用 relay_read_hub 获取规则。后续 MCP 调用都传入 task.workspacePath。',
-        '完成后调用 relay_ack_handoff，提供 taskId、claimToken、workspacePath、实际模型和公开的 resultSummary。审查用 lgtm/changes_requested，普通完成用 done，动态交棒用 handoff 并指定 nextAgentId。等待人的决定用 need_human。发布简报时不要包含领取凭据。',
+        '完成后调用 relay_ack_handoff，提供 taskId、claimToken、workspacePath、实际模型，并用 resultSummary 提交给界面展示的精简简报；若需向下一棒完整传递长方案或含方括号的代码/原句，请同时填入 verbatimContent（原样落盘并交棒，不做转义），有产物文件时可传 artifactPath。审查用 lgtm/changes_requested，普通完成用 done，动态交棒用 handoff 并指定 nextAgentId。等待人的决定用 need_human。发布简报时不要包含领取凭据。',
         '需要更长时间时调用 relay_renew_handoff。任务失败或被停止时调用 relay_fail_handoff。每次提交完成或失败后，重新运行待命命令。',
       ].join('\n')
     : '';
@@ -189,7 +189,7 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
             <section className="space-y-2 rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-4">
               <h2 className="text-sm font-semibold">桌面待命</h2>
               <p className="text-xs text-[var(--text-secondary)]">
-                先在成员管理为 Antigravity 启用桌面待命。选好桌面会话里的模型后，复制指令发送给该会话。
+                先在成员管理为 Antigravity 启用桌面待命。选好桌面会话里的模型后，复制指令发送给该会话。桌面端回传时可通过 <code className="text-[var(--text-primary)]">resultSummary</code> 给界面展示简报，并用 <code className="text-[var(--text-primary)]">verbatimContent</code> 完整传递含方括号的原文给下一棒。
               </p>
               <div className="flex flex-wrap items-end gap-2">
                 <label className="text-xs text-[var(--text-secondary)]">
@@ -204,7 +204,7 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
                   {copiedKey === 'standby' ? '已复制' : '复制待命指令'}
                 </button>
                 <button type="button" disabled={!standbyPrompt} onClick={() => void handleCopy('scheduled-claim',
-                  `/automation 定时检查本地工作区 ${JSON.stringify(workspacePath)} 的 AgentRelay。调用 relay_read_hub 查看待接棒任务，仅处理 pending 且可用模型匹配的任务，使用 relay_claim_handoff 领取。提交结果时用 relay_ack_handoff，遇错用 relay_fail_handoff。为所有 MCP 调用传入此工作区。当前模型标签为 ${standbyModelId || '通用'}；若无法核实当前模型，请跳过要求指定模型的任务。`,
+                  `/automation 定时检查本地工作区 ${JSON.stringify(workspacePath)} 的 AgentRelay。调用 relay_read_hub 查看待接棒任务，仅处理 pending 且可用模型匹配的任务，使用 relay_claim_handoff 领取。提交结果时用 relay_ack_handoff（resultSummary 给界面看简报，完整原文与方括号代码用 verbatimContent 传递），遇错用 relay_fail_handoff。为所有 MCP 调用传入此工作区。当前模型标签为 ${standbyModelId || '通用'}；若无法核实当前模型，请跳过要求指定模型的任务。`,
                 )} className="rounded border border-[var(--border-default)] px-3 py-1 text-xs disabled:opacity-45">
                   {copiedKey === 'scheduled-claim' ? '已复制' : '复制定时领取指令'}
                 </button>

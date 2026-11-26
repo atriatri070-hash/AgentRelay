@@ -185,8 +185,11 @@ const receiptFields = {
 MCP_TOOLS.push(
   { name: 'relay_claim_handoff', description: '领取待接棒任务并获得租约',
     inputSchema: { type: 'object', properties: { ...claimFields, workerId: { type: 'string' }, actualModel: { type: 'string' } }, required: ['taskId'] } },
-  { name: 'relay_ack_handoff', description: '确认任务并提交公开的行动简报。动态交棒需填写 nextAgentId，审查使用 lgtm 或 changes_requested。',
-    inputSchema: { type: 'object', properties: { ...receiptFields, resultSummary: { type: 'string' },
+  { name: 'relay_ack_handoff', description: '确认任务并提交公开的行动简报与完整交接原文。resultSummary 仅用于界面简报展示，完整长方案或含方括号代码请填入 verbatimContent 原样传递给下一棒；动态交棒需填写 nextAgentId，审查使用 lgtm 或 changes_requested。',
+    inputSchema: { type: 'object', properties: { ...receiptFields,
+      resultSummary: { type: 'string', description: '界面与公共区展示的精简行动简报' },
+      verbatimContent: { type: 'string', description: '可选：完整的交接原文（支持任意长文与代码方括号，原样落盘并传给下一棒，不做转义）' },
+      artifactPath: { type: 'string', description: '可选：关联产物路径（如 .agent-hub/public/plan.md）' },
       outcome: { type: 'string', enum: ['done', 'lgtm', 'changes_requested', 'need_human', 'handoff', 'reply'] },
       actualModel: { type: 'string' }, nextAgentId: { type: 'string' }, intent: { type: 'string' }, didWhat: { type: 'string' },
     }, required: ['taskId', 'claimToken', 'resultSummary'] } },

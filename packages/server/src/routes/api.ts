@@ -861,9 +861,18 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     if (outcome === 'handoff' && (!nextAgentId || !/^[a-zA-Z0-9_-]+$/.test(nextAgentId))) {
       throw new HttpError(400, 'outcome=handoff 时需要有效的 nextAgentId');
     }
+    let verbatimContent: string | undefined;
+    if (body.verbatimContent !== undefined) {
+      if (typeof body.verbatimContent !== 'string' || !body.verbatimContent.trim() || body.verbatimContent.length > 200_000) {
+        throw new HttpError(400, 'verbatimContent 必须为 1 到 200000 个字符');
+      }
+      verbatimContent = body.verbatimContent;
+    }
     const result: HandoffResult = {
       outcome, nextAgentId,
       summary: requiredText(body.resultSummary, 'resultSummary', 16_000),
+      verbatimContent,
+      artifactPath: optionalText(body.artifactPath, 'artifactPath', 500),
       actualModel: optionalText(body.actualModel, 'actualModel', 120),
       intent: optionalText(body.intent, 'intent', 2_000),
       didWhat: optionalText(body.didWhat, 'didWhat', 2_000),

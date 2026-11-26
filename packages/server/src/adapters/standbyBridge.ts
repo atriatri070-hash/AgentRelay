@@ -52,7 +52,15 @@ export class StandbyBridgeAdapter implements AgentAdapter {
       const reason = plainProtocolText(settled.error || '桌面任务未完成').replace(/\s+/g, ' ');
       return { output: `[NEED_HUMAN: ${reason}]`, exitCode: 0 };
     }
-    return { output: formatResult(settled.result), actualModel: settled.result.actualModel, exitCode: 0 };
+    const { result } = settled;
+    return {
+      output: formatResult(result),
+      summary: result.summary,
+      handoffContent: result.verbatimContent,
+      artifactPaths: result.artifactPath ? [result.artifactPath] : undefined,
+      actualModel: result.actualModel,
+      exitCode: 0,
+    };
   }
 
   public async testConnectivity(agent: AdapterRunContext['agent']) {

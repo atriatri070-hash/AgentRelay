@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import type { RolePreset, WsEnvelope } from '@agent-relay/shared';
-import { buildCliArgs, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
+import { buildCliArgs, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
 import { Orchestrator } from '../engine/orchestrator.js';
@@ -1272,5 +1272,270 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
     assert.ok(!(planStep.summary ?? '').includes(LONG_FILLER));
     const publicMsgs = hub.getPublicMessages(ws);
     assert.ok(publicMsgs.every((m) => !m.content.includes(LONG_FILLER) && !m.content.includes(VERY_LONG_FILLER)));
+  });
+
+  it('黄金验收：Standby 原文交棒(含方括号) + >4500字正中间关键限制 -> CLI读文件 & API(openai-compat)直拿全文', async (t) => {
+    const dataDir = createTempDir('agent-relay-golden-data-');
+    const ws = createTempDir('agent-relay-golden-ws-');
+    const appInstance = createServerApp({
+      dataDir,
+      repoRoot: ws,
+      simCooldownMs: 0,
+      simDelayMs: 5,
+    });
+    t.after(() => appInstance.close());
+
+    await new Promise<void>((resolve) => {
+      appInstance.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const mcpToken = fs.readFileSync(path.join(dataDir, 'mcp-token'), 'utf8').trim();
+
+    const { store, hubManager, orchestrator, registry } = appInstance;
+    store.updateAgent('antigravity', { driver: 'standby-bridge', cooldownMs: 0 });
+    store.updateAgent('claude', { driver: 'claude-cli', cooldownMs: 0 });
+    store.updateAgent('deepseek', {
+      driver: 'openai-compat',
+      apiBaseUrl: 'http://127.0.0.1:19999/v1',
+      model: 'deepseek-chat',
+      cooldownMs: 0,
+    });
+
+    const HEAD_FILLER = '前段上下文铺垫。'.repeat(260); // > 2000 chars
+    const TAIL_FILLER = '后段收尾检查项。'.repeat(260); // > 2000 chars
+    const MIDDLE_STANDBY_RULE = '正中间关键限制-A：必须校验 arr[0] !== undefined，且禁止修改 [LEGACY_TABLE] 字段！';
+    const MIDDLE_API_RULE = '正中间关键限制-B：API 审核必须核对 config.routes[0].auth === true 且保留旧响应格式。';
+
+    const STANDBY_VERBATIM = [
+      HEAD_FILLER,
+      MIDDLE_STANDBY_RULE,
+      '```ts\nconst item = arr[0];\n```',
+      TAIL_FILLER,
+    ].join('\n');
+    const STANDBY_BRIEF = '已完成接口边界设计（仅简报展示）';
+
+    const CLI_LONG_OUTPUT = [
+      HEAD_FILLER,
+      MIDDLE_API_RULE,
+      TAIL_FILLER,
+      '[INTENT: 按设计完成实现]',
+      '[DID: 已修复 arr[0] 边界校验并补充路由配置]',
+      '[DONE]',
+    ].join('\n');
+
+    const capturedPrompts: Record<string, string> = {};
+    const origExecute = registry.execute.bind(registry);
+    registry.execute = async (ctx, simulated) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      const stepKey = step?.stepDefId ?? ctx.stepId;
+      capturedPrompts[stepKey] = ctx.prompt;
+
+      if (ctx.agent.driver === 'standby-bridge') {
+        return origExecute(ctx, simulated);
+      }
+      if (stepKey === 'cli-impl') {
+        return { output: CLI_LONG_OUTPUT, summary: 'CLI 实现完成', exitCode: 0 };
+      }
+      if (stepKey === 'api-review') {
+        return {
+          output: '[INTENT: 审核全部限制]\n[DID: 已确认 API 限制全部满足]\n[LGTM]',
+          summary: 'API 审查通过',
+          exitCode: 0,
+        };
+      }
+      return { output: '[DONE]', exitCode: 0 };
+    };
+
+    const template = store.savePipeline({
+      id: 'golden-handoff-flow',
+      name: 'Golden Handoff Flow',
+      description: '',
+      steps: [
+        { id: 'desktop-plan', name: 'Desktop Plan', kind: 'handoff', agentId: 'antigravity', instruction: '输出完整设计' },
+        { id: 'cli-impl', name: 'CLI Implement', kind: 'handoff', agentId: 'claude', instruction: '按设计实现' },
+        { id: 'api-review', name: 'API Review', kind: 'review', agentId: 'deepseek', partnerAgentId: 'claude', instruction: '严格核查实现' },
+      ],
+    });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: template.id,
+      prompt: '执行黄金长交接验收',
+      workspacePath: ws,
+      simulationMode: false,
+      autoApprove: true,
+    });
+
+    try {
+      const waitClaimRes = await fetch(`${baseUrl}/api/mcp/wait-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpToken}` },
+        body: JSON.stringify({
+          workspacePath: ws,
+          agentId: 'antigravity',
+          workerId: 'golden-desktop',
+          timeoutMs: 3000,
+        }),
+      });
+      assert.equal(waitClaimRes.status, 200);
+      const claimPayload = (await waitClaimRes.json()) as {
+        wake: boolean;
+        task?: { id: string };
+        claimToken?: string;
+      };
+      assert.equal(claimPayload.wake, true);
+      assert.ok(claimPayload.task?.id && claimPayload.claimToken);
+
+      const ackRes = await fetch(`${baseUrl}/api/mcp/ack-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpToken}` },
+        body: JSON.stringify({
+          workspacePath: ws,
+          agentId: 'antigravity',
+          taskId: claimPayload.task.id,
+          claimToken: claimPayload.claimToken,
+          outcome: 'done',
+          resultSummary: STANDBY_BRIEF,
+          verbatimContent: STANDBY_VERBATIM,
+          artifactPath: '.agent-hub/public/design.md',
+        }),
+      });
+      assert.equal(ackRes.status, 200, await ackRes.clone().text());
+
+      const completed = await orchestrator.waitForRunCompletion(run.id);
+      assert.ok(completed);
+      assert.equal(completed.status, 'completed', completed.humanPrompt);
+
+      // 1. Standby 界面简报仅展示 resultSummary，不混入长原文或转义损坏
+      const desktopStep = completed.steps.find((s) => s.stepDefId === 'desktop-plan')!;
+      assert.equal(desktopStep.summary, STANDBY_BRIEF);
+      assert.ok(!desktopStep.summary?.includes(HEAD_FILLER));
+
+      // 2. CLI 接收方从落盘交接文件中 100% 完整读到正中间原句与原始方括号 arr[0] / [LEGACY_TABLE]
+      const cliStep = completed.steps.find((s) => s.stepDefId === 'cli-impl')!;
+      assert.ok(cliStep.handoffFilePath?.startsWith(`runs/${run.id}/handoffs/`));
+      const diskHandoff1 = hubManager.readHubFile(ws, cliStep.handoffFilePath!);
+      assert.ok(diskHandoff1.includes(MIDDLE_STANDBY_RULE), '落盘文件必须 100% 保留正中间原句与原始方括号');
+      assert.ok(diskHandoff1.includes('const item = arr[0];'), '代码方括号绝不能被转义成全角');
+      assert.ok(!diskHandoff1.includes('［LEGACY_TABLE］'), 'verbatimContent 严禁被方括号转义');
+      assert.ok(diskHandoff1.includes('.agent-hub/public/design.md'), '关联产物路径应记录在交接文件中');
+      assert.ok(capturedPrompts['cli-impl'].includes('动手前必须先读取完整文件'), 'CLI 接收方保持分层内联+必读文件提示');
+
+      // 3. API (openai-compat) 接收方直接在最终 prompt 中完整拿到 >4500 字交接的正中间关键限制
+      const apiPrompt = capturedPrompts['api-review'];
+      assert.ok(apiPrompt.includes(MIDDLE_API_RULE), 'openai-compat 接收方必须在 Prompt 中直接完整拿到正中间关键限制');
+      assert.ok(apiPrompt.includes('config.routes[0].auth === true'), 'Prompt 中正中间代码方括号必须完整保留');
+      assert.ok(apiPrompt.includes(HEAD_FILLER) && apiPrompt.includes(TAIL_FILLER), 'API Prompt 不得省略中间段');
+      assert.ok(!apiPrompt.includes('中间省略'), 'openai-compat Prompt 绝不能出现中间省略提示');
+    } finally {
+      await orchestrator.cancelRun(run.id);
+    }
+  });
+
+  it('P1-2: 兼容读取旧版单文件 runs/<oldId>.json 并平滑迁移至 runs/<oldId>/decisions.{json,md}', () => {
+    const ws = createTempDir('agent-relay-legacy-run-');
+    const hub = new HubManager();
+    hub.initHub(ws);
+
+    const oldId = 'run_legacy_001';
+    const runsDir = path.join(hub.getHubDir(ws), 'runs');
+    fs.mkdirSync(runsDir, { recursive: true });
+    const legacyRecord = {
+      runId: oldId,
+      pipelineName: '标准开发流',
+      goal: '修复鉴权回归',
+      decisions: ['保留 /api/v1/login 兼容响应'],
+      rejected: ['禁止重写 session 表结构'],
+      humanConstraints: ['不改动数据库迁移文件'],
+      verifications: ['旧单测 12/12 通过'],
+      nextStep: '继续执行代码审查',
+      updatedAt: '2026-11-20T08:00:00.000Z',
+    };
+    fs.writeFileSync(path.join(runsDir, `${oldId}.json`), JSON.stringify(legacyRecord, null, 2), 'utf8');
+
+    const loaded = hub.getRunRecord(ws, oldId);
+    assert.ok(loaded);
+    assert.deepEqual(loaded.decisions, ['保留 /api/v1/login 兼容响应']);
+    assert.deepEqual(loaded.rejected, ['禁止重写 session 表结构']);
+
+    const loadedMd = hub.getRunRecordMarkdown(ws, oldId);
+    assert.ok(loadedMd.includes('保留 /api/v1/login 兼容响应'));
+    assert.ok(loadedMd.includes('禁止重写 session 表结构'));
+    assert.ok(loadedMd.includes('不改动数据库迁移文件'));
+
+    const updated = hub.updateRunRecord(ws, oldId, {
+      decisions: ['新增决定：补充 token 过期校验'],
+      verifications: ['回归测试全部通过'],
+    });
+    assert.deepEqual(updated.decisions, [
+      '保留 /api/v1/login 兼容响应',
+      '新增决定：补充 token 过期校验',
+    ]);
+    assert.deepEqual(updated.rejected, ['禁止重写 session 表结构']);
+    assert.deepEqual(updated.humanConstraints, ['不改动数据库迁移文件']);
+    assert.deepEqual(updated.verifications, ['旧单测 12/12 通过', '回归测试全部通过']);
+
+    const newJsonPath = path.join(runsDir, oldId, 'decisions.json');
+    const newMdPath = path.join(runsDir, oldId, 'decisions.md');
+    assert.ok(fs.existsSync(newJsonPath), '更新后应平滑写入新版 decisions.json');
+    assert.ok(fs.existsSync(newMdPath), '更新后应平滑写入新版 decisions.md');
+
+    const migratedMd = hub.getRunRecordMarkdown(ws, oldId);
+    assert.ok(migratedMd.includes('保留 /api/v1/login 兼容响应'));
+    assert.ok(migratedMd.includes('新增决定：补充 token 过期校验'));
+  });
+
+  it('P1-3: isSessionResumeError 与 spawnCliProcess 不把普通 CLI 错误误判为 resumeFailed', async () => {
+    assert.equal(isSessionResumeError('401 Unauthorized'), false);
+    assert.equal(isSessionResumeError('rate limit exceeded'), false);
+    assert.equal(isSessionResumeError('network error: ECONNRESET'), false);
+    assert.equal(isSessionResumeError("error: unknown option '--resume'"), false);
+    assert.equal(isSessionResumeError("error: invalid model 'gpt-unknown'"), false);
+
+    assert.equal(isSessionResumeError('Error: session not found'), true);
+    assert.equal(isSessionResumeError('No conversation found with session ID: sess_123'), true);
+    assert.equal(isSessionResumeError('Thread tid-99 does not exist'), true);
+    assert.equal(isSessionResumeError('原会话已失效，无法恢复'), true);
+
+    const ws = createTempDir('agent-relay-resume-err-');
+    const store = new ConfigStore({ dataDir: createTempDir('agent-relay-resume-err-data-') });
+    const baseCodex = store.getAgent('codex')!;
+
+    const runWithStderr = async (stderrLine: string) =>
+      spawnCliProcess({
+        ctx: {
+          runId: 'r_err',
+          stepId: 's_err',
+          workspacePath: ws,
+          prompt: 'p',
+          resumeSessionId: 'sess-existing-1',
+          agent: {
+            ...baseCodex,
+            driver: 'custom-cli',
+            command: process.execPath,
+            argsTemplate: ['-e', `console.error(${JSON.stringify(stderrLine)}); process.exit(1);`],
+          },
+          onEvent: () => undefined,
+        },
+        parseStdoutLine: parseSafeCliJsonOrTextLine,
+      });
+
+    const authFail = await runWithStderr('401 Unauthorized: invalid API key');
+    assert.equal(authFail.exitCode, 1);
+    assert.equal(authFail.resumeFailed, false, '401 Unauthorized 不得误判为 resumeFailed');
+
+    const modelFail = await runWithStderr("error: invalid model 'bad-model'");
+    assert.equal(modelFail.exitCode, 1);
+    assert.equal(modelFail.resumeFailed, false, 'invalid model 不得误判为 resumeFailed');
+
+    const optionFail = await runWithStderr("error: unknown option '--resume'");
+    assert.equal(optionFail.exitCode, 1);
+    assert.equal(optionFail.resumeFailed, false, 'unknown option 不得误判为 resumeFailed');
+
+    const sessionNotFound = await runWithStderr('Error: session not found');
+    assert.equal(sessionNotFound.exitCode, 1);
+    assert.equal(sessionNotFound.resumeFailed, true, '明确 session not found 应标记 resumeFailed=true');
   });
 });

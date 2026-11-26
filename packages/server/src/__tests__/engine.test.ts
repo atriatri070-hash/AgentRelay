@@ -1743,6 +1743,106 @@ describe('可视化流水线编辑器 customSteps 与模板删除', () => {
     const list = (await listRes.json()) as Array<{ id: string }>;
     assert.equal(list.some((p) => p.id === 'my-custom-tpl'), false);
   });
+
+  it('P1 回归：保存带真实 gateCommand 的模板并开跑暂停后删除模板，跨重启恢复仍真实执行门禁不跳过', async () => {
+    const dataDir = createTempDir('agent-relay-p1-gate-data-');
+    const workspace = createTempDir('agent-relay-p1-gate-ws-');
+    const store1 = new ConfigStore({ dataDir, repoRoot: workspace });
+    store1.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry1 = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+
+    let enterStep2!: () => void;
+    const enteredStep2 = new Promise<void>((resolve) => {
+      enterStep2 = resolve;
+    });
+
+    registry1.execute = async (ctx) => {
+      const run = store1.getRun(ctx.runId);
+      const curStep = run?.steps.find((s) => s.id === ctx.stepId);
+      if (curStep?.stepDefId === 'step-gate') {
+        enterStep2();
+        await new Promise<void>((resolve) => {
+          if (ctx.signal?.aborted) {
+            resolve();
+            return;
+          }
+          ctx.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { output: '', exitCode: 1 };
+      }
+      return { output: '[INTENT: 完成前置准备]\n[DID: 已完成前置准备]\n[DONE]', exitCode: 0 };
+    };
+
+    const orchestrator1 = new Orchestrator({
+      store: store1,
+      hubManager,
+      gitManager,
+      registry: registry1,
+      simCooldownMs: 0,
+    });
+
+    const failingGateCmd = `"${process.execPath}" -e "process.exit(1)"`;
+    const template = store1.savePipeline({
+      id: 'tpl-with-failing-gate',
+      name: '带真实失败门禁的模板',
+      description: '验证删除模板跨重启恢复后门禁仍执行',
+      steps: [
+        { id: 'step-prep', name: '前置准备', kind: 'handoff', agentId: 'claude', instruction: '完成前置工作' },
+        {
+          id: 'step-gate',
+          name: '门禁验收',
+          kind: 'handoff',
+          agentId: 'codex',
+          instruction: '完成代码并触发门禁',
+          gateCommand: failingGateCmd,
+        },
+      ],
+    });
+
+    const started = await orchestrator1.startRun({
+      mode: 'pipeline',
+      pipelineId: template.id,
+      prompt: '验证删除模板跨重启恢复门禁',
+      workspacePath: workspace,
+      simulationMode: false,
+      autoApprove: true,
+    });
+    assert.equal(started.customSteps?.length, 2);
+    assert.equal(started.customSteps?.[1].gateCommand, failingGateCmd);
+
+    await enteredStep2;
+    const paused = await orchestrator1.pauseRun(started.id);
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.currentStepIndex, 1);
+
+    // 删除该模板，然后重建 ConfigStore 与 Orchestrator 模拟跨重启
+    store1.deletePipeline(template.id);
+    assert.equal(store1.getPipeline(template.id), undefined);
+
+    const store2 = new ConfigStore({ dataDir, repoRoot: workspace });
+    assert.equal(store2.getPipeline(template.id), undefined);
+    const registry2 = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    registry2.execute = async () => ({
+      output: '[INTENT: 完成实现]\n[DID: 已完成实现并提交门禁]\n[DONE]',
+      exitCode: 0,
+    });
+    const orchestrator2 = new Orchestrator({
+      store: store2,
+      hubManager,
+      gitManager,
+      registry: registry2,
+      simCooldownMs: 0,
+    });
+
+    await orchestrator2.resumeRun(started.id, { action: 'approve' });
+    const afterGate = await orchestrator2.waitForRunCompletion(started.id);
+    assert.ok(afterGate);
+    assert.equal(afterGate.status, 'waiting_human', '门禁失败必须停在 waiting_human，绝不能因模板已删而跳过门禁');
+    assert.equal(afterGate.steps[1].status, 'waiting_human');
+    assert.match(afterGate.humanPrompt ?? '', /门禁命令.*失败/);
+  });
 });
 
 describe('智能随窗关机与一键关闭服务', () => {
@@ -1966,6 +2066,54 @@ describe('智能随窗关机与一键关闭服务', () => {
     const completed = await appInstance.orchestrator.waitForRunCompletion(run.id);
     assert.equal(completed?.status, 'completed');
     assert.equal(appInstance.orchestrator.hasActiveRuns(), false);
+
+    await shutdownPromise;
+    assert.equal(shutdownCalls, 1);
+  });
+
+  it('P2 回归：处于 waiting_human 的任务不阻塞随窗关机（hasActiveRuns === false）', async (t) => {
+    let shutdownCalls = 0;
+    let resolveShutdown!: () => void;
+    const shutdownPromise = new Promise<void>((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const { appInstance, baseUrl, wsUrl, workspace } = await startTestServer({
+      autoExitOnClose: true,
+      idleExitGraceMs: 80,
+      initialConnectGraceMs: 5000,
+      simCooldownMs: 0,
+      simDelayMs: 5,
+      onShutdownRequested: () => {
+        shutdownCalls += 1;
+        resolveShutdown();
+      },
+    });
+    t.after(() => appInstance.close());
+
+    const cookie = await obtainSessionCookie(baseUrl);
+    const ws = await connectWsClient(baseUrl, wsUrl, cookie);
+
+    const run = await appInstance.orchestrator.startRun({
+      mode: 'dynamic',
+      entryAgentId: 'antigravity',
+      prompt: '触发等待人工审批 [SIM_NEED_HUMAN]',
+      workspacePath: workspace,
+      simulationMode: true,
+    });
+
+    const waiting = await appInstance.orchestrator.waitForRunCompletion(run.id);
+    assert.equal(waiting?.status, 'waiting_human');
+    assert.equal(
+      appInstance.orchestrator.hasActiveRuns(),
+      false,
+      'waiting_human 任务的执行循环已结束，不应被视作活跃任务阻塞随窗关机',
+    );
+
+    await new Promise<void>((resolve) => {
+      ws.once('close', () => resolve());
+      ws.close();
+    });
 
     await shutdownPromise;
     assert.equal(shutdownCalls, 1);

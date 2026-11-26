@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Power, RefreshCw } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, Loader2, Power, RefreshCw } from 'lucide-react';
 import { apiClient } from './api/client';
 import { useRelayStore } from './hooks/useRelayStore';
 import { Sidebar } from './components/Sidebar';
@@ -14,13 +14,15 @@ import { AgentManager } from './components/AgentManager';
 import { ToastContainer } from './components/ToastContainer';
 import { WorkspaceModal } from './components/WorkspaceModal';
 
+type ShutdownState = 'idle' | 'stopping' | 'stopped' | 'timeout';
+
 export const App: React.FC = () => {
   const store = useRelayStore();
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
-  const [shuttingDown, setShuttingDown] = useState(false);
-  const [serverShutDown, setServerShutDown] = useState(false);
+  const [shutdownSubmitting, setShutdownSubmitting] = useState(false);
+  const [shutdownState, setShutdownState] = useState<ShutdownState>('idle');
 
   const hasActiveRuns = store.runs.some(
     (run) =>
@@ -30,13 +32,74 @@ export const App: React.FC = () => {
       run.status === 'cancelling',
   );
 
+  useEffect(() => {
+    if (shutdownState !== 'stopping') return;
+    let cancelled = false;
+    const deadline = Date.now() + 10_000;
+    let pollTimerId: number | undefined;
+    let inFlightController: AbortController | null = null;
+
+    const pollHealth = async () => {
+      if (cancelled) return;
+      const controller = new AbortController();
+      inFlightController = controller;
+      let perRequestTimedOut = false;
+      const requestTimerId = window.setTimeout(() => {
+        perRequestTimedOut = true;
+        controller.abort();
+      }, 1500);
+
+      try {
+        await fetch('/api/health', { cache: 'no-store', signal: controller.signal });
+        window.clearTimeout(requestTimerId);
+        if (cancelled) return;
+        if (Date.now() >= deadline) {
+          setShutdownState('timeout');
+          return;
+        }
+        pollTimerId = window.setTimeout(() => {
+          void pollHealth();
+        }, 250);
+      } catch {
+        window.clearTimeout(requestTimerId);
+        if (cancelled) return;
+        if (perRequestTimedOut) {
+          if (Date.now() >= deadline) {
+            setShutdownState('timeout');
+          } else {
+            pollTimerId = window.setTimeout(() => {
+              void pollHealth();
+            }, 250);
+          }
+          return;
+        }
+        // Network error (connection refused): local port is confirmed released.
+        setShutdownState('stopped');
+      } finally {
+        if (inFlightController === controller) {
+          inFlightController = null;
+        }
+      }
+    };
+
+    pollTimerId = window.setTimeout(() => {
+      void pollHealth();
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      if (pollTimerId !== undefined) window.clearTimeout(pollTimerId);
+      inFlightController?.abort();
+    };
+  }, [shutdownState]);
+
   const handleShutdownServer = async () => {
-    if (shuttingDown || serverShutDown) return;
-    setShuttingDown(true);
+    if (shutdownSubmitting || shutdownState !== 'idle') return;
+    setShutdownSubmitting(true);
     try {
       await apiClient.shutdownServer();
       store.disconnectWs();
-      setServerShutDown(true);
+      setShutdownState('stopping');
     } catch (err) {
       store.pushToast({
         level: 'error',
@@ -44,38 +107,83 @@ export const App: React.FC = () => {
         message: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setShuttingDown(false);
+      setShutdownSubmitting(false);
     }
   };
 
-  if (serverShutDown) {
+  if (shutdownState !== 'idle') {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-[var(--bg-canvas)] px-4 text-[var(--text-primary)]">
         <div className="w-full max-w-md rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-7 text-center shadow-xl">
-          <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[var(--status-success-soft)] text-[var(--status-success)]">
-            <Power className="h-6 w-6" />
-          </div>
-          <h1 className="text-lg font-semibold text-[var(--text-primary)]">控制塔已安全关闭</h1>
-          <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-            后台服务已优雅停止并释放本地端口。您可以直接关闭此窗口；若后续重新启动了服务，刷新页面即可重新连接。
-          </p>
-          <div className="mt-6 flex items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              刷新重连
-            </button>
-            <button
-              type="button"
-              onClick={() => window.close()}
-              className="rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-medium text-white transition hover:opacity-90"
-            >
-              关闭窗口
-            </button>
-          </div>
+          {shutdownState === 'stopping' && (
+            <>
+              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[var(--status-info-soft)] text-[var(--status-info)]">
+                <Loader2 className="h-6 w-6 animate-spin" />
+              </div>
+              <h1 className="text-lg font-semibold text-[var(--text-primary)]">正在停止后台服务并释放端口…</h1>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                已向后台发送关闭指令，正在确认服务优雅退出并释放本地端口，请稍候。
+              </p>
+            </>
+          )}
+
+          {shutdownState === 'stopped' && (
+            <>
+              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[var(--status-success-soft)] text-[var(--status-success)]">
+                <Power className="h-6 w-6" />
+              </div>
+              <h1 className="text-lg font-semibold text-[var(--text-primary)]">控制塔已安全关闭</h1>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                控制塔已安全关闭，本地端口已释放，可直接关闭此窗口；若后续重新启动了服务，刷新页面即可重新连接。
+              </p>
+              <div className="mt-6 flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  刷新重连
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.close()}
+                  className="rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-medium text-white transition hover:opacity-90"
+                >
+                  关闭窗口
+                </button>
+              </div>
+            </>
+          )}
+
+          {shutdownState === 'timeout' && (
+            <>
+              <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-[var(--status-warning-soft)] text-[var(--status-warning)]">
+                <AlertTriangle className="h-6 w-6" />
+              </div>
+              <h1 className="text-lg font-semibold text-[var(--text-primary)]">后台服务仍在收尾中</h1>
+              <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
+                已发送关闭指令，但后台仍在收尾释放端口，可稍后刷新检查或关闭终端窗口。
+              </p>
+              <div className="mt-6 flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  刷新检查
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.close()}
+                  className="rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-2 text-xs font-medium text-white transition hover:opacity-90"
+                >
+                  关闭窗口
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     );
@@ -106,7 +214,7 @@ export const App: React.FC = () => {
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
         hasActiveRuns={hasActiveRuns}
-        shuttingDown={shuttingDown}
+        shuttingDown={shutdownSubmitting}
         onShutdownServer={handleShutdownServer}
       />
 

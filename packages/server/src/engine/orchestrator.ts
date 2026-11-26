@@ -405,7 +405,7 @@ export class Orchestrator {
       mode: req.mode,
       pipelineId,
       pipelineName,
-      customSteps: req.mode === 'pipeline' && req.customSteps ? Array.from(stepDefs.values()) : undefined,
+      customSteps: req.mode === 'pipeline' ? structuredClone(Array.from(stepDefs.values())) : undefined,
       entryAgentId,
       codexModel: req.codexModel,
       modelFallbackPolicy: req.modelFallbackPolicy ?? 'strict',
@@ -669,7 +669,9 @@ export class Orchestrator {
   }
 
   public hasActiveRuns(): boolean {
-    if (this.activeControls.size > 0) return true;
+    if ([...this.activeControls.values()].some((control) => Boolean(control.runningPromise))) {
+      return true;
+    }
     return this.store.getRuns().some(
       (run) =>
         run.status === 'running' ||
@@ -696,12 +698,16 @@ export class Orchestrator {
   }
 
   private launchExecution(runId: string, control: ActiveRunControl): void {
-    control.runningPromise = this.executeRunLoop(runId)
+    const promise = this.executeRunLoop(runId)
       .catch((err) => this.failRunUnexpectedly(runId, err))
       .finally(() => {
+        if (control.runningPromise === promise) {
+          control.runningPromise = undefined;
+        }
         const status = this.store.getRun(runId)?.status;
         if (status === 'completed' || status === 'failed') this.activeControls.delete(runId);
       });
+    control.runningPromise = promise;
   }
 
   private failRunUnexpectedly(runId: string, err: unknown): void {

@@ -1539,3 +1539,208 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
     assert.equal(sessionNotFound.resumeFailed, true, '明确 session not found 应标记 resumeFailed=true');
   });
 });
+
+describe('可视化流水线编辑器 customSteps 与模板删除', () => {
+  function setupCustomPipelineEngine() {
+    const dataDir = createTempDir('agent-relay-custom-steps-data-');
+    const workspace = createTempDir('agent-relay-custom-steps-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager,
+      gitManager,
+      registry,
+      simCooldownMs: 5,
+    });
+    return { store, hubManager, orchestrator, registry, workspace };
+  }
+
+  it('传入 customSteps（删减为 2 步、自定义步骤名、不同模型与帽子）全自动跑通并反映自定义名', async () => {
+    const { orchestrator, registry, workspace } = setupCustomPipelineEngine();
+    const capturedExecutions: Array<{
+      stepId: string;
+      agentId: string;
+      modelOverride?: string;
+      roleId?: string;
+    }> = [];
+    const origExecute = registry.execute.bind(registry);
+    registry.execute = async (ctx, simulated) => {
+      capturedExecutions.push({
+        stepId: ctx.stepId,
+        agentId: ctx.agent.id,
+        modelOverride: ctx.modelOverride,
+        roleId: ctx.roleId,
+      });
+      return origExecute(ctx, simulated);
+    };
+
+    const started = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '使用精简定制流水线完成后端接口与复审',
+      workspacePath: workspace,
+      simulationMode: true,
+      customSteps: [
+        {
+          id: 'custom-impl',
+          name: '后端实现',
+          kind: 'handoff',
+          agentId: 'claude',
+          defaultRoleId: 'fullstack-coder',
+          defaultModel: 'claude-sonnet-4-5',
+          instruction: '实现后端接口并补齐基础校验',
+        },
+        {
+          id: 'custom-review',
+          name: '精简复审',
+          kind: 'review',
+          agentId: 'codex',
+          partnerAgentId: 'claude',
+          defaultRoleId: 'security-auditor',
+          defaultModel: 'gpt-6.2-astra',
+          maxRounds: 2,
+          rejectTargetStepId: 'custom-impl',
+          instruction: '严格复审后端实现安全性',
+        },
+      ],
+    });
+
+    const finished = await orchestrator.waitForRunCompletion(started.id);
+    assert.ok(finished);
+    assert.equal(finished.status, 'completed', finished.humanPrompt);
+    assert.equal(finished.steps.length, 2);
+    assert.equal(finished.steps[0].name, '后端实现');
+    assert.equal(finished.steps[0].roleId, 'fullstack-coder');
+    assert.equal(finished.steps[0].requestedModel, 'claude-sonnet-4-5');
+    assert.equal(finished.steps[1].name, '精简复审');
+    assert.equal(finished.steps[1].roleId, 'security-auditor');
+    assert.equal(finished.steps[1].requestedModel, 'gpt-6.2-astra');
+    assert.equal(finished.steps[0].round, 2);
+    assert.equal(finished.steps[1].round, 2);
+
+    assert.ok(
+      capturedExecutions.some(
+        (c) => c.agentId === 'claude' && c.modelOverride === 'claude-sonnet-4-5' && c.roleId === 'fullstack-coder',
+      ),
+    );
+    assert.ok(
+      capturedExecutions.some(
+        (c) => c.agentId === 'codex' && c.modelOverride === 'gpt-6.2-astra' && c.roleId === 'security-auditor',
+      ),
+    );
+  });
+
+  it('删除 review 步骤原 rejectTargetStepId 目标步时自动安全回退打回上一棒不崩溃', async () => {
+    const { orchestrator, workspace } = setupCustomPipelineEngine();
+
+    const started = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '验证删除打回目标步后的安全回退',
+      workspacePath: workspace,
+      simulationMode: true,
+      customSteps: [
+        {
+          id: 'prep-work',
+          name: '前置准备',
+          kind: 'handoff',
+          agentId: 'claude',
+          instruction: '完成前置代码修改',
+        },
+        {
+          id: 'review-step',
+          name: '代码复审',
+          kind: 'review',
+          agentId: 'codex',
+          partnerAgentId: 'claude',
+          maxRounds: 2,
+          rejectTargetStepId: 'deleted-implement-step',
+          instruction: '审查代码修改',
+        },
+      ],
+    });
+
+    const finished = await orchestrator.waitForRunCompletion(started.id);
+    assert.ok(finished);
+    assert.equal(finished.status, 'completed', finished.humanPrompt);
+    assert.equal(finished.steps.length, 2);
+    // Round 1 review requests changes and safely bounces back to step 0 (prep-work), then round 2 passes
+    assert.equal(finished.steps[0].round, 2);
+    assert.equal(finished.steps[1].round, 2);
+  });
+
+  it('customSteps 为空数组时抛出清晰中文错误', async () => {
+    const { orchestrator, workspace } = setupCustomPipelineEngine();
+
+    await assert.rejects(
+      () =>
+        orchestrator.startRun({
+          mode: 'pipeline',
+          pipelineId: 'std-dev',
+          prompt: '空步骤测试',
+          workspacePath: workspace,
+          simulationMode: true,
+          customSteps: [],
+        }),
+      /步骤数量必须在 1 到 12 之间/,
+    );
+  });
+
+  it('DELETE /api/pipelines/:id 仅允许删除自定义模板并拒绝删除内置模板', async (t) => {
+    const dataDir = createTempDir('agent-relay-del-tpl-data-');
+    const workspace = createTempDir('agent-relay-del-tpl-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace });
+    t.after(() => appInstance.close());
+
+    await new Promise<void>((resolve) => {
+      appInstance.server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const sessionRes = await fetch(`${baseUrl}/api/session`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'same-origin',
+        'X-AgentRelay-Session': '1',
+        Origin: baseUrl,
+      },
+    });
+    assert.equal(sessionRes.status, 204);
+    const cookie = sessionRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+    assert.ok(cookie);
+
+    const createRes = await fetch(`${baseUrl}/api/pipelines`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        id: 'my-custom-tpl',
+        name: '我的精简模板',
+        description: '仅 1 步快跑',
+        steps: [{ id: 's1', name: '快速执行', kind: 'handoff', agentId: 'claude', instruction: '' }],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const delBuiltinRes = await fetch(`${baseUrl}/api/pipelines/std-dev`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(delBuiltinRes.status, 403);
+
+    const delCustomRes = await fetch(`${baseUrl}/api/pipelines/my-custom-tpl`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(delCustomRes.status, 200);
+
+    const listRes = await fetch(`${baseUrl}/api/pipelines`, { headers: { Cookie: cookie } });
+    const list = (await listRes.json()) as Array<{ id: string }>;
+    assert.equal(list.some((p) => p.id === 'my-custom-tpl'), false);
+  });
+});

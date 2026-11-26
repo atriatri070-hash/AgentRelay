@@ -118,6 +118,216 @@ export class Orchestrator {
     };
   }
 
+  private resolvePipelineSteps(req: CreateRunRequest): {
+    pipelineId?: string;
+    pipelineName: string;
+    stepDefs: Map<string, PipelineStepDef>;
+    steps: StepExecution[];
+  } {
+    const stepDefs = new Map<string, PipelineStepDef>();
+
+    if (req.customSteps === undefined) {
+      const targetPipelineId = req.pipelineId || 'std-dev';
+      const template = this.store.getPipeline(targetPipelineId);
+      if (!template) {
+        throw new Error(`未找到流水线模板 "${targetPipelineId}"`);
+      }
+      for (const def of template.steps) {
+        stepDefs.set(def.id, def);
+      }
+      const steps = template.steps.map((def) => {
+        const overrideAgentId = req.stepAgentOverrides?.[def.id]?.trim();
+        const effectiveAgentId = overrideAgentId || def.agentId;
+        if (!this.store.getAgent(effectiveAgentId)) {
+          throw new Error(`步骤 "${def.name}" 指定的 Agent "${effectiveAgentId}" 不存在`);
+        }
+        const overrideRoleId = req.stepRoleOverrides?.[def.id]?.trim();
+        if (overrideRoleId && !this.store.getRole(overrideRoleId)) {
+          throw new Error(`步骤 "${def.name}" 指定的角色帽子 "${overrideRoleId}" 不存在`);
+        }
+        return this.createStepExecution(def, {
+          agentId: effectiveAgentId,
+          roleId: overrideRoleId || undefined,
+          model: this.checkModelOverride(req.stepModelOverrides?.[def.id], effectiveAgentId),
+          partnerModel: this.checkModelOverride(req.partnerModelOverrides?.[def.id], def.partnerAgentId ?? 'codex'),
+        });
+      });
+      return {
+        pipelineId: template.id,
+        pipelineName: template.name,
+        stepDefs,
+        steps,
+      };
+    }
+
+    if (!Array.isArray(req.customSteps)) {
+      throw new Error('customSteps 必须为步骤定义数组');
+    }
+    const customSteps = req.customSteps as PipelineStepDef[];
+    if (customSteps.length < 1 || customSteps.length > 12) {
+      throw new Error('自定义流水线步骤数量必须在 1 到 12 之间');
+    }
+
+    const template = req.pipelineId ? this.store.getPipeline(req.pipelineId) : undefined;
+    if (req.pipelineId && !template) {
+      throw new Error(`未找到流水线模板 "${req.pipelineId}"`);
+    }
+
+    const seenIds = new Set<string>();
+    const validatedDefs: PipelineStepDef[] = [];
+
+    for (let idx = 0; idx < customSteps.length; idx++) {
+      const raw: Partial<PipelineStepDef> | undefined = customSteps[idx];
+      if (!raw || typeof raw !== 'object') {
+        throw new Error(`第 ${idx + 1} 步配置无效`);
+      }
+
+      const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+      if (!id) {
+        throw new Error(`第 ${idx + 1} 步的 id 不能为空`);
+      }
+      if (seenIds.has(id)) {
+        throw new Error(`自定义步骤存在重复 id "${id}"`);
+      }
+      seenIds.add(id);
+
+      const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+      if (!name || name.length > 80) {
+        throw new Error(`步骤 "${id}" 的名称不能为空且不能超过 80 个字符`);
+      }
+
+      if (raw.kind !== 'handoff' && raw.kind !== 'review' && raw.kind !== 'negotiate') {
+        throw new Error(`步骤 "${name}" 的类型 "${String(raw.kind)}" 无效，必须为 handoff、review 或 negotiate`);
+      }
+
+      const overrideAgentId = req.stepAgentOverrides?.[id]?.trim();
+      const rawAgentId = typeof raw.agentId === 'string' ? raw.agentId.trim() : '';
+      const effectiveAgentId = overrideAgentId || rawAgentId;
+      if (!effectiveAgentId || !this.store.getAgent(effectiveAgentId)) {
+        throw new Error(`步骤 "${name}" 指定的 Agent "${effectiveAgentId}" 不存在`);
+      }
+
+      let partnerAgentId: string | undefined;
+      if (raw.partnerAgentId !== undefined && raw.partnerAgentId !== '') {
+        if (typeof raw.partnerAgentId !== 'string') {
+          throw new Error(`步骤 "${name}" 指定的对端 Agent 格式无效`);
+        }
+        const trimmedPartner = raw.partnerAgentId.trim();
+        if (trimmedPartner) {
+          if (!this.store.getAgent(trimmedPartner)) {
+            throw new Error(`步骤 "${name}" 指定的对端 Agent "${trimmedPartner}" 不存在`);
+          }
+          partnerAgentId = trimmedPartner;
+        }
+      }
+
+      let defaultRoleId: string | undefined;
+      if (raw.defaultRoleId !== undefined && raw.defaultRoleId !== '') {
+        if (typeof raw.defaultRoleId !== 'string') {
+          throw new Error(`步骤 "${name}" 指定的角色帽子格式无效`);
+        }
+        const trimmedRole = raw.defaultRoleId.trim();
+        if (trimmedRole) {
+          if (!this.store.getRole(trimmedRole)) {
+            throw new Error(`步骤 "${name}" 指定的角色帽子 "${trimmedRole}" 不存在`);
+          }
+          defaultRoleId = trimmedRole;
+        }
+      }
+      const overrideRoleId = req.stepRoleOverrides?.[id]?.trim();
+      if (overrideRoleId && !this.store.getRole(overrideRoleId)) {
+        throw new Error(`步骤 "${name}" 指定的角色帽子 "${overrideRoleId}" 不存在`);
+      }
+      const effectiveRoleId = overrideRoleId || defaultRoleId;
+
+      let partnerRoleId: string | undefined;
+      if (raw.partnerRoleId !== undefined && raw.partnerRoleId !== '') {
+        if (typeof raw.partnerRoleId !== 'string') {
+          throw new Error(`步骤 "${name}" 指定的对端角色帽子格式无效`);
+        }
+        const trimmedPartnerRole = raw.partnerRoleId.trim();
+        if (trimmedPartnerRole) {
+          if (!this.store.getRole(trimmedPartnerRole)) {
+            throw new Error(`步骤 "${name}" 指定的对端角色帽子 "${trimmedPartnerRole}" 不存在`);
+          }
+          partnerRoleId = trimmedPartnerRole;
+        }
+      }
+
+      const rawDefaultModel =
+        typeof raw.defaultModel === 'string' ? raw.defaultModel.trim() || undefined : raw.defaultModel;
+      const stepModelOverride = req.stepModelOverrides?.[id];
+      const effectiveModel = this.checkModelOverride(
+        stepModelOverride !== undefined ? stepModelOverride : rawDefaultModel,
+        effectiveAgentId,
+      );
+
+      const rawPartnerModel =
+        typeof raw.partnerModel === 'string' ? raw.partnerModel.trim() || undefined : raw.partnerModel;
+      const partnerModelOverride = req.partnerModelOverrides?.[id];
+      const partnerTargetForModel = partnerAgentId || (raw.kind === 'negotiate' ? 'codex' : effectiveAgentId);
+      const effectivePartnerModel = this.checkModelOverride(
+        partnerModelOverride !== undefined ? partnerModelOverride : rawPartnerModel,
+        partnerTargetForModel,
+      );
+
+      validatedDefs.push({
+        id,
+        name,
+        kind: raw.kind,
+        agentId: effectiveAgentId,
+        partnerAgentId,
+        defaultRoleId: effectiveRoleId,
+        partnerRoleId,
+        defaultModel: effectiveModel,
+        partnerModel: effectivePartnerModel,
+        instruction: typeof raw.instruction === 'string' ? raw.instruction : '',
+        maxRounds:
+          typeof raw.maxRounds === 'number' && Number.isInteger(raw.maxRounds) && raw.maxRounds > 0
+            ? raw.maxRounds
+            : undefined,
+        gateCommand:
+          typeof raw.gateCommand === 'string' && raw.gateCommand.trim() ? raw.gateCommand.trim() : undefined,
+        rejectTargetStepId:
+          typeof raw.rejectTargetStepId === 'string' && raw.rejectTargetStepId.trim()
+            ? raw.rejectTargetStepId.trim()
+            : undefined,
+        outputArtifact:
+          typeof raw.outputArtifact === 'string' && raw.outputArtifact.trim()
+            ? raw.outputArtifact.trim()
+            : undefined,
+      });
+    }
+
+    const indexById = new Map<string, number>();
+    validatedDefs.forEach((def, idx) => indexById.set(def.id, idx));
+
+    const steps: StepExecution[] = validatedDefs.map((def, idx) => {
+      let safeRejectTarget = def.rejectTargetStepId;
+      if (def.kind !== 'review') {
+        safeRejectTarget = undefined;
+      } else if (safeRejectTarget) {
+        const targetIdx = indexById.get(safeRejectTarget);
+        if (targetIdx === undefined || targetIdx >= idx) {
+          safeRejectTarget = undefined;
+        }
+      }
+      const normalizedDef: PipelineStepDef = {
+        ...def,
+        rejectTargetStepId: safeRejectTarget,
+      };
+      stepDefs.set(normalizedDef.id, normalizedDef);
+      return this.createStepExecution(normalizedDef);
+    });
+
+    return {
+      pipelineId: template?.id,
+      pipelineName: template ? template.name : '自定义流水线 (Custom)',
+      stepDefs,
+      steps,
+    };
+  }
+
   public async startRun(req: CreateRunRequest): Promise<RunRecord> {
     const prompt = req.prompt?.trim();
     if (!prompt) {
@@ -148,33 +358,13 @@ export class Orchestrator {
     let entryAgentId = req.entryAgentId;
 
     if (req.mode === 'pipeline') {
-      const targetPipelineId = req.pipelineId || 'std-dev';
-      const template = this.store.getPipeline(targetPipelineId);
-      if (!template) {
-        throw new Error(`未找到流水线模板 "${targetPipelineId}"`);
+      const resolved = this.resolvePipelineSteps(req);
+      pipelineId = resolved.pipelineId;
+      pipelineName = resolved.pipelineName;
+      for (const [k, v] of resolved.stepDefs) {
+        stepDefs.set(k, v);
       }
-      pipelineId = template.id;
-      pipelineName = template.name;
-      for (const def of template.steps) {
-        stepDefs.set(def.id, def);
-      }
-      steps = template.steps.map((def) => {
-        const overrideAgentId = req.stepAgentOverrides?.[def.id]?.trim();
-        const effectiveAgentId = overrideAgentId || def.agentId;
-        if (!this.store.getAgent(effectiveAgentId)) {
-          throw new Error(`步骤 "${def.name}" 指定的 Agent "${effectiveAgentId}" 不存在`);
-        }
-        const overrideRoleId = req.stepRoleOverrides?.[def.id]?.trim();
-        if (overrideRoleId && !this.store.getRole(overrideRoleId)) {
-          throw new Error(`步骤 "${def.name}" 指定的角色帽子 "${overrideRoleId}" 不存在`);
-        }
-        return this.createStepExecution(def, {
-          agentId: effectiveAgentId,
-          roleId: overrideRoleId || undefined,
-          model: this.checkModelOverride(req.stepModelOverrides?.[def.id], effectiveAgentId),
-          partnerModel: this.checkModelOverride(req.partnerModelOverrides?.[def.id], def.partnerAgentId ?? 'codex'),
-        });
-      });
+      steps = resolved.steps;
     } else {
       const entry = req.entryAgentId || 'antigravity';
       if (!this.store.getAgent(entry)) {
@@ -215,6 +405,7 @@ export class Orchestrator {
       mode: req.mode,
       pipelineId,
       pipelineName,
+      customSteps: req.mode === 'pipeline' && req.customSteps ? Array.from(stepDefs.values()) : undefined,
       entryAgentId,
       codexModel: req.codexModel,
       modelFallbackPolicy: req.modelFallbackPolicy ?? 'strict',
@@ -441,9 +632,13 @@ export class Orchestrator {
     let control = this.activeControls.get(runId);
     if (!control) {
       const stepDefs = new Map<string, PipelineStepDef>();
-      const template = run.pipelineId ? this.store.getPipeline(run.pipelineId) : undefined;
-      if (template) {
-        for (const def of template.steps) stepDefs.set(def.id, def);
+      if (Array.isArray(run.customSteps) && run.customSteps.length > 0) {
+        for (const def of run.customSteps) stepDefs.set(def.id, def);
+      } else {
+        const template = run.pipelineId ? this.store.getPipeline(run.pipelineId) : undefined;
+        if (template) {
+          for (const def of template.steps) stepDefs.set(def.id, def);
+        }
       }
       control = {
         abortController: new AbortController(),

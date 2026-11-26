@@ -177,6 +177,39 @@ export function useRelayStore() {
     return roleList;
   }, []);
 
+  const refreshPipelines = useCallback(async () => {
+    const pipelineList = await apiClient.getPipelines();
+    setPipelines(pipelineList);
+    return pipelineList;
+  }, []);
+
+  const savePipeline = useCallback(
+    async (template: Omit<PipelineTemplate, 'builtin'>) => {
+      const saved = await apiClient.createPipeline(template);
+      await refreshPipelines();
+      pushToast({
+        level: 'success',
+        title: '已保存流水线模板',
+        message: `${saved.name}（${saved.steps.length} 步）已加入模板列表`,
+      });
+      return saved;
+    },
+    [pushToast, refreshPipelines],
+  );
+
+  const deletePipeline = useCallback(
+    async (id: string) => {
+      await apiClient.deletePipeline(id);
+      setPipelines((prev) => prev.filter((p) => p.id !== id));
+      pushToast({
+        level: 'info',
+        title: '已删除自定义模板',
+        message: `流水线模板 ${id} 已移除`,
+      });
+    },
+    [pushToast],
+  );
+
   const refreshAll = useCallback(async () => {
     try {
       const [wsInfo, agentList, roleList, pipelineList, runList, hubOverview, diff] = await Promise.all([
@@ -571,6 +604,9 @@ export function useRelayStore() {
     updateRole,
     deleteRole,
     pipelines,
+    refreshPipelines,
+    savePipeline,
+    deletePipeline,
     runs,
     standbyWorkers,
     activeRun,

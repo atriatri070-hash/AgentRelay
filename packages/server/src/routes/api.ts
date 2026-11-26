@@ -396,6 +396,23 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     }
   });
 
+  router.delete('/pipelines/:id', (req, res) => {
+    const id = paramStr(req.params.id);
+    try {
+      store.deletePipeline(id);
+      res.json({ ok: true, id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('不可删除')) {
+        throw new HttpError(403, msg);
+      }
+      if (msg.includes('未找到')) {
+        throw new HttpError(404, msg);
+      }
+      throw new HttpError(400, msg);
+    }
+  });
+
   // Runs
   router.get('/runs', (_req, res) => {
     res.json(store.getRuns());

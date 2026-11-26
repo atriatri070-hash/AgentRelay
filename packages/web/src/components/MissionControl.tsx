@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Bot,
   Check,
   CheckCircle2,
@@ -10,13 +12,17 @@ import {
   ClipboardList,
   Compass,
   FileCode2,
+  FileText,
   GitBranch,
   Layers,
   Play,
+  Plus,
   RotateCcw,
+  Save,
   Send,
   Sparkles,
   Terminal,
+  Trash2,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -25,6 +31,8 @@ import type {
   AgentEvent,
   AgentEventType,
   CreateRunRequest,
+  PipelineStepDef,
+  PipelineStepKind,
   PipelineTemplate,
   ResumeRunRequest,
   RolePreset,
@@ -50,6 +58,76 @@ interface MissionControlProps {
   onToggleLauncher: (open: boolean) => void;
   onLaunchRun: (payload: CreateRunRequest) => Promise<RunRecord>;
   onResumeRun: (runId: string, payload: ResumeRunRequest) => Promise<RunRecord>;
+  onSavePipeline?: (template: Omit<PipelineTemplate, 'builtin'>) => Promise<PipelineTemplate>;
+  onDeletePipeline?: (id: string) => Promise<void>;
+}
+
+const STEP_KIND_OPTIONS: Array<{ value: PipelineStepKind; label: string }> = [
+  { value: 'handoff', label: '普通交棒 (handoff)' },
+  { value: 'review', label: '审查打回 (review)' },
+  { value: 'negotiate', label: '双人对线 (negotiate)' },
+];
+
+function cloneSteps(steps: PipelineStepDef[]): PipelineStepDef[] {
+  return steps.map((step) => ({ ...step }));
+}
+
+function normalizeStepForSubmit(step: PipelineStepDef): PipelineStepDef {
+  return {
+    id: step.id.trim(),
+    name: step.name.trim(),
+    kind: step.kind,
+    agentId: step.agentId.trim(),
+    partnerAgentId: step.partnerAgentId?.trim() || undefined,
+    defaultRoleId: step.defaultRoleId?.trim() || undefined,
+    partnerRoleId: step.partnerRoleId?.trim() || undefined,
+    defaultModel: step.defaultModel?.trim() || undefined,
+    partnerModel: step.partnerModel?.trim() || undefined,
+    instruction: step.instruction,
+    maxRounds: step.maxRounds,
+    gateCommand: step.gateCommand?.trim() || undefined,
+    rejectTargetStepId: step.kind === 'review' ? step.rejectTargetStepId?.trim() || undefined : undefined,
+    outputArtifact: step.outputArtifact?.trim() || undefined,
+  };
+}
+
+function areStepsEqual(a: PipelineStepDef[], b: PipelineStepDef[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((step, idx) => {
+    const other = b[idx];
+    return (
+      step.id === other.id &&
+      step.name === other.name &&
+      step.kind === other.kind &&
+      step.agentId === other.agentId &&
+      (step.partnerAgentId || '') === (other.partnerAgentId || '') &&
+      (step.defaultRoleId || '') === (other.defaultRoleId || '') &&
+      (step.partnerRoleId || '') === (other.partnerRoleId || '') &&
+      (step.defaultModel || '') === (other.defaultModel || '') &&
+      (step.partnerModel || '') === (other.partnerModel || '') &&
+      (step.instruction || '') === (other.instruction || '') &&
+      step.maxRounds === other.maxRounds &&
+      (step.gateCommand || '') === (other.gateCommand || '') &&
+      (step.rejectTargetStepId || '') === (other.rejectTargetStepId || '') &&
+      (step.outputArtifact || '') === (other.outputArtifact || '')
+    );
+  });
+}
+
+function sanitizeReviewTargets(steps: PipelineStepDef[]): PipelineStepDef[] {
+  const indexById = new Map<string, number>();
+  steps.forEach((step, idx) => indexById.set(step.id, idx));
+  return steps.map((step, idx) => {
+    if (step.kind !== 'review') {
+      return step.rejectTargetStepId ? { ...step, rejectTargetStepId: undefined } : step;
+    }
+    if (!step.rejectTargetStepId) return step;
+    const targetIdx = indexById.get(step.rejectTargetStepId);
+    if (targetIdx === undefined || targetIdx >= idx) {
+      return { ...step, rejectTargetStepId: undefined };
+    }
+    return step;
+  });
 }
 
 const PROTOCOL_TAG_REGEX =
@@ -90,15 +168,21 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   onToggleLauncher,
   onLaunchRun,
   onResumeRun,
+  onSavePipeline,
+  onDeletePipeline,
 }) => {
   const [mode, setMode] = useState<RunMode>('pipeline');
   const [selectedPipelineId, setSelectedPipelineId] = useState<string>('');
-  const [stepAgentOverrides, setStepAgentOverrides] = useState<Record<string, string>>({});
-  const [stepRoleOverrides, setStepRoleOverrides] = useState<Record<string, string>>({});
+  const [draftSteps, setDraftSteps] = useState<PipelineStepDef[]>([]);
+  const [expandedInstructions, setExpandedInstructions] = useState<Record<string, boolean>>({});
+  const [saveTemplateOpen, setSaveTemplateOpen] = useState(false);
+  const [templateNameDraft, setTemplateNameDraft] = useState('');
+  const [templateDescDraft, setTemplateDescDraft] = useState('');
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+  const [deletingTemplateId, setDeletingTemplateId] = useState<string | null>(null);
   const [entryAgentId, setEntryAgentId] = useState<string>('antigravity');
   const [entryRoleId, setEntryRoleId] = useState<string>('');
-  const [stepModels, setStepModels] = useState<Record<string, string>>({});
-  const [partnerModels, setPartnerModels] = useState<Record<string, string>>({});
   const [entryModel, setEntryModel] = useState('');
   const [modelFallbackPolicy, setModelFallbackPolicy] = useState<ModelFallbackPolicy>('strict');
   const [resumeFallbackPolicy, setResumeFallbackPolicy] = useState<SessionResumeFallbackPolicy>('pause_on_fail');
@@ -120,11 +204,29 @@ export const MissionControl: React.FC<MissionControlProps> = ({
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
+  const selectedPipeline = useMemo(
+    () => pipelines.find((p) => p.id === selectedPipelineId) ?? null,
+    [pipelines, selectedPipelineId],
+  );
+
   useEffect(() => {
-    if (!selectedPipelineId && pipelines.length > 0) {
-      setSelectedPipelineId(pipelines[0].id);
+    if (pipelines.length === 0) return;
+    if (!selectedPipelineId) {
+      const first = pipelines[0];
+      setSelectedPipelineId(first.id);
+      setDraftSteps(cloneSteps(first.steps));
+      return;
     }
-  }, [pipelines, selectedPipelineId]);
+    if (!pipelines.some((p) => p.id === selectedPipelineId)) {
+      const fallback = pipelines[0];
+      setSelectedPipelineId(fallback.id);
+      setDraftSteps(cloneSteps(fallback.steps));
+      return;
+    }
+    if (selectedPipeline && draftSteps.length === 0) {
+      setDraftSteps(cloneSteps(selectedPipeline.steps));
+    }
+  }, [pipelines, selectedPipelineId, selectedPipeline, draftSteps.length]);
 
   useEffect(() => {
     if (agents.length > 0 && !agents.some((a) => a.id === entryAgentId)) {
@@ -138,29 +240,161 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     }
   }, [activeRun?.events.length, activeRun?.status]);
 
-  const selectedPipeline = useMemo(
-    () => pipelines.find((p) => p.id === selectedPipelineId) ?? null,
-    [pipelines, selectedPipelineId],
-  );
-
   const handleSelectPipeline = (pipelineId: string) => {
     setSelectedPipelineId(pipelineId);
-    setStepAgentOverrides({});
-    setStepRoleOverrides({});
-    setStepModels({});
-    setPartnerModels({});
+    const tpl = pipelines.find((p) => p.id === pipelineId);
+    setDraftSteps(tpl ? cloneSteps(tpl.steps) : []);
+    setExpandedInstructions({});
+    setSaveTemplateOpen(false);
+    setTemplateError(null);
+    setLaunchError(null);
   };
 
   const handleResetFormation = () => {
-    setStepAgentOverrides({});
-    setStepRoleOverrides({});
-    setStepModels({});
-    setPartnerModels({});
+    if (!selectedPipeline) return;
+    setDraftSteps(cloneSteps(selectedPipeline.steps));
+    setExpandedInstructions({});
+    setLaunchError(null);
   };
 
-  const overrideCount =
-    Object.keys(stepAgentOverrides).length + Object.keys(stepRoleOverrides).length +
-    [...Object.values(stepModels), ...Object.values(partnerModels)].filter((model) => model.trim()).length;
+  const isDraftModified = useMemo(() => {
+    if (!selectedPipeline) return draftSteps.length > 0;
+    return !areStepsEqual(
+      draftSteps.map(normalizeStepForSubmit),
+      selectedPipeline.steps.map(normalizeStepForSubmit),
+    );
+  }, [draftSteps, selectedPipeline]);
+
+  const updateDraftStep = (stepId: string, updater: (step: PipelineStepDef) => PipelineStepDef) => {
+    setDraftSteps((prev) => sanitizeReviewTargets(prev.map((s) => (s.id === stepId ? updater(s) : s))));
+  };
+
+  const moveDraftStep = (index: number, delta: -1 | 1) => {
+    setDraftSteps((prev) => {
+      const targetIndex = index + delta;
+      if (targetIndex < 0 || targetIndex >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIndex, 0, moved);
+      return sanitizeReviewTargets(next);
+    });
+  };
+
+  const removeDraftStep = (stepId: string) => {
+    setDraftSteps((prev) => {
+      if (prev.length <= 1) return prev;
+      return sanitizeReviewTargets(prev.filter((s) => s.id !== stepId));
+    });
+    setExpandedInstructions((prev) => {
+      if (!(stepId in prev)) return prev;
+      const next = { ...prev };
+      delete next[stepId];
+      return next;
+    });
+  };
+
+  const addDraftStep = () => {
+    setDraftSteps((prev) => {
+      if (prev.length >= 12) return prev;
+      const defaultAgentId = agents.find((a) => a.enabled)?.id ?? agents[0]?.id ?? 'antigravity';
+      let seq = prev.length + 1;
+      let candidateId = `step-${Date.now().toString(36)}-${seq}`;
+      while (prev.some((s) => s.id === candidateId)) {
+        seq += 1;
+        candidateId = `step-${Date.now().toString(36)}-${seq}`;
+      }
+      return [
+        ...prev,
+        {
+          id: candidateId,
+          name: `新增步骤 ${prev.length + 1}`,
+          kind: 'handoff',
+          agentId: defaultAgentId,
+          instruction: '',
+        },
+      ];
+    });
+  };
+
+  const handleOpenSaveTemplate = () => {
+    setTemplateError(null);
+    setSaveTemplateOpen((open) => {
+      if (!open) {
+        setTemplateNameDraft((prev) => prev || `${selectedPipeline?.name ?? '自定义流水线'} (定制)`);
+        setTemplateDescDraft((prev) => prev || selectedPipeline?.description || '');
+      }
+      return !open;
+    });
+  };
+
+  const handleSaveTemplate = async () => {
+    const trimmedName = templateNameDraft.trim();
+    if (!trimmedName) {
+      setTemplateError('请输入模板名称');
+      return;
+    }
+    if (draftSteps.length === 0) {
+      setTemplateError('流水线至少需要 1 个步骤');
+      return;
+    }
+    for (let i = 0; i < draftSteps.length; i++) {
+      const stepName = draftSteps[i].name.trim();
+      if (!stepName || stepName.length > 80) {
+        setTemplateError(`第 ${i + 1} 步名称不能为空且不能超过 80 个字符`);
+        return;
+      }
+    }
+    setSavingTemplate(true);
+    setTemplateError(null);
+    try {
+      const slug = trimmedName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      const id = `${slug || 'custom-flow'}-${Date.now().toString(36)}`;
+      const payload: Omit<PipelineTemplate, 'builtin'> = {
+        id,
+        name: trimmedName,
+        description: templateDescDraft.trim() || `自定义 ${draftSteps.length} 步协作流水线`,
+        steps: sanitizeReviewTargets(draftSteps).map(normalizeStepForSubmit),
+      };
+      const saved = onSavePipeline
+        ? await onSavePipeline(payload)
+        : await apiClient.createPipeline(payload);
+      setSelectedPipelineId(saved.id);
+      setDraftSteps(cloneSteps(saved.steps));
+      setSaveTemplateOpen(false);
+      setTemplateNameDraft('');
+      setTemplateDescDraft('');
+    } catch (err) {
+      setTemplateError(err instanceof Error ? err.message : '保存模板失败');
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const handleDeleteTemplate = async (tpl: PipelineTemplate, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (tpl.builtin) return;
+    setDeletingTemplateId(tpl.id);
+    try {
+      if (onDeletePipeline) {
+        await onDeletePipeline(tpl.id);
+      } else {
+        await apiClient.deletePipeline(tpl.id);
+      }
+      if (selectedPipelineId === tpl.id) {
+        const remaining = pipelines.filter((p) => p.id !== tpl.id);
+        const nextTpl = remaining[0] ?? null;
+        setSelectedPipelineId(nextTpl?.id ?? '');
+        setDraftSteps(nextTpl ? cloneSteps(nextTpl.steps) : []);
+      }
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : '删除模板失败');
+    } finally {
+      setDeletingTemplateId(null);
+    }
+  };
 
   const handleLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -168,31 +402,34 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       setLaunchError('请输入要交给 AI 团队协作完成的任务描述');
       return;
     }
+    if (mode === 'pipeline') {
+      if (draftSteps.length < 1 || draftSteps.length > 12) {
+        setLaunchError('流水线步骤数量必须在 1 到 12 之间');
+        return;
+      }
+      for (let i = 0; i < draftSteps.length; i++) {
+        const name = draftSteps[i].name.trim();
+        if (!name || name.length > 80) {
+          setLaunchError(`第 ${i + 1} 步名称不能为空且不能超过 80 个字符`);
+          return;
+        }
+      }
+    }
     setLaunching(true);
     setLaunchError(null);
     try {
+      const normalizedDraft = mode === 'pipeline'
+        ? sanitizeReviewTargets(draftSteps).map(normalizeStepForSubmit)
+        : [];
       await onLaunchRun({
         mode,
-        pipelineId: mode === 'pipeline' ? selectedPipelineId : undefined,
+        pipelineId: mode === 'pipeline' ? selectedPipelineId || undefined : undefined,
+        customSteps: mode === 'pipeline' && isDraftModified ? normalizedDraft : undefined,
         entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
         entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
-        stepModelOverrides: mode === 'pipeline' ? Object.fromEntries(Object.entries(stepModels).flatMap(
-          ([stepId, model]) => model.trim() ? [[stepId, model.trim()]] : [],
-        )) : undefined,
-        partnerModelOverrides: mode === 'pipeline' ? Object.fromEntries(Object.entries(partnerModels).flatMap(
-          ([stepId, model]) => model.trim() ? [[stepId, model.trim()]] : [],
-        )) : undefined,
         entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
         modelFallbackPolicy,
         resumeFallbackPolicy,
-        stepAgentOverrides:
-          mode === 'pipeline' && Object.keys(stepAgentOverrides).length > 0
-            ? stepAgentOverrides
-            : undefined,
-        stepRoleOverrides:
-          mode === 'pipeline' && Object.keys(stepRoleOverrides).length > 0
-            ? stepRoleOverrides
-            : undefined,
         maxHops: mode === 'dynamic' ? maxHops : undefined,
         prompt: prompt.trim(),
         workspacePath,
@@ -200,8 +437,6 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         autoApprove,
       });
       setPrompt('');
-      setStepModels({});
-      setPartnerModels({});
       setEntryModel('');
       onToggleLauncher(false);
     } catch (err) {
@@ -229,6 +464,23 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       setHitlSubmitting(false);
     }
   };
+
+  const disabledDraftAgents = useMemo(() => {
+    const warnings: Array<{ stepName: string; agentName: string }> = [];
+    for (const step of draftSteps) {
+      const primary = agents.find((a) => a.id === step.agentId);
+      if (primary && !primary.enabled) {
+        warnings.push({ stepName: step.name.trim() || '未命名步骤', agentName: primary.name });
+      }
+      if (step.kind === 'negotiate' && step.partnerAgentId) {
+        const partner = agents.find((a) => a.id === step.partnerAgentId);
+        if (partner && !partner.enabled) {
+          warnings.push({ stepName: `${step.name.trim() || '未命名步骤'}(对端)`, agentName: partner.name });
+        }
+      }
+    }
+    return warnings;
+  }, [agents, draftSteps]);
 
   const earlier = earlierLog?.runId === activeRun?.id ? earlierLog : undefined;
   const logEvents = useMemo(() => {
@@ -393,18 +645,26 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               )}
             </div>
 
-            {/* 预设流水线卡片选择 + 本轮阵型配置 */}
+            {/* 预设流水线卡片选择 + 本轮可视化步骤编辑器 */}
             {mode === 'pipeline' ? (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
                   {pipelines.map((tpl) => {
                     const selected = tpl.id === selectedPipelineId;
+                    const previewSteps = selected && draftSteps.length > 0 ? draftSteps : tpl.steps;
                     return (
-                      <button
+                      <div
                         key={tpl.id}
-                        type="button"
+                        role="button"
+                        tabIndex={0}
                         onClick={() => handleSelectPipeline(tpl.id)}
-                        className={`flex flex-col justify-between rounded-[var(--radius-md)] border p-3 text-left transition ${
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectPipeline(tpl.id);
+                          }
+                        }}
+                        className={`flex cursor-pointer flex-col justify-between rounded-[var(--radius-md)] border p-3 text-left transition ${
                           selected
                             ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
                             : 'border-[var(--border-default)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]'
@@ -412,29 +672,35 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                       >
                         <div>
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
                               {tpl.name}
                             </span>
-                            {selected && (
-                              <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                            )}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {!tpl.builtin && (
+                                <button
+                                  type="button"
+                                  title="删除自定义模板"
+                                  aria-label={`删除模板 ${tpl.name}`}
+                                  disabled={deletingTemplateId === tpl.id}
+                                  onClick={(e) => void handleDeleteTemplate(tpl, e)}
+                                  className="rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-40"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                              {selected && (
+                                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                              )}
+                            </div>
                           </div>
                           <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
                             {tpl.description}
                           </p>
                         </div>
                         <div className="mt-2.5 flex flex-wrap items-center gap-1">
-                          {tpl.steps.map((s, idx) => {
-                            const effAgentId =
-                              selected && stepAgentOverrides[s.id]
-                                ? stepAgentOverrides[s.id]
-                                : s.agentId;
-                            const effRoleId =
-                              selected && stepRoleOverrides[s.id] !== undefined
-                                ? stepRoleOverrides[s.id]
-                                : s.defaultRoleId;
-                            const vis = getAgentVisual(effAgentId, agents);
-                            const roleObj = resolveRole(effRoleId);
+                          {previewSteps.map((s, idx) => {
+                            const vis = getAgentVisual(s.agentId, agents);
+                            const roleObj = resolveRole(s.defaultRoleId);
                             return (
                               <React.Fragment key={s.id}>
                                 <span
@@ -446,151 +712,386 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                                 >
                                   {roleObj?.icon && <span>{roleObj.icon}</span>}
                                   <span>
-                                    {vis.short}·{s.name}
+                                    {vis.short}·{s.name.trim() || '未命名步骤'}
                                   </span>
                                 </span>
-                                {idx < tpl.steps.length - 1 && (
+                                {idx < previewSteps.length - 1 && (
                                   <ArrowRight className="h-2.5 w-2.5 text-[var(--text-disabled)]" />
                                 )}
                               </React.Fragment>
                             );
                           })}
                         </div>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
 
-                {/* 本轮阵型配置（3 秒一键换人 / 换帽） */}
-                {selectedPipeline && (
+                {/* 本轮 Agent、模型与角色（可视化步骤编辑器） */}
+                {draftSteps.length > 0 && (
                   <div className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)]/80 p-3">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
                         <span>本轮 Agent、模型与角色</span>
-                        {overrideCount > 0 && (
+                        <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                          共 {draftSteps.length} 步
+                        </span>
+                        {isDraftModified && (
                           <span className="rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-                            已自定义 {overrideCount} 项
+                            已定制编排
                           </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleResetFormation}
-                        disabled={overrideCount === 0}
-                        className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        重置默认阵型
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleOpenSaveTemplate}
+                          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        >
+                          <Save className="h-3 w-3" />
+                          另存为模板
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleResetFormation}
+                          disabled={!isDraftModified}
+                          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          重置默认阵型
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="space-y-1.5">
-                      {selectedPipeline.steps.map((s, idx) => {
-                        const effectiveAgentId = stepAgentOverrides[s.id] || s.agentId;
-                        const effectiveAgent = agents.find((a) => a.id === effectiveAgentId);
-                        const defaultRoleId = s.defaultRoleId || effectiveAgent?.defaultRoleId || '';
-                        const effectiveRoleId = stepRoleOverrides[s.id] ?? defaultRoleId;
-                        const vis = getAgentVisual(effectiveAgentId, agents);
-                        const isAgentOverridden =
-                          Boolean(stepAgentOverrides[s.id]) &&
-                          stepAgentOverrides[s.id] !== s.agentId;
-                        const isRoleOverridden =
-                          Boolean(stepRoleOverrides[s.id]) &&
-                          stepRoleOverrides[s.id] !== (s.defaultRoleId || '');
+                    {saveTemplateOpen && (
+                      <div className="mb-2.5 space-y-2 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] p-2.5">
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-[1fr_1.4fr_auto]">
+                          <input
+                            type="text"
+                            maxLength={80}
+                            value={templateNameDraft}
+                            onChange={(e) => setTemplateNameDraft(e.target.value)}
+                            placeholder="新模板名称（必填）"
+                            className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                          />
+                          <input
+                            type="text"
+                            maxLength={200}
+                            value={templateDescDraft}
+                            onChange={(e) => setTemplateDescDraft(e.target.value)}
+                            placeholder="模板简介（可选）"
+                            className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                          />
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={savingTemplate}
+                              onClick={() => void handleSaveTemplate()}
+                              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
+                            >
+                              <Check className="h-3 w-3" />
+                              {savingTemplate ? '保存中...' : '保存'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSaveTemplateOpen(false);
+                                setTemplateError(null);
+                              }}
+                              className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                        {templateError && (
+                          <p className="text-[11px] text-[var(--status-danger)]">{templateError}</p>
+                        )}
+                      </div>
+                    )}
 
+                    <div className="space-y-1.5">
+                      {draftSteps.map((s, idx) => {
+                        const effectiveAgent = agents.find((a) => a.id === s.agentId);
+                        const defaultRoleId = s.defaultRoleId ?? '';
+                        const vis = getAgentVisual(s.agentId, agents);
                         const selectableAgents = agents.filter(
-                          (a) => a.enabled || a.id === s.agentId || a.id === effectiveAgentId,
+                          (a) => a.enabled || a.id === s.agentId,
                         );
+                        const partnerSelectableAgents = agents.filter(
+                          (a) => a.enabled || a.id === (s.partnerAgentId || 'codex'),
+                        );
+                        const isInstructionExpanded = Boolean(expandedInstructions[s.id]);
+                        const earlierSteps = draftSteps.slice(0, idx);
 
                         return (
                           <div
                             key={s.id}
-                            className="grid grid-cols-1 items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 md:grid-cols-[minmax(150px,1.2fr)_minmax(150px,1fr)_minmax(190px,1.3fr)]"
+                            className="space-y-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2"
                           >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[var(--bg-elevated)] font-mono text-[10px] text-[var(--text-muted)]">
-                                {idx + 1}
-                              </span>
-                              <span
-                                className="h-2 w-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: vis.color }}
-                              />
-                              <span className="truncate text-xs font-medium text-[var(--text-primary)]">
-                                {s.name}
-                              </span>
-                              {(isAgentOverridden || isRoleOverridden) && (
-                                <span className="shrink-0 rounded bg-[var(--status-warning-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-warning)]">
-                                  已调整
+                            <div className="grid grid-cols-1 items-center gap-2 md:grid-cols-[minmax(170px,1.4fr)_minmax(130px,0.9fr)_minmax(140px,1fr)_minmax(160px,1.1fr)_auto]">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-[var(--bg-elevated)] font-mono text-[10px] text-[var(--text-muted)]">
+                                  {idx + 1}
                                 </span>
-                              )}
-                            </div>
-
-                            <select
-                              aria-label={`${s.name} 执行 Agent`}
-                              value={effectiveAgentId}
-                              onChange={(e) => {
-                                const nextId = e.target.value;
-                                setStepModels((prev) => ({ ...prev, [s.id]: '' }));
-                                setStepAgentOverrides((prev) => {
-                                  const next = { ...prev };
-                                  if (nextId === s.agentId) {
-                                    delete next[s.id];
-                                  } else {
-                                    next[s.id] = nextId;
+                                <span
+                                  className="h-2 w-2 shrink-0 rounded-full"
+                                  style={{ backgroundColor: vis.color }}
+                                />
+                                <input
+                                  type="text"
+                                  maxLength={80}
+                                  aria-label={`第 ${idx + 1} 步名称`}
+                                  value={s.name}
+                                  placeholder="输入步骤名称"
+                                  onChange={(e) =>
+                                    updateDraftStep(s.id, (step) => ({ ...step, name: e.target.value }))
                                   }
-                                  return next;
-                                });
-                              }}
-                              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                            >
-                              {selectableAgents.map((ag) => (
-                                <option key={ag.id} value={ag.id}>
-                                  {ag.name}
-                                  {ag.id === s.agentId ? ' (默认)' : ''}
-                                </option>
-                              ))}
-                            </select>
+                                  className="min-w-0 flex-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs font-medium text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+                                />
+                              </div>
 
-                            <select
-                              aria-label={`${s.name} 所戴角色帽子`}
-                              value={effectiveRoleId}
-                              onChange={(e) => {
-                                const nextRole = e.target.value;
-                                setStepRoleOverrides((prev) => {
-                                  const next = { ...prev };
-                                  if (!nextRole || nextRole === s.defaultRoleId) {
-                                    delete next[s.id];
-                                  } else {
-                                    next[s.id] = nextRole;
-                                  }
-                                  return next;
-                                });
-                              }}
-                              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                            >
-                              {!s.defaultRoleId && (
+                              <select
+                                aria-label={`${s.name || `第 ${idx + 1} 步`} 类型`}
+                                value={s.kind}
+                                onChange={(e) => {
+                                  const nextKind = e.target.value as PipelineStepKind;
+                                  updateDraftStep(s.id, (step) => {
+                                    const fallbackPartner =
+                                      step.partnerAgentId ||
+                                      agents.find((a) => a.enabled && a.id === 'codex')?.id ||
+                                      agents.find((a) => a.enabled && a.id !== step.agentId)?.id ||
+                                      'codex';
+                                    return {
+                                      ...step,
+                                      kind: nextKind,
+                                      partnerAgentId:
+                                        nextKind === 'negotiate'
+                                          ? fallbackPartner
+                                          : nextKind === 'handoff'
+                                            ? undefined
+                                            : step.partnerAgentId,
+                                      partnerModel: nextKind === 'negotiate' ? step.partnerModel : undefined,
+                                      rejectTargetStepId:
+                                        nextKind === 'review' ? step.rejectTargetStepId : undefined,
+                                    };
+                                  });
+                                }}
+                                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                              >
+                                {STEP_KIND_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <select
+                                aria-label={`${s.name || `第 ${idx + 1} 步`} 执行 Agent`}
+                                value={s.agentId}
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  updateDraftStep(s.id, (step) => ({
+                                    ...step,
+                                    agentId: nextId,
+                                    defaultModel: undefined,
+                                  }));
+                                }}
+                                className={`w-full rounded-[var(--radius-sm)] border bg-[var(--bg-input)] px-2 py-1 text-xs outline-none focus:border-[var(--border-focus)] ${
+                                  effectiveAgent && !effectiveAgent.enabled
+                                    ? 'border-amber-500/60 text-amber-300'
+                                    : 'border-[var(--border-default)] text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {selectableAgents.map((ag) => (
+                                  <option key={ag.id} value={ag.id}>
+                                    {ag.name}
+                                    {!ag.enabled ? ' (未启用)' : ''}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <select
+                                aria-label={`${s.name || `第 ${idx + 1} 步`} 所戴角色帽子`}
+                                value={defaultRoleId}
+                                onChange={(e) => {
+                                  const nextRole = e.target.value;
+                                  updateDraftStep(s.id, (step) => ({
+                                    ...step,
+                                    defaultRoleId: nextRole || undefined,
+                                  }));
+                                }}
+                                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                              >
                                 <option value="">跟随 Agent 默认帽子</option>
-                              )}
-                              {roles.map((r) => (
-                                <option key={r.id} value={r.id}>
-                                  {r.icon} {r.name}
-                                  {r.id === s.defaultRoleId ? ' (默认)' : ''}
-                                </option>
-                              ))}
-                            </select>
-                            <div className="col-span-full flex flex-wrap gap-3 empty:hidden">
-                              <ModelInput agent={effectiveAgent} label={`${s.name}模型`} value={stepModels[s.id] ?? ''}
-                                defaultModel={effectiveAgentId === s.agentId ? s.defaultModel : undefined}
-                                onChange={(model) => setStepModels((prev) => ({ ...prev, [s.id]: model }))} />
+                                {roles.map((r) => (
+                                  <option key={r.id} value={r.id}>
+                                    {r.icon} {r.name}
+                                  </option>
+                                ))}
+                              </select>
+
+                              <div className="flex items-center justify-end gap-1">
+                                <button
+                                  type="button"
+                                  title="上移"
+                                  aria-label={`上移 ${s.name || `第 ${idx + 1} 步`}`}
+                                  disabled={idx === 0}
+                                  onClick={() => moveDraftStep(idx, -1)}
+                                  className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] p-1 text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-35"
+                                >
+                                  <ArrowUp className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="下移"
+                                  aria-label={`下移 ${s.name || `第 ${idx + 1} 步`}`}
+                                  disabled={idx === draftSteps.length - 1}
+                                  onClick={() => moveDraftStep(idx, 1)}
+                                  className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] p-1 text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-35"
+                                >
+                                  <ArrowDown className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="展开/收起步骤指令"
+                                  aria-label={`编辑 ${s.name || `第 ${idx + 1} 步`} 指令`}
+                                  onClick={() =>
+                                    setExpandedInstructions((prev) => ({
+                                      ...prev,
+                                      [s.id]: !prev[s.id],
+                                    }))
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-1 text-[10px] transition ${
+                                    isInstructionExpanded || s.instruction.trim()
+                                      ? 'border-[var(--accent-primary)]/50 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                                      : 'border-[var(--border-default)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                  }`}
+                                >
+                                  <FileText className="h-3 w-3" />
+                                  <span>指令</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  title={draftSteps.length <= 1 ? '至少保留 1 个步骤' : '删除此步'}
+                                  aria-label={`删除 ${s.name || `第 ${idx + 1} 步`}`}
+                                  disabled={draftSteps.length <= 1}
+                                  onClick={() => removeDraftStep(s.id)}
+                                  className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] p-1 text-[var(--text-secondary)] transition hover:border-[var(--status-danger)]/50 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:cursor-not-allowed disabled:opacity-35"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-end gap-3 pl-6 empty:hidden">
+                              <ModelInput
+                                agent={effectiveAgent}
+                                label="执行模型"
+                                value={s.defaultModel ?? ''}
+                                onChange={(model) =>
+                                  updateDraftStep(s.id, (step) => ({
+                                    ...step,
+                                    defaultModel: model || undefined,
+                                  }))
+                                }
+                              />
+
                               {s.kind === 'negotiate' && (
-                                <ModelInput agent={agents.find((item) => item.id === (s.partnerAgentId ?? 'codex'))}
-                                  label="对端模型" value={partnerModels[s.id] ?? ''} defaultModel={s.partnerModel}
-                                  onChange={(model) => setPartnerModels((prev) => ({ ...prev, [s.id]: model }))} />
+                                <>
+                                  <label className="block text-[11px] text-[var(--text-secondary)]">
+                                    对端 Agent
+                                    <select
+                                      value={s.partnerAgentId || 'codex'}
+                                      onChange={(e) =>
+                                        updateDraftStep(s.id, (step) => ({
+                                          ...step,
+                                          partnerAgentId: e.target.value,
+                                          partnerModel: undefined,
+                                        }))
+                                      }
+                                      className="mt-1 block w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--border-focus)]"
+                                    >
+                                      {partnerSelectableAgents.map((ag) => (
+                                        <option key={ag.id} value={ag.id}>
+                                          {ag.name}
+                                          {!ag.enabled ? ' (未启用)' : ''}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                  <ModelInput
+                                    agent={agents.find((item) => item.id === (s.partnerAgentId || 'codex'))}
+                                    label="对端模型"
+                                    value={s.partnerModel ?? ''}
+                                    onChange={(model) =>
+                                      updateDraftStep(s.id, (step) => ({
+                                        ...step,
+                                        partnerModel: model || undefined,
+                                      }))
+                                    }
+                                  />
+                                </>
+                              )}
+
+                              {s.kind === 'review' && (
+                                <label className="block text-[11px] text-[var(--text-secondary)]">
+                                  打回目标步
+                                  <select
+                                    value={s.rejectTargetStepId ?? ''}
+                                    onChange={(e) =>
+                                      updateDraftStep(s.id, (step) => ({
+                                        ...step,
+                                        rejectTargetStepId: e.target.value || undefined,
+                                      }))
+                                    }
+                                    className="mt-1 block rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--border-focus)]"
+                                  >
+                                    <option value="">自动打回上一棒</option>
+                                    {earlierSteps.map((prevStep, pIdx) => (
+                                      <option key={prevStep.id} value={prevStep.id}>
+                                        第 {pIdx + 1} 步 · {prevStep.name.trim() || '未命名步骤'}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
                               )}
                             </div>
+
+                            {isInstructionExpanded && (
+                              <div className="pl-6">
+                                <textarea
+                                  rows={2}
+                                  value={s.instruction}
+                                  onChange={(e) =>
+                                    updateDraftStep(s.id, (step) => ({
+                                      ...step,
+                                      instruction: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="可选：输入本步的细分要求或协议提示（留空则沿用任务总目标或默认审查指令）"
+                                  className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+                                />
+                              </div>
+                            )}
                           </div>
                         );
                       })}
+                    </div>
+
+                    <div className="mt-2.5 flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        disabled={draftSteps.length >= 12}
+                        onClick={addDraftStep}
+                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-dashed border-[var(--accent-primary)]/60 bg-[var(--accent-primary-soft)]/50 px-3 py-1.5 text-xs font-medium text-[var(--accent-primary)] transition hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary-soft)] disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        添加一步
+                      </button>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        支持 1~12 步；可直接改名、调序或删减为精简短流程
+                      </span>
                     </div>
                   </div>
                 )}
@@ -672,6 +1173,17 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     <span>15 跳</span>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {mode === 'pipeline' && disabledDraftAgents.length > 0 && (
+              <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  提示：步骤{' '}
+                  {disabledDraftAgents.map((w) => `「${w.stepName}」(${w.agentName})`).join('、')}{' '}
+                  当前未启用，建议切换为已启用 Agent 或删除该步骤。
+                </span>
               </div>
             )}
 

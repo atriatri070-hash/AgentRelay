@@ -938,6 +938,18 @@ export class ConfigStore {
     return { ...saved, steps: saved.steps.map((s) => ({ ...s })) };
   }
 
+  public deletePipeline(id: string): void {
+    const idx = this.pipelines.findIndex((p) => p.id === id);
+    if (idx === -1) {
+      throw new Error(`未找到流水线模板 "${id}"`);
+    }
+    if (this.pipelines[idx].builtin || BUILTIN_PIPELINES.some((p) => p.id === id)) {
+      throw new Error(`内置流水线模板 "${id}" 不可删除`);
+    }
+    this.pipelines.splice(idx, 1);
+    this.writeJsonFile(this.pipelinesFile, this.pipelines);
+  }
+
   // --- Workspace ---
 
   public getWorkspaceState(): WorkspaceStoreState {

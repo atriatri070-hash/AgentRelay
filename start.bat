@@ -47,10 +47,11 @@ if errorlevel 1 (
 if /i "%~1"=="--check" exit /b 0
 
 :START_SERVER
-echo [AgentRelay] Starting server on http://127.0.0.1:4789 ...
-echo [AgentRelay] Keep this window open while using AgentRelay.
-start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:4789"
-node "packages\server\dist\index.js"
+echo [AgentRelay] Starting local server...
+node "packages\server\dist\index.js" --open-browser
+set "agentRelayExit=%errorlevel%"
+if "%agentRelayExit%"=="0" exit /b 0
 echo.
-echo [AgentRelay] Server stopped (exit code: %errorlevel%).
+echo [AgentRelay] Server stopped (exit code: %agentRelayExit%).
 pause
+exit /b %agentRelayExit%

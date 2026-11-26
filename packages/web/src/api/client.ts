@@ -239,6 +239,10 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(template),
     }),
+  deletePipeline: (id: string) =>
+    request<{ ok?: boolean; id?: string }>(`/api/pipelines/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   getRuns: () => request<RunRecord[]>('/api/runs'),
   getRun: (runId: string) => request<RunRecord>(`/api/runs/${encodeURIComponent(runId)}`),

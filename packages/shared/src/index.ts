@@ -207,6 +207,8 @@ export interface RunRecord {
   mode: RunMode;
   pipelineId?: string;
   pipelineName: string;
+  /** Snapshot of custom step definitions when launched with customSteps (for restart recovery) */
+  customSteps?: PipelineStepDef[];
   entryAgentId?: AgentId;
   codexModel?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
@@ -402,6 +404,8 @@ export interface AgentModelDiscoveryResponse {
 export interface CreateRunRequest {
   mode: RunMode;
   pipelineId?: string;
+  /** Custom step definitions submitted directly from the visual pipeline editor */
+  customSteps?: PipelineStepDef[];
   entryAgentId?: AgentId;
   /** Model override for Codex CLI turns in this run. */
   codexModel?: string;

@@ -1,5 +1,6 @@
 import http from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -18,6 +19,7 @@ import { createApiRouter } from './routes/api.js';
 export interface ServerAppOptions {
   dataDir?: string;
   repoRoot?: string;
+  server?: http.Server;
   simCooldownMs?: number;
   simDelayMs?: number;
 }
@@ -36,6 +38,14 @@ export interface ServerAppInstance {
   close: () => Promise<void>;
 }
 
+const buildTimestamp = fs.statSync(new URL(import.meta.url)).mtimeMs;
+
+function consoleBuildId(dataDir: string): string {
+  return createHash('sha256')
+    .update(JSON.stringify([import.meta.url, buildTimestamp, path.resolve(dataDir)]))
+    .digest('hex');
+}
+
 export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   const repoRoot = options?.repoRoot ?? findRepoRoot();
   const store = new ConfigStore({
@@ -51,9 +61,11 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
 
   const app = express();
   const consoleToken = randomBytes(32).toString('hex');
+  const buildId = consoleBuildId(store.dataDir);
   const mcpCredential = loadMcpCredential(store.dataDir);
 
-  const server = http.createServer(app);
+  const server = options?.server ?? http.createServer();
+  server.on('request', app);
   const wss = new WebSocketServer({
     server,
     path: '/ws',
@@ -80,6 +92,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
 
   app.use('/api', (req, res, next) => {
     const isHealthCheck = req.method === 'GET' && req.path === '/health';
+    if (isHealthCheck) res.set('X-AgentRelay-Build', buildId);
     const isMcpTool = req.method === 'POST' && /^\/mcp\//i.test(req.path);
     const authorized = isMcpTool
       ? matchesToken(req.get('Authorization'), `Bearer ${mcpCredential.token}`)
@@ -199,16 +212,54 @@ const isMainEntry =
 
 if (isMainEntry) {
   const port = Number(process.env.PORT) || 4789;
-  const instance = createServerApp();
-  instance.server.listen(port, '127.0.0.1', () => {
-    console.log(`[AgentRelay] Server listening on http://127.0.0.1:${port}`);
-    console.log(`[AgentRelay] WebSocket endpoint at ws://127.0.0.1:${port}/ws`);
-    console.log(`[AgentRelay] Data directory: ${instance.store.dataDir}`);
-  });
-  const shutdown = () => void instance.close().catch((err) => {
-    console.error('[AgentRelay] Shutdown failed:', err);
+  const repoRoot = findRepoRoot();
+  const dataDir = process.env.AGENT_RELAY_DATA_DIR ?? path.join(repoRoot, 'data');
+  const consoleUrl = `http://127.0.0.1:${port}`;
+  const shouldOpenBrowser = process.platform === 'win32' && process.argv.includes('--open-browser', 2);
+  const openBrowser = () => {
+    execFile('cmd.exe', ['/d', '/c', 'start', '""', consoleUrl], {
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    }, (err) => {
+      if (err) console.warn(`[AgentRelay] Could not open the browser. Open ${consoleUrl} manually.`);
+    });
+  };
+
+  // Claim the port before loading the store, which can recover interrupted runs.
+  const server = http.createServer();
+  server.once('error', async (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      if (shouldOpenBrowser) {
+        const response = await fetch(`${consoleUrl}/api/health`, {
+          signal: AbortSignal.timeout(1500),
+          redirect: 'error',
+        }).catch(() => undefined);
+        if (response?.ok && response.headers.get('x-agentrelay-build') === consoleBuildId(dataDir)) {
+          console.log(`[AgentRelay] Already running at ${consoleUrl}`);
+          openBrowser();
+          return;
+        }
+      }
+      console.error(`[AgentRelay] Port ${port} is already in use. Stop the existing service on this port, then start AgentRelay again.`);
+    } else {
+      console.error('[AgentRelay] Server error:', err);
+    }
     process.exitCode = 1;
   });
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  server.listen(port, '127.0.0.1', () => {
+    const instance = createServerApp({ repoRoot, dataDir, server });
+    const shutdown = () => void instance.close().catch((err) => {
+      console.error('[AgentRelay] Shutdown failed:', err);
+      process.exitCode = 1;
+    });
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    console.log(`[AgentRelay] Server listening on ${consoleUrl}`);
+    console.log(`[AgentRelay] WebSocket endpoint at ws://127.0.0.1:${port}/ws`);
+    console.log(`[AgentRelay] Data directory: ${instance.store.dataDir}`);
+    if (shouldOpenBrowser) {
+      console.log('[AgentRelay] Keep this window open while using AgentRelay.');
+      openBrowser();
+    }
+  });
 }

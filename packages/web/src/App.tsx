@@ -72,6 +72,8 @@ export const App: React.FC = () => {
               onToggleLauncher={setLauncherExpanded}
               onLaunchRun={store.launchRun}
               onResumeRun={store.resumeRun}
+              onSavePipeline={store.savePipeline}
+              onDeletePipeline={store.deletePipeline}
             />
           )}
 

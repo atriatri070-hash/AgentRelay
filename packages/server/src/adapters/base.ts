@@ -25,6 +25,8 @@ export interface AdapterRunContext {
   modelFallbackPolicy?: ModelFallbackPolicy;
   /** When set, instructs compatible CLI adapters to resume this exact session/thread ID */
   resumeSessionId?: string;
+  /** Called immediately when a CLI session/thread ID is observed in stdout */
+  onSessionId?: (sessionId: string) => void;
   handoffTaskId?: string;
   onHandoffChanged?: (task: HandoffTask) => void;
   signal?: AbortSignal;
@@ -354,6 +356,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     const stderrLines: string[] = [];
     const textOutputParts: string[] = [];
     let capturedSessionId: string | undefined = ctx.resumeSessionId;
+    let hasSideEffectOrOutput = false;
     let stdoutBuf = '';
     let stderrBuf = '';
     let settled = false;
@@ -387,8 +390,9 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       if (!trimmed) return;
       stdoutLines.push(trimmed);
       const foundSession = extractSessionIdFromLine(trimmed);
-      if (foundSession) {
+      if (foundSession && foundSession !== capturedSessionId) {
         capturedSessionId = foundSession;
+        ctx.onSessionId?.(foundSession);
       }
 
       if (parseStdoutLine) {
@@ -397,6 +401,14 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
           // Hard guard: never emit raw thinking events
           if (parsed.type === 'thinking') {
             return;
+          }
+          if (
+            parsed.type === 'message' ||
+            parsed.type === 'tool_call' ||
+            parsed.type === 'file_changed' ||
+            parsed.isFinalChunk
+          ) {
+            hasSideEffectOrOutput = true;
           }
           if (parsed.type === 'message' || parsed.isFinalChunk) {
             textOutputParts.push(parsed.text);
@@ -413,6 +425,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
         return;
       }
 
+      hasSideEffectOrOutput = true;
       textOutputParts.push(trimmed);
       onEvent({
         runId,
@@ -461,19 +474,22 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
       if (stderrBuf.trim()) stderrLines.push(stderrBuf.trim());
 
-      const output =
-        textOutputParts.length > 0
+      // When a structured parser is configured, never fall back to raw unfiltered stdoutLines
+      // so filtered thinking/reasoning JSON lines can never leak into output.
+      const output = parseStdoutLine
+        ? textOutputParts.join('\n')
+        : textOutputParts.length > 0
           ? textOutputParts.join('\n')
           : stdoutLines.join('\n');
 
       if (aborted) {
-        finish({ output, error: '执行被用户中止', exitCode: code ?? -1 });
+        finish({ output, sessionId: capturedSessionId, error: '执行被用户中止', exitCode: code ?? -1 });
         return;
       }
       if (timedOut) {
         const msg = `CLI 执行超时 (${timeoutMs}ms)`;
         onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
-        finish({ output, error: msg, exitCode: code ?? -1 });
+        finish({ output, sessionId: capturedSessionId, error: msg, exitCode: code ?? -1 });
         return;
       }
       if (code !== 0) {
@@ -483,7 +499,8 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
         finish({
           output,
           sessionId: capturedSessionId,
-          resumeFailed: Boolean(ctx.resumeSessionId),
+          // Only safe to treat as resume startup failure if no tool/file/message progress occurred
+          resumeFailed: Boolean(ctx.resumeSessionId) && !hasSideEffectOrOutput,
           error: msg,
           exitCode: code ?? 1,
         });

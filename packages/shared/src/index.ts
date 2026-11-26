@@ -181,6 +181,8 @@ export interface StepExecution {
   cliSessionId?: string;
   /** True when the latest turn in this step resumed an existing CLI session */
   resumedSession?: boolean;
+  /** True when waiting_human requires retrying this step with a fresh session instead of skipping it */
+  awaitingFreshRetry?: boolean;
   /** Public human-readable brief: what the agent intends to do */
   intent?: string;
   /** Public human-readable brief: what the agent actually did */

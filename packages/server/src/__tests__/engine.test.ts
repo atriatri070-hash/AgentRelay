@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import type { RolePreset, WsEnvelope } from '@agent-relay/shared';
-import { buildCliArgs, parseSafeCliJsonOrTextLine } from '../adapters/base.js';
+import { buildCliArgs, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
 import { Orchestrator } from '../engine/orchestrator.js';
@@ -1000,5 +1000,171 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
       lightFinished.events.some((e) => e.type === 'status' && e.content.includes('轻量自动兜底')),
       '轻量自动兜底应留下透明状态事件',
     );
+  });
+
+  it('P1-1: 续接失败暂停后，点击纯 approve（无 feedback）不会跳过当前步骤，而是以新会话重新执行本步', async () => {
+    const ws = createTempDir('relay-ws-p1-skip-');
+    const dataDir = createTempDir('relay-data-p1-skip-');
+    const store = new ConfigStore({ dataDir });
+    const hub = new HubManager();
+    const git = new GitManager();
+    const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+
+    const executedStepRounds: Array<{ stepDefId: string; round: number; resumed: boolean }> = [];
+    const origExec = registry.execute.bind(registry);
+    registry.execute = async (ctx, forceSim) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      executedStepRounds.push({
+        stepDefId: step?.stepDefId ?? ctx.stepId,
+        round: ctx.round ?? 0,
+        resumed: Boolean(ctx.resumeSessionId),
+      });
+      return origExec(ctx, forceSim);
+    };
+
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager: hub,
+      gitManager: git,
+      registry,
+      simCooldownMs: 0,
+    });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '复现纯 approve 跳步缺陷 [SIM_RESUME_FAIL]',
+      workspacePath: ws,
+      simulationMode: true,
+      autoApprove: true,
+      resumeFallbackPolicy: 'pause_on_fail',
+    });
+
+    const stoppedAtCode = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(stoppedAtCode?.status, 'waiting_human');
+    assert.equal(stoppedAtCode?.steps[stoppedAtCode.currentStepIndex]?.stepDefId, 'implement');
+    assert.equal(stoppedAtCode?.steps[stoppedAtCode.currentStepIndex]?.awaitingFreshRetry, true);
+
+    // 点击纯 approve（不填 feedback）：绝不能跳过 implement，必须重新用新会话执行 implement！
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const stoppedAtReview = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(stoppedAtReview?.status, 'waiting_human');
+    assert.equal(stoppedAtReview?.steps[stoppedAtReview.currentStepIndex]?.stepDefId, 'review');
+
+    // 验证 implement 步在续接失败后确实以新会话重新执行了一次
+    const codeFreshRetries = executedStepRounds.filter((r) => r.stepDefId === 'implement' && !r.resumed);
+    assert.equal(codeFreshRetries.length, 2, 'implement 步应执行首轮 + 续接失败后新会话重跑，绝不能被跳过');
+
+    // review 步续接失败后再点纯 approve，也必须重新执行 review 并最终完成
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const done = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(done?.status, 'completed');
+    const reviewFreshRetries = executedStepRounds.filter((r) => r.stepDefId === 'review' && !r.resumed);
+    assert.equal(reviewFreshRetries.length, 2, 'review 步也不应被跳过');
+  });
+
+  it('P1-2/3/4: CLI 实时捕获会话 ID（中途取消不丢）、有副作用失败不标记 resumeFailed、纯思维链输出绝不回退泄露', async () => {
+    const ws = createTempDir('relay-ws-p1-cli-');
+    const store = new ConfigStore({ dataDir: createTempDir('relay-data-p1-cli-') });
+    const baseCodex = store.getAgent('codex')!;
+
+    // 1. P1-4: 仅输出被过滤的 thinking/reasoning JSON 时，output 必须为空字符串，严禁回退到原始 stdoutLines
+    const filteredOnlyAgent = {
+      ...baseCodex,
+      command: process.execPath,
+      argsTemplate: [
+        '-e',
+        'console.log(JSON.stringify({type:"thinking",thinking:"SECRET_COT_MUST_NOT_LEAK"}));',
+      ],
+    };
+    const filteredRes = await spawnCliProcess({
+      ctx: {
+        runId: 'r1',
+        stepId: 's1',
+        workspacePath: ws,
+        prompt: 'p',
+        agent: filteredOnlyAgent,
+        onEvent: () => undefined,
+      },
+      parseStdoutLine: parseSafeCliJsonOrTextLine,
+    });
+    assert.equal(filteredRes.exitCode, 0);
+    assert.equal(filteredRes.output, '', '过滤掉 thinking 后没有公开正文时必须返回空字符串');
+
+    // 2. P1-2: 首轮中途被 abort 时，仍必须通过 onSessionId 及时保存已输出的 thread_id
+    const seenSessions: string[] = [];
+    const abortCtrl = new AbortController();
+    const slowSessionAgent = {
+      ...baseCodex,
+      command: process.execPath,
+      argsTemplate: [
+        '-e',
+        'console.log(JSON.stringify({type:"thread.started",thread_id:"tid-early-777"})); setTimeout(() => {}, 10000);',
+      ],
+    };
+    const abortedRes = await spawnCliProcess({
+      ctx: {
+        runId: 'r2',
+        stepId: 's2',
+        workspacePath: ws,
+        prompt: 'p',
+        agent: slowSessionAgent,
+        signal: abortCtrl.signal,
+        onSessionId: (sid) => {
+          seenSessions.push(sid);
+          abortCtrl.abort();
+        },
+        onEvent: () => undefined,
+      },
+      parseStdoutLine: parseSafeCliJsonOrTextLine,
+    });
+    assert.deepEqual(seenSessions, ['tid-early-777']);
+    assert.equal(abortedRes.sessionId, 'tid-early-777');
+
+    // 3. P1-3: 续接后已产生工具调用/输出再报错退出，resumeFailed 必须为 false（防自动兜底重复执行副作用）
+    const sideEffectFailAgent = {
+      ...baseCodex,
+      driver: 'custom-cli' as const,
+      command: process.execPath,
+      argsTemplate: [
+        '-e',
+        'console.log(JSON.stringify({type:"message",content:"已修改关键文件"})); process.exit(1);',
+      ],
+    };
+    const sideEffectRes = await spawnCliProcess({
+      ctx: {
+        runId: 'r3',
+        stepId: 's3',
+        workspacePath: ws,
+        prompt: 'p',
+        agent: sideEffectFailAgent,
+        resumeSessionId: 'old-sess-1',
+        onEvent: () => undefined,
+      },
+      parseStdoutLine: parseSafeCliJsonOrTextLine,
+    });
+    assert.equal(sideEffectRes.resumeFailed, false, '已产生副作用/输出后失败不得标记为可自动重跑的 resumeFailed');
+  });
+
+  it('P1-5: 运行交接记录严格受 .agent-hub 路径与防符号链接校验保护', () => {
+    const ws = createTempDir('relay-ws-p1-hub-');
+    const outsideDir = createTempDir('relay-outside-');
+    const hub = new HubManager();
+    hub.initHub(ws);
+
+    const runsLink = path.join(hub.getHubDir(ws), 'runs');
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(outsideDir, runsLink, 'junction');
+      symlinkCreated = true;
+    } catch {
+      // Some restricted Windows environments disallow symlink creation; skip symlink part gracefully
+    }
+    if (symlinkCreated) {
+      assert.throws(
+        () => hub.initRunRecord(ws, 'run_escape', 'test', 'goal'),
+        /符号链接/,
+      );
+    }
   });
 });

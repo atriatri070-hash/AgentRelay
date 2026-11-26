@@ -620,8 +620,10 @@ export class HubManager {
     return clamped;
   }
 
-  private getRunsDir(workspacePath: string): string {
-    return path.join(this.getHubDir(workspacePath), 'runs');
+  private resolveSafeRunPath(workspacePath: string, fileName?: string): string {
+    const hubDir = this.getHubDir(workspacePath);
+    const rel = fileName ? path.join('runs', fileName) : 'runs';
+    return this.resolveSafePath(hubDir, rel);
   }
 
   public initRunRecord(
@@ -632,7 +634,7 @@ export class HubManager {
   ): { record: RunHandoffRecord; relPath: string } {
     this.ensureInitialized(workspacePath);
     const safeId = this.sanitizeChannelId(runId);
-    const runsDir = this.getRunsDir(workspacePath);
+    const runsDir = this.resolveSafeRunPath(workspacePath);
     fs.mkdirSync(runsDir, { recursive: true });
     const existing = this.getRunRecord(workspacePath, safeId);
     if (existing) {
@@ -655,7 +657,7 @@ export class HubManager {
 
   public getRunRecord(workspacePath: string, runId: string): RunHandoffRecord | undefined {
     const safeId = this.sanitizeChannelId(runId);
-    const jsonPath = path.join(this.getRunsDir(workspacePath), `${safeId}.json`);
+    const jsonPath = this.resolveSafeRunPath(workspacePath, `${safeId}.json`);
     if (!fs.existsSync(jsonPath)) return undefined;
     try {
       return JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as RunHandoffRecord;
@@ -666,7 +668,7 @@ export class HubManager {
 
   public getRunRecordMarkdown(workspacePath: string, runId: string): string {
     const safeId = this.sanitizeChannelId(runId);
-    const mdPath = path.join(this.getRunsDir(workspacePath), `${safeId}.md`);
+    const mdPath = this.resolveSafeRunPath(workspacePath, `${safeId}.md`);
     if (!fs.existsSync(mdPath)) return '';
     try {
       return fs.readFileSync(mdPath, 'utf8');
@@ -728,11 +730,11 @@ export class HubManager {
   }
 
   private writeRunRecord(workspacePath: string, record: RunHandoffRecord): void {
-    const runsDir = this.getRunsDir(workspacePath);
+    const runsDir = this.resolveSafeRunPath(workspacePath);
     fs.mkdirSync(runsDir, { recursive: true });
-    const jsonPath = path.join(runsDir, `${record.runId}.json`);
-    const mdPath = path.join(runsDir, `${record.runId}.md`);
-    const tmpJson = `${jsonPath}.tmp`;
+    const jsonPath = this.resolveSafeRunPath(workspacePath, `${record.runId}.json`);
+    const mdPath = this.resolveSafeRunPath(workspacePath, `${record.runId}.md`);
+    const tmpJson = this.resolveSafeRunPath(workspacePath, `${record.runId}.json.tmp`);
     fs.writeFileSync(tmpJson, JSON.stringify(record, null, 2), 'utf8');
     fs.renameSync(tmpJson, jsonPath);
 
@@ -763,7 +765,7 @@ export class HubManager {
       '',
     ].join('\n');
 
-    const tmpMd = `${mdPath}.tmp`;
+    const tmpMd = this.resolveSafeRunPath(workspacePath, `${record.runId}.md.tmp`);
     fs.writeFileSync(tmpMd, markdown, 'utf8');
     fs.renameSync(tmpMd, mdPath);
   }

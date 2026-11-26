@@ -393,7 +393,15 @@ export class Orchestrator {
       }
       // If step was waiting_human due to [NEED_HUMAN] or gate failure, mark it ready to re-run or advance
       if (curStep.status === 'waiting_human') {
-        if (req.action === 'approve' && !feedback && !req.nextAgentId) {
+        if (curStep.awaitingFreshRetry) {
+          // Never skip an unfinished step that paused because session resume failed;
+          // approve/inject both re-run this step with a fresh session + run handoff record.
+          curStep.awaitingFreshRetry = false;
+          curStep.cliSessionId = undefined;
+          curStep.resumedSession = false;
+          curStep.status = 'pending';
+          if (run.mode === 'dynamic') run.steps.length = run.currentStepIndex + 1;
+        } else if (req.action === 'approve' && !feedback && !req.nextAgentId) {
           // Approve current step completion and move to next step
           curStep.status = 'completed';
           curStep.finishedAt = new Date().toISOString();
@@ -640,6 +648,17 @@ export class Orchestrator {
           modelOverride: requestedModel,
           modelFallbackPolicy: run.modelFallbackPolicy,
           resumeSessionId,
+          onSessionId: (sid) => {
+            if (role === 'counterpart' || !sid) return;
+            step.cliSessionId = sid;
+            const latest = this.store.getRun(run.id);
+            const storedStep = latest?.steps[latest.currentStepIndex];
+            if (latest && storedStep?.id === step.id && storedStep.cliSessionId !== sid) {
+              storedStep.cliSessionId = sid;
+              latest.updatedAt = new Date().toISOString();
+              this.saveAndBroadcastRun(latest);
+            }
+          },
           handoffTaskId: step.standbyRound === step.round ? step.standbyTaskId : undefined,
           onHandoffChanged: (task) => {
             step.standbyTaskId = task.id;
@@ -718,6 +737,13 @@ export class Orchestrator {
         result = await runExecute(undefined);
         signal.throwIfAborted();
       } else {
+        step.awaitingFreshRetry = true;
+        const recordedForPause = this.store.getRun(run.id);
+        const stepForPause = recordedForPause?.steps[recordedForPause.currentStepIndex];
+        if (recordedForPause && stepForPause?.id === step.id) {
+          stepForPause.awaitingFreshRetry = true;
+          this.saveAndBroadcastRun(recordedForPause);
+        }
         this.recordAgentEvent(run.id, {
           runId: run.id,
           stepId: step.id,
@@ -725,7 +751,7 @@ export class Orchestrator {
           type: 'status',
           content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「重要任务严格暂停」策略交由人工决策。`,
         });
-        const needHumanMsg = `[NEED_HUMAN: 步骤「${step.name}」原会话 (${failedSessionId}) 续接失败（${result.error}）。为避免丢失上下文影响质量，已暂停等待你决定：点击「补充指令并重跑」或「批准继续」将携带 .agent-hub/runs/${run.id}.md 交接记录新开会话继续，或点击「拒绝并终止」。]`;
+        const needHumanMsg = `[NEED_HUMAN: 步骤「${step.name}」原会话 (${failedSessionId}) 续接失败（${result.error}）。为避免丢失上下文影响质量，已暂停等待你决定：点击「批准继续」或「补充指令并重跑」将携带 .agent-hub/runs/${run.id}.md 交接记录新开会话重新执行本步（不会跳过），或点击「拒绝并终止」。]`;
         return needHumanMsg;
       }
     }

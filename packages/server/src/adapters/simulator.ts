@@ -74,6 +74,24 @@ export class SimulatorAdapter {
   }
 
   public async execute(ctx: AdapterRunContext): Promise<AdapterRunResult> {
+    const simSessionId = ctx.resumeSessionId || `sim_sess_${ctx.stepId}`;
+    if (ctx.resumeSessionId && (ctx.userPrompt ?? '').includes('[SIM_RESUME_FAIL]')) {
+      return {
+        output: '',
+        sessionId: ctx.resumeSessionId,
+        resumeFailed: true,
+        error: `模拟原会话 (${ctx.resumeSessionId}) 续接失败：历史线程已失效`,
+        exitCode: 1,
+      };
+    }
+    const res = await this.executeInner(ctx);
+    return {
+      ...res,
+      sessionId: res.sessionId ?? simSessionId,
+    };
+  }
+
+  private async executeInner(ctx: AdapterRunContext): Promise<AdapterRunResult> {
     const round = ctx.round ?? 1;
     const { agent, kind, role, mode, userPrompt = '' } = ctx;
     const rolePrefix = this.formatRolePrefix(ctx);

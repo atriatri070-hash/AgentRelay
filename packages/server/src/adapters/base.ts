@@ -23,6 +23,8 @@ export interface AdapterRunContext {
   agent: AgentConfig;
   modelOverride?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
+  /** When set, instructs compatible CLI adapters to resume this exact session/thread ID */
+  resumeSessionId?: string;
   handoffTaskId?: string;
   onHandoffChanged?: (task: HandoffTask) => void;
   signal?: AbortSignal;
@@ -43,6 +45,8 @@ export interface AdapterRunResult {
   output: string;
   summary?: string;
   actualModel?: string;
+  sessionId?: string;
+  resumeFailed?: boolean;
   error?: string;
   exitCode?: number;
 }
@@ -90,8 +94,60 @@ export function buildCliArgs(
   prompt: string,
   workspacePath: string,
   model?: string,
+  resumeSessionId?: string,
 ): { args: string[]; passPromptViaStdin: boolean } {
-  let template = Array.isArray(agent.argsTemplate) ? agent.argsTemplate : [];
+  const rawTemplate = Array.isArray(agent.argsTemplate) ? agent.argsTemplate : [];
+
+  // Codex explicit session resume: codex exec resume [OPTIONS] <SESSION_ID> <PROMPT>
+  if (resumeSessionId && agent.driver === 'codex-cli') {
+    const resumeArgs: string[] = ['exec', 'resume'];
+    const preserveFlags = new Set([
+      '--skip-git-repo-check',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--dangerously-bypass-hook-trust',
+      '--trust',
+      '--all',
+      '--strict-config',
+      '--ignore-user-config',
+      '--ignore-rules',
+    ]);
+    for (let i = 0; i < rawTemplate.length; i += 1) {
+      const arg = rawTemplate[i];
+      if (preserveFlags.has(arg)) {
+        resumeArgs.push(arg);
+      } else if ((arg === '-c' || arg === '--config') && rawTemplate[i + 1]) {
+        resumeArgs.push(arg, rawTemplate[++i]);
+      }
+    }
+    resumeArgs.push('--json');
+    if (model) {
+      resumeArgs.push('-m', model);
+    }
+    resumeArgs.push(resumeSessionId, prompt);
+    return {
+      args: resumeArgs,
+      passPromptViaStdin: false,
+    };
+  }
+
+  let template = [...rawTemplate];
+  // For codex-cli new sessions using `exec`, ensure `--json` so we can capture thread_id
+  if (agent.driver === 'codex-cli' && template[0] === 'exec' && !template.includes('--json')) {
+    template.splice(1, 0, '--json');
+  }
+  // For claude-cli explicit resume, inject `--resume <sessionId>`
+  if (resumeSessionId && agent.driver === 'claude-cli') {
+    const filtered: string[] = [];
+    for (let i = 0; i < template.length; i += 1) {
+      if (template[i] === '--resume' || template[i] === '-r') {
+        i += 1;
+      } else if (!template[i].startsWith('--resume=')) {
+        filtered.push(template[i]);
+      }
+    }
+    template = ['--resume', resumeSessionId, ...filtered];
+  }
+
   const hasPlaceholder = template.some((arg) => arg.includes('{{model}}'));
   if (hasPlaceholder && !model) throw new Error('参数模板要求模型，请设置默认模型或为此步骤选择模型');
   if (model && !hasPlaceholder && (agent.driver === 'codex-cli' || agent.driver === 'claude-cli')) {
@@ -221,6 +277,24 @@ export function parseSafeCliJsonOrTextLine(
   }
 }
 
+export function extractSessionIdFromLine(line: string): string | undefined {
+  if (!line.startsWith('{')) return undefined;
+  try {
+    const obj = JSON.parse(line) as Record<string, unknown>;
+    const candidate =
+      typeof obj.thread_id === 'string'
+        ? obj.thread_id
+        : typeof obj.session_id === 'string'
+          ? obj.session_id
+          : typeof obj.sessionId === 'string'
+            ? obj.sessionId
+            : undefined;
+    return candidate?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function spawnCliProcess(options: CliSpawnOptions): Promise<AdapterRunResult> {
   const { ctx, parseStdoutLine } = options;
   const { agent, workspacePath, prompt, signal, runId, stepId, onEvent } = ctx;
@@ -239,7 +313,13 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     return { output: '', error: msg, exitCode: -1 };
   }
 
-  const { args, passPromptViaStdin } = buildCliArgs(agent, prompt, workspacePath, ctx.modelOverride);
+  const { args, passPromptViaStdin } = buildCliArgs(
+    agent,
+    prompt,
+    workspacePath,
+    ctx.modelOverride,
+    ctx.resumeSessionId,
+  );
   const isWindowsBatch =
     process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved);
 
@@ -254,8 +334,10 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     stepId,
     agentId: agent.id,
     type: 'tool_call',
-    content: `启动 CLI: ${path.basename(resolved)} (${agent.driver})`,
-    meta: { command: resolved },
+    content: ctx.resumeSessionId
+      ? `续接 CLI 会话 (${ctx.resumeSessionId.slice(0, 12)}…): ${path.basename(resolved)}`
+      : `启动 CLI: ${path.basename(resolved)} (${agent.driver})`,
+    meta: { command: resolved, resumed: Boolean(ctx.resumeSessionId) },
   });
 
   return new Promise<AdapterRunResult>((resolve) => {
@@ -271,6 +353,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
     const textOutputParts: string[] = [];
+    let capturedSessionId: string | undefined = ctx.resumeSessionId;
     let stdoutBuf = '';
     let stderrBuf = '';
     let settled = false;
@@ -303,6 +386,10 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       const trimmed = line.trim();
       if (!trimmed) return;
       stdoutLines.push(trimmed);
+      const foundSession = extractSessionIdFromLine(trimmed);
+      if (foundSession) {
+        capturedSessionId = foundSession;
+      }
 
       if (parseStdoutLine) {
         const parsed = parseStdoutLine(trimmed);
@@ -393,13 +480,20 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
         const errDetail = stderrLines.slice(-5).join('\n') || `进程退出码 ${code}`;
         const msg = `CLI 执行失败 (exit=${code}): ${errDetail}`;
         onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
-        finish({ output, error: msg, exitCode: code ?? 1 });
+        finish({
+          output,
+          sessionId: capturedSessionId,
+          resumeFailed: Boolean(ctx.resumeSessionId),
+          error: msg,
+          exitCode: code ?? 1,
+        });
         return;
       }
 
       finish({
         output,
         summary: output.split(/\r?\n/).slice(-3).join(' ').slice(0, 200),
+        sessionId: capturedSessionId,
         exitCode: 0,
       });
     });

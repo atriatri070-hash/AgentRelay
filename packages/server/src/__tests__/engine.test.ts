@@ -6,7 +6,7 @@ import { afterEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import type { RolePreset, WsEnvelope } from '@agent-relay/shared';
-import { parseSafeCliJsonOrTextLine } from '../adapters/base.js';
+import { buildCliArgs, parseSafeCliJsonOrTextLine } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
 import { Orchestrator } from '../engine/orchestrator.js';
@@ -908,5 +908,97 @@ describe('REST API 与 WebSocket 契约集成测试', () => {
     } finally {
       ws.close();
     }
+  });
+});
+
+describe('运行交接决策记录与同步骤会话续接策略', () => {
+  it('buildCliArgs 为 Codex 与 Claude 正确构造显式 sessionId 续接参数', () => {
+    const store = new ConfigStore({ dataDir: createTempDir('relay-data-args-') });
+    const codex = store.getAgent('codex')!;
+    const claude = store.getAgent('claude')!;
+
+    const codexResume = buildCliArgs(codex, '继续修复', 'E:\\proj', 'gpt-6.2-sol', 'thread-uuid-123');
+    assert.deepEqual(codexResume.args, ['exec', 'resume', '--json', '-m', 'gpt-6.2-sol', 'thread-uuid-123', '继续修复']);
+    assert.equal(codexResume.passPromptViaStdin, false);
+
+    const claudeResume = buildCliArgs(claude, '继续修改', 'E:\\proj', 'sonnet', 'sess-abc-999');
+    assert.equal(claudeResume.args[0], '--resume');
+    assert.equal(claudeResume.args[1], 'sess-abc-999');
+    assert.ok(claudeResume.args.includes('--model'));
+    assert.ok(claudeResume.args.includes('sonnet'));
+  });
+
+  it('按运行生成 .agent-hub/runs/<runId>.md 记录决策、排除方案与人类限制，并验证续接失败双策略', async () => {
+    const ws = createTempDir('relay-ws-resume-');
+    const dataDir = createTempDir('relay-data-resume-');
+    const store = new ConfigStore({ dataDir });
+    const hub = new HubManager();
+    const git = new GitManager();
+    const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager: hub,
+      gitManager: git,
+      registry,
+      simCooldownMs: 0,
+    });
+
+    // 1. 重要任务默认策略 (pause_on_fail)：审查打回重跑 Claude 触发续接失败时，必须暂停等人类决定
+    const strictRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '重要重构 [SIM_RESUME_FAIL]',
+      workspacePath: ws,
+      simulationMode: true,
+      autoApprove: true,
+      resumeFallbackPolicy: 'pause_on_fail',
+    });
+    const strictStopped = await orchestrator.waitForRunCompletion(strictRun.id);
+    assert.ok(strictStopped);
+    assert.equal(strictStopped.status, 'waiting_human');
+    assert.ok(strictStopped.humanPrompt?.includes('续接失败'));
+    assert.ok(strictStopped.handoffRecordPath?.startsWith('runs/'));
+    const strictMd = hub.getRunRecordMarkdown(ws, strictRun.id);
+    assert.ok(strictMd.includes('运行交接与决策记录'));
+    assert.ok(strictMd.includes('已确认决定与原因'));
+
+    // 人工确认后允许 code 步携带交接记录新开会话继续；随后 review 步第 2 轮续接同样被 pause_on_fail 严格拦截
+    await orchestrator.resumeRun(strictRun.id, {
+      action: 'inject',
+      feedback: '不得改动原有数据库表结构',
+    });
+    const strictStoppedAtReview = await orchestrator.waitForRunCompletion(strictRun.id);
+    assert.equal(strictStoppedAtReview?.status, 'waiting_human');
+    assert.ok(strictStoppedAtReview?.humanPrompt?.includes('续接失败'));
+
+    // 再次人工确认允许 review 步新开会话继续，最终完成全流程
+    await orchestrator.resumeRun(strictRun.id, {
+      action: 'inject',
+      feedback: '审查重点核对数据库表结构未变更',
+    });
+    const strictFinished = await orchestrator.waitForRunCompletion(strictRun.id);
+    assert.equal(strictFinished?.status, 'completed');
+    const strictMdAfter = hub.getRunRecordMarkdown(ws, strictRun.id);
+    assert.ok(strictMdAfter.includes('不得改动原有数据库表结构'));
+    assert.ok(strictMdAfter.includes('审查重点核对数据库表结构未变更'));
+
+    // 2. 轻量任务策略 (fallback_fresh)：同场景触发续接失败时，自动携带交接记录新开会话跑完
+    const lightRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '轻量小修 [SIM_RESUME_FAIL]',
+      workspacePath: ws,
+      simulationMode: true,
+      autoApprove: true,
+      resumeFallbackPolicy: 'fallback_fresh',
+    });
+    const lightFinished = await orchestrator.waitForRunCompletion(lightRun.id);
+    assert.ok(lightFinished);
+    assert.equal(lightFinished.status, 'completed');
+    assert.ok(
+      lightFinished.events.some((e) => e.type === 'status' && e.content.includes('轻量自动兜底')),
+      '轻量自动兜底应留下透明状态事件',
+    );
   });
 });

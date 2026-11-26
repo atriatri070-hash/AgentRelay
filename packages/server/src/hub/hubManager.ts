@@ -11,6 +11,7 @@ import type {
   HubFileNode,
   HubOverview,
   PublicMessage,
+  RunHandoffRecord,
 } from '@agent-relay/shared';
 
 interface LegacyHandoff {
@@ -596,11 +597,175 @@ export class HubManager {
       }
     }
 
+    const runsDir = path.join(hubDir, 'runs');
+    if (fs.existsSync(runsDir)) {
+      const latestRunFiles = fs
+        .readdirSync(runsDir)
+        .filter((name) => name.endsWith('.md'))
+        .sort()
+        .slice(-2)
+        .reverse();
+      if (latestRunFiles.length > 0) {
+        lines.push('## 运行决策记录');
+        for (const f of latestRunFiles) {
+          lines.push(`- \`runs/${f}\`: 决策、已排除方案与验证记录`);
+        }
+      }
+    }
+
     lines.push('', '> 提示: 仅按需读取上述文件，禁止全量重复扫描。');
 
     const clamped = lines.slice(0, MAX_INDEX_LINES).join('\n') + '\n';
     fs.writeFileSync(path.join(hubDir, 'INDEX.md'), clamped, 'utf8');
     return clamped;
+  }
+
+  private getRunsDir(workspacePath: string): string {
+    return path.join(this.getHubDir(workspacePath), 'runs');
+  }
+
+  public initRunRecord(
+    workspacePath: string,
+    runId: string,
+    pipelineName: string,
+    goal: string,
+  ): { record: RunHandoffRecord; relPath: string } {
+    this.ensureInitialized(workspacePath);
+    const safeId = this.sanitizeChannelId(runId);
+    const runsDir = this.getRunsDir(workspacePath);
+    fs.mkdirSync(runsDir, { recursive: true });
+    const existing = this.getRunRecord(workspacePath, safeId);
+    if (existing) {
+      return { record: existing, relPath: `runs/${safeId}.md` };
+    }
+    const record: RunHandoffRecord = {
+      runId: safeId,
+      pipelineName,
+      goal: goal.trim().slice(0, 400),
+      decisions: [],
+      rejected: [],
+      humanConstraints: [],
+      verifications: [],
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeRunRecord(workspacePath, record);
+    this.refreshIndex(workspacePath);
+    return { record, relPath: `runs/${safeId}.md` };
+  }
+
+  public getRunRecord(workspacePath: string, runId: string): RunHandoffRecord | undefined {
+    const safeId = this.sanitizeChannelId(runId);
+    const jsonPath = path.join(this.getRunsDir(workspacePath), `${safeId}.json`);
+    if (!fs.existsSync(jsonPath)) return undefined;
+    try {
+      return JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as RunHandoffRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  public getRunRecordMarkdown(workspacePath: string, runId: string): string {
+    const safeId = this.sanitizeChannelId(runId);
+    const mdPath = path.join(this.getRunsDir(workspacePath), `${safeId}.md`);
+    if (!fs.existsSync(mdPath)) return '';
+    try {
+      return fs.readFileSync(mdPath, 'utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  public updateRunRecord(
+    workspacePath: string,
+    runId: string,
+    patch: {
+      pipelineName?: string;
+      goal?: string;
+      decisions?: string[];
+      rejected?: string[];
+      humanConstraints?: string[];
+      verifications?: string[];
+      nextStep?: string;
+    },
+  ): RunHandoffRecord {
+    this.ensureInitialized(workspacePath);
+    const safeId = this.sanitizeChannelId(runId);
+    const current = this.getRunRecord(workspacePath, safeId) ?? {
+      runId: safeId,
+      pipelineName: patch.pipelineName ?? '运行任务',
+      goal: (patch.goal ?? '').trim().slice(0, 400),
+      decisions: [],
+      rejected: [],
+      humanConstraints: [],
+      verifications: [],
+      updatedAt: new Date().toISOString(),
+    };
+
+    const mergeUnique = (prev: string[], incoming?: string[], maxItems = 12): string[] => {
+      if (!incoming || incoming.length === 0) return prev;
+      const out = [...prev];
+      for (const raw of incoming) {
+        const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 240);
+        if (cleaned && !out.includes(cleaned)) {
+          out.push(cleaned);
+        }
+      }
+      return out.slice(-maxItems);
+    };
+
+    const updated: RunHandoffRecord = {
+      ...current,
+      decisions: mergeUnique(current.decisions, patch.decisions),
+      rejected: mergeUnique(current.rejected, patch.rejected),
+      humanConstraints: mergeUnique(current.humanConstraints, patch.humanConstraints),
+      verifications: mergeUnique(current.verifications, patch.verifications),
+      nextStep: patch.nextStep !== undefined ? patch.nextStep.replace(/\s+/g, ' ').trim().slice(0, 300) : current.nextStep,
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeRunRecord(workspacePath, updated);
+    this.refreshIndex(workspacePath);
+    return updated;
+  }
+
+  private writeRunRecord(workspacePath: string, record: RunHandoffRecord): void {
+    const runsDir = this.getRunsDir(workspacePath);
+    fs.mkdirSync(runsDir, { recursive: true });
+    const jsonPath = path.join(runsDir, `${record.runId}.json`);
+    const mdPath = path.join(runsDir, `${record.runId}.md`);
+    const tmpJson = `${jsonPath}.tmp`;
+    fs.writeFileSync(tmpJson, JSON.stringify(record, null, 2), 'utf8');
+    fs.renameSync(tmpJson, jsonPath);
+
+    const renderList = (items: string[], emptyText: string) =>
+      items.length > 0 ? items.map((item) => `- ${item}`).join('\n') : `- ${emptyText}`;
+
+    const markdown = [
+      `# 运行交接与决策记录 (${record.runId})`,
+      '',
+      `- 流程: ${record.pipelineName}`,
+      `- 任务目标: ${record.goal}`,
+      `- 更新时间: ${record.updatedAt}`,
+      '',
+      '## 1. 已确认决定与原因 (Decisions & Why)',
+      renderList(record.decisions, '（暂无）'),
+      '',
+      '## 2. 已排除 / 失败的方案（禁止改回或重复踩坑）',
+      renderList(record.rejected, '（暂无）'),
+      '',
+      '## 3. 人类追加限制与要求',
+      renderList(record.humanConstraints, '（暂无）'),
+      '',
+      '## 4. 测试与门禁验证结果',
+      renderList(record.verifications, '（暂无）'),
+      '',
+      '## 5. 下一步交接重点',
+      record.nextStep ? `- ${record.nextStep}` : '- （按流水线继续推进）',
+      '',
+    ].join('\n');
+
+    const tmpMd = `${mdPath}.tmp`;
+    fs.writeFileSync(tmpMd, markdown, 'utf8');
+    fs.renameSync(tmpMd, mdPath);
   }
 
   public getOverview(workspacePath: string): HubOverview {

@@ -6,6 +6,9 @@ export interface ParsedProtocol {
   changesRequested: boolean;
   intent?: string;
   didWhat?: string;
+  decisions: string[];
+  rejected: string[];
+  verifications: string[];
   handoff?: {
     targetAgentId: AgentId;
     reason: string;
@@ -23,6 +26,9 @@ export interface FluffDetectionResult {
 
 const INTENT_RE = /\[INTENT\s*[:：]\s*([^\]]+)\]/gi;
 const DID_RE = /\[DID\s*[:：]\s*([^\]]+)\]/gi;
+const DECISION_RE = /\[DECISION\s*[:：]\s*([^\]]+)\]/gi;
+const REJECTED_RE = /\[REJECTED\s*[:：]\s*([^\]]+)\]/gi;
+const VERIFIED_RE = /\[VERIFIED\s*[:：]\s*([^\]]+)\]/gi;
 const HANDOFF_RE = /\[HANDOFF\s+@([a-zA-Z0-9_-]+)(?:\s*[:：]\s*([^\]]+))?\]/i;
 const NEED_HUMAN_RE = /\[NEED_HUMAN(?:\s*[:：]\s*([^\]]+))?\]/i;
 const PUBLIC_NOTE_RE = /\[PUBLIC_NOTE\s*[:：]\s*([^\]]+)\]/gi;
@@ -54,6 +60,27 @@ export function parseProtocolTags(output: string): ParsedProtocol {
     if (val) didItems.push(val);
   }
   const didWhat = didItems.length > 0 ? didItems.join('；') : undefined;
+
+  const decisions: string[] = [];
+  for (const match of output.matchAll(DECISION_RE)) {
+    rawMatches.push(match[0]);
+    const val = match[1]?.trim();
+    if (val) decisions.push(val);
+  }
+
+  const rejected: string[] = [];
+  for (const match of output.matchAll(REJECTED_RE)) {
+    rawMatches.push(match[0]);
+    const val = match[1]?.trim();
+    if (val) rejected.push(val);
+  }
+
+  const verifications: string[] = [];
+  for (const match of output.matchAll(VERIFIED_RE)) {
+    rawMatches.push(match[0]);
+    const val = match[1]?.trim();
+    if (val) verifications.push(val);
+  }
 
   let handoff: ParsedProtocol['handoff'];
   const handoffMatch = output.match(HANDOFF_RE);
@@ -87,6 +114,9 @@ export function parseProtocolTags(output: string): ParsedProtocol {
     changesRequested,
     intent,
     didWhat,
+    decisions,
+    rejected,
+    verifications,
     handoff,
     needHuman,
     publicNotes,
@@ -97,7 +127,7 @@ export function parseProtocolTags(output: string): ParsedProtocol {
 /** Decisions belong in the final reply, after prose and any code examples. */
 export function parseTurnOutcome(output: string): ParsedProtocol {
   const trailingTags = output.match(
-    /(?:\[(?:DONE|LGTM|CHANGES_REQUESTED|HANDOFF\s+@[^\[\]\r\n]+|NEED_HUMAN(?:\s*[:：][^\[\]\r\n]+)?|(?:INTENT|DID|PUBLIC_NOTE)\s*[:：][^\[\]\r\n]+)\]\s*)+$/i,
+    /(?:\[(?:DONE|LGTM|CHANGES_REQUESTED|HANDOFF\s+@[^\[\]\r\n]+|NEED_HUMAN(?:\s*[:：][^\[\]\r\n]+)?|(?:INTENT|DID|DECISION|REJECTED|VERIFIED|PUBLIC_NOTE)\s*[:：][^\[\]\r\n]+)\]\s*)+$/i,
   );
   return parseProtocolTags(trailingTags?.[0] ?? '');
 }

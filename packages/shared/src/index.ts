@@ -12,6 +12,19 @@ export type AdapterDriverType =
 
 export type AgentExecutionMode = 'real' | 'simulate';
 export type ModelFallbackPolicy = 'strict' | 'fallback_same_agent';
+export type SessionResumeFallbackPolicy = 'pause_on_fail' | 'fallback_fresh';
+
+export interface RunHandoffRecord {
+  runId: string;
+  pipelineName: string;
+  goal: string;
+  decisions: string[];
+  rejected: string[];
+  humanConstraints: string[];
+  verifications: string[];
+  nextStep?: string;
+  updatedAt: string;
+}
 
 export interface AgentConfig {
   id: AgentId;
@@ -164,6 +177,10 @@ export interface StepExecution {
   partnerActualModel?: string;
   standbyTaskId?: string;
   standbyRound?: number;
+  /** Bound CLI session/thread ID for resuming the exact same step */
+  cliSessionId?: string;
+  /** True when the latest turn in this step resumed an existing CLI session */
+  resumedSession?: boolean;
   /** Public human-readable brief: what the agent intends to do */
   intent?: string;
   /** Public human-readable brief: what the agent actually did */
@@ -189,6 +206,8 @@ export interface RunRecord {
   entryAgentId?: AgentId;
   codexModel?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
+  resumeFallbackPolicy?: SessionResumeFallbackPolicy;
+  handoffRecordPath?: string;
   prompt: string;
   simulationMode: boolean;
   autoApprove: boolean;
@@ -384,6 +403,7 @@ export interface CreateRunRequest {
   partnerModelOverrides?: Record<string, string>;
   entryModel?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
+  resumeFallbackPolicy?: SessionResumeFallbackPolicy;
   /** Role preset ("hat") for the entry agent in dynamic mode */
   entryRoleId?: string;
   /** Per-step role preset overrides: stepDefId -> roleId */

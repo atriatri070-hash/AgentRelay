@@ -195,8 +195,15 @@ export class Orchestrator {
 
     const now = new Date().toISOString();
     const maxHops = req.maxHops && req.maxHops > 0 ? req.maxHops : 10;
+    const runId = `run_${crypto.randomUUID().slice(0, 8)}`;
+    const { relPath: handoffRecordPath } = this.hubManager.initRunRecord(
+      workspacePath,
+      runId,
+      pipelineName,
+      prompt,
+    );
     const run: RunRecord = {
-      id: `run_${crypto.randomUUID().slice(0, 8)}`,
+      id: runId,
       workspacePath,
       mode: req.mode,
       pipelineId,
@@ -204,6 +211,8 @@ export class Orchestrator {
       entryAgentId,
       codexModel: req.codexModel,
       modelFallbackPolicy: req.modelFallbackPolicy ?? 'strict',
+      resumeFallbackPolicy: req.resumeFallbackPolicy ?? 'pause_on_fail',
+      handoffRecordPath,
       prompt,
       simulationMode: req.simulationMode ?? false,
       autoApprove: req.autoApprove ?? true,
@@ -355,6 +364,9 @@ export class Orchestrator {
         content: `人工介入指令 (${req.action}): ${feedback}`,
         runId: run.id,
       });
+      this.hubManager.updateRunRecord(run.workspacePath, run.id, {
+        humanConstraints: [`[${req.action}] ${feedback}`],
+      });
       this.callbacks.onPublicMessage?.(msg);
       this.emitIndexUpdated(run.workspacePath);
     }
@@ -374,6 +386,8 @@ export class Orchestrator {
         if (req.nextAgentId !== curStep.agentId) {
           curStep.requestedModel = undefined;
           curStep.actualModel = undefined;
+          curStep.cliSessionId = undefined;
+          curStep.resumedSession = undefined;
         }
         curStep.agentId = req.nextAgentId;
       }
@@ -607,75 +621,133 @@ export class Orchestrator {
     const { prompt, lastDeliveredSeq } = await this.assemblePrompt(run, step, agent, instruction, role);
     const signal = control.abortController.signal;
     signal.throwIfAborted();
-    const result = await this.registry.execute(
-      {
-        runId: run.id,
-        stepId: step.id,
-        workspacePath: run.workspacePath,
-        prompt,
-        agent,
-        modelOverride: requestedModel,
-        modelFallbackPolicy: run.modelFallbackPolicy,
-        handoffTaskId: step.standbyRound === step.round ? step.standbyTaskId : undefined,
-        onHandoffChanged: (task) => {
-          step.standbyTaskId = task.id;
-          step.standbyRound = step.round;
-          const latest = this.store.getRun(run.id);
-          if (!latest || signal.aborted || !['running', 'waiting_worker'].includes(latest.status)) return;
-          latest.steps[latest.currentStepIndex] = structuredClone(step);
-          latest.status = task.status === 'pending' ? 'waiting_worker' : 'running';
-          latest.humanPrompt = task.status === 'pending'
-            ? `等待 ${agent.name}${requestedModel ? ` · ${requestedModel}` : ''} 待命端领取，可在 MCP 桥接中复制待命指令。`
-            : undefined;
-          latest.updatedAt = new Date().toISOString();
-          this.saveAndBroadcastRun(latest);
-        },
-        signal,
-        round: step.round,
-        kind: step.kind,
-        role,
-        roleId: activeRole?.id,
-        roleName: activeRole?.name,
-        roleIcon: activeRole?.icon,
-        partnerAgentId: step.partnerAgentId,
-        mode: run.mode,
-        userPrompt: run.prompt,
-        forceLgtmInSim,
-        onEvent: (ev) => {
-          // Strictly drop any upstream thinking / CoT events
-          if (signal.aborted || ev.type === 'thinking') {
-            return;
-          }
-          if (ev.type === 'activity') {
-            const phase = ev.meta?.phase;
-            if (phase === 'intent') {
-              emittedIntentActivity = true;
-              capturedIntent = ev.content;
-            } else if (phase === 'done') {
-              emittedDoneActivity = true;
-              capturedDidWhat = ev.content;
+
+    const canAttemptResume =
+      role === 'primary' &&
+      Boolean(step.cliSessionId) &&
+      (run.simulationMode || agent.driver === 'codex-cli' || agent.driver === 'claude-cli');
+    let activeResumeSessionId = canAttemptResume ? step.cliSessionId : undefined;
+    let usedResumeSession = Boolean(activeResumeSessionId);
+
+    const runExecute = (resumeSessionId?: string) =>
+      this.registry.execute(
+        {
+          runId: run.id,
+          stepId: step.id,
+          workspacePath: run.workspacePath,
+          prompt,
+          agent,
+          modelOverride: requestedModel,
+          modelFallbackPolicy: run.modelFallbackPolicy,
+          resumeSessionId,
+          handoffTaskId: step.standbyRound === step.round ? step.standbyTaskId : undefined,
+          onHandoffChanged: (task) => {
+            step.standbyTaskId = task.id;
+            step.standbyRound = step.round;
+            const latest = this.store.getRun(run.id);
+            if (!latest || signal.aborted || !['running', 'waiting_worker'].includes(latest.status)) return;
+            latest.steps[latest.currentStepIndex] = structuredClone(step);
+            latest.status = task.status === 'pending' ? 'waiting_worker' : 'running';
+            latest.humanPrompt = task.status === 'pending'
+              ? `等待 ${agent.name}${requestedModel ? ` · ${requestedModel}` : ''} 待命端领取，可在 MCP 桥接中复制待命指令。`
+              : undefined;
+            latest.updatedAt = new Date().toISOString();
+            this.saveAndBroadcastRun(latest);
+          },
+          signal,
+          round: step.round,
+          kind: step.kind,
+          role,
+          roleId: activeRole?.id,
+          roleName: activeRole?.name,
+          roleIcon: activeRole?.icon,
+          partnerAgentId: step.partnerAgentId,
+          mode: run.mode,
+          userPrompt: run.prompt,
+          forceLgtmInSim,
+          onEvent: (ev) => {
+            // Strictly drop any upstream thinking / CoT events
+            if (signal.aborted || ev.type === 'thinking') {
+              return;
             }
-          }
-          this.recordAgentEvent(run.id, ev);
-          if (ev.type === 'file_changed') {
-            this.emitIndexUpdated(run.workspacePath);
-          }
+            if (ev.type === 'activity') {
+              const phase = ev.meta?.phase;
+              if (phase === 'intent') {
+                emittedIntentActivity = true;
+                capturedIntent = ev.content;
+              } else if (phase === 'done') {
+                emittedDoneActivity = true;
+                capturedDidWhat = ev.content;
+              }
+            }
+            this.recordAgentEvent(run.id, ev);
+            if (ev.type === 'file_changed') {
+              this.emitIndexUpdated(run.workspacePath);
+            }
+          },
         },
-      },
-      run.simulationMode,
-    );
+        run.simulationMode,
+      );
+
+    let result = await runExecute(activeResumeSessionId);
+    signal.throwIfAborted();
+
+    if (result.error && result.resumeFailed && activeResumeSessionId) {
+      const failedSessionId = activeResumeSessionId;
+      const policy = run.resumeFallbackPolicy ?? 'pause_on_fail';
+      step.cliSessionId = undefined;
+      step.resumedSession = false;
+      const recordedBeforeFallback = this.store.getRun(run.id);
+      const stepBeforeFallback = recordedBeforeFallback?.steps[recordedBeforeFallback.currentStepIndex];
+      if (recordedBeforeFallback && stepBeforeFallback?.id === step.id) {
+        stepBeforeFallback.cliSessionId = undefined;
+        stepBeforeFallback.resumedSession = false;
+        this.saveAndBroadcastRun(recordedBeforeFallback);
+      }
+
+      if (policy === 'fallback_fresh') {
+        this.recordAgentEvent(run.id, {
+          runId: run.id,
+          stepId: step.id,
+          agentId: agent.id,
+          type: 'status',
+          content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「轻量自动兜底」策略携带运行交接记录新开会话重试。`,
+        });
+        activeResumeSessionId = undefined;
+        usedResumeSession = false;
+        result = await runExecute(undefined);
+        signal.throwIfAborted();
+      } else {
+        this.recordAgentEvent(run.id, {
+          runId: run.id,
+          stepId: step.id,
+          agentId: agent.id,
+          type: 'status',
+          content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「重要任务严格暂停」策略交由人工决策。`,
+        });
+        const needHumanMsg = `[NEED_HUMAN: 步骤「${step.name}」原会话 (${failedSessionId}) 续接失败（${result.error}）。为避免丢失上下文影响质量，已暂停等待你决定：点击「补充指令并重跑」或「批准继续」将携带 .agent-hub/runs/${run.id}.md 交接记录新开会话继续，或点击「拒绝并终止」。]`;
+        return needHumanMsg;
+      }
+    }
 
     this.cooldowns.markInvoked(agent.id);
     signal.throwIfAborted();
     if (result.error) throw new Error(result.error);
     if (role === 'counterpart') step.partnerActualModel = result.actualModel;
-    else step.actualModel = result.actualModel;
+    else {
+      step.actualModel = result.actualModel;
+      if (result.sessionId) {
+        step.cliSessionId = result.sessionId;
+      }
+      step.resumedSession = usedResumeSession;
+    }
     const recorded = this.store.getRun(run.id);
     const executedStep = recorded?.steps[recorded.currentStepIndex];
     if (recorded && executedStep?.id === step.id) {
       Object.assign(executedStep, {
         requestedModel: step.requestedModel, actualModel: step.actualModel,
         partnerModel: step.partnerModel, partnerActualModel: step.partnerActualModel,
+        cliSessionId: step.cliSessionId, resumedSession: step.resumedSession,
       });
       this.saveAndBroadcastRun(recorded);
     }
@@ -749,6 +821,26 @@ export class Orchestrator {
       this.emitIndexUpdated(run.workspacePath);
     }
 
+    if (
+      parsed.decisions.length > 0 ||
+      parsed.rejected.length > 0 ||
+      parsed.verifications.length > 0 ||
+      finalDidWhat
+    ) {
+      this.hubManager.updateRunRecord(run.workspacePath, run.id, {
+        pipelineName: run.pipelineName,
+        goal: run.prompt,
+        decisions: parsed.decisions.length > 0
+          ? parsed.decisions.map((d) => `[${agent.name}/${step.name}] ${d}`)
+          : finalDidWhat
+            ? [`[${agent.name}/${step.name}] ${finalDidWhat}`]
+            : undefined,
+        rejected: parsed.rejected.map((r) => `[${agent.name}/${step.name}] ${r}`),
+        verifications: parsed.verifications.map((v) => `[${agent.name}/${step.name}] ${v}`),
+      });
+      this.emitIndexUpdated(run.workspacePath);
+    }
+
     for (const note of parsed.publicNotes) {
       const pubMsg = this.hubManager.appendPublicMessage(run.workspacePath, {
         authorId: agent.id,
@@ -819,6 +911,9 @@ export class Orchestrator {
       const gateResult = await this.runGateCommand(latestRun.workspacePath, stepDef.gateCommand, control.abortController.signal);
       if (control.abortController.signal.aborted) return;
       latestStep.gateOutput = gateResult.output;
+      this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
+        verifications: [`门禁 "${stepDef.gateCommand}": ${gateResult.ok ? '通过' : '失败'}`],
+      });
       if (!gateResult.ok) {
         this.pauseForHuman(
           latestRun,
@@ -834,6 +929,9 @@ export class Orchestrator {
     const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
     if (nextStep) {
       nextStep.handoffNote = this.buildHandoffSummary(latestStep, output);
+      this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
+        nextStep: `交棒给 ${nextStep.agentId} 执行「${nextStep.name}」`,
+      });
       latestRun.hopsUsed = control.circuitBreaker.recordHop();
     }
     this.completeStep(latestRun, latestStep);
@@ -1278,6 +1376,7 @@ export class Orchestrator {
             .join('\n')
         : '(无未读公共区新消息)';
 
+    const runRecordMd = this.hubManager.getRunRecordMarkdown(run.workspacePath, run.id).trim();
     const prompt = [
       '=== 1. Agent 基础说明与当前所戴角色帽子 ===',
       `当前执行成员: ${agent.name} (${agent.id})`,
@@ -1299,6 +1398,14 @@ export class Orchestrator {
       '',
       '=== 4. 公共区未读增量消息 (Delta) ===',
       deltaSection,
+      runRecordMd
+        ? [
+            '',
+            `=== 4.5 本轮运行决策与排坑记录 (.agent-hub/runs/${run.id}.md) ===`,
+            '请严格遵守已确认决定与人类追加限制，严禁改回「已排除/失败的方案」中已否决的做法：',
+            runRecordMd,
+          ].join('\n')
+        : '',
       '',
       '=== 5. 当前任务与上一棒交接简报 ===',
       `用户原始需求: ${run.prompt}`,
@@ -1309,9 +1416,10 @@ export class Orchestrator {
       `最近 Git 状态:\n${diffStat}`,
       '',
       '=== 6. 透明行动简报与结构化协议要求 (严禁输出原始思维链) ===',
-      '请在公开回复中明确包含以下两项行动简报标签，方便人类指挥官审阅与下一棒无缝配合：',
+      '请在公开回复中明确包含以下行动简报标签，方便人类指挥官审阅与下一棒无缝配合：',
       '- [INTENT: 一句话说明你打算干什么]',
       '- [DID: 简述你实际做了哪些改动、改了什么文件、遇到了什么取舍或注意点]',
+      '- 可选记录（重要决策或踩坑时强烈建议）：[DECISION: 选了什么方案及原因]、[REJECTED: 试过并排除的方案及失败原因]、[VERIFIED: 测试/构建结果]',
       '并在输出末尾附带结构化协议标记：[DONE] / [LGTM] / [CHANGES_REQUESTED] / [HANDOFF @agentId: reason] / [NEED_HUMAN: question]。',
     ]
       .filter(Boolean)

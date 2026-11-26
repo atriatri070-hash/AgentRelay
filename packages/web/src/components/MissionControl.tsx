@@ -32,7 +32,11 @@ import type {
   RunRecord,
   StepExecution,
 } from '@agent-relay/shared';
-import { supportsModelSelection, type ModelFallbackPolicy } from '@agent-relay/shared';
+import {
+  supportsModelSelection,
+  type ModelFallbackPolicy,
+  type SessionResumeFallbackPolicy,
+} from '@agent-relay/shared';
 import { formatTime, getAgentVisual, STEP_STATUS_META } from '../utils/agentStyle';
 import { apiClient } from '../api/client';
 
@@ -97,6 +101,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [partnerModels, setPartnerModels] = useState<Record<string, string>>({});
   const [entryModel, setEntryModel] = useState('');
   const [modelFallbackPolicy, setModelFallbackPolicy] = useState<ModelFallbackPolicy>('strict');
+  const [resumeFallbackPolicy, setResumeFallbackPolicy] = useState<SessionResumeFallbackPolicy>('pause_on_fail');
   const [maxHops, setMaxHops] = useState<number>(6);
   const [autoApprove, setAutoApprove] = useState<boolean>(true);
   const [simulationMode, setSimulationMode] = useState<boolean>(false);
@@ -179,6 +184,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         )) : undefined,
         entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
         modelFallbackPolicy,
+        resumeFallbackPolicy,
         stepAgentOverrides:
           mode === 'pipeline' && Object.keys(stepAgentOverrides).length > 0
             ? stepAgentOverrides
@@ -359,16 +365,33 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               </div>
             </div>
 
-            {enabledAgents.some((agent) => agent.driver === 'standby-bridge') && (
-              <label className="block text-xs text-[var(--text-secondary)]">
-                桌面待命模型匹配
-                <select value={modelFallbackPolicy} onChange={(event) => setModelFallbackPolicy(event.target.value as ModelFallbackPolicy)}
-                  className="ml-2 rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1">
-                  <option value="strict">只派给指定模型</option>
-                  <option value="fallback_same_agent">允许同一 Agent 的其它模型接棒</option>
+            <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)]">
+              <label className="flex items-center gap-2">
+                <span>同步骤会话续接失败时</span>
+                <select
+                  value={resumeFallbackPolicy}
+                  onChange={(event) => setResumeFallbackPolicy(event.target.value as SessionResumeFallbackPolicy)}
+                  className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                >
+                  <option value="pause_on_fail">重要任务：暂停等我决定（推荐）</option>
+                  <option value="fallback_fresh">轻量任务：自动带交接记录新开会话继续</option>
                 </select>
               </label>
-            )}
+
+              {enabledAgents.some((agent) => agent.driver === 'standby-bridge') && (
+                <label className="flex items-center gap-2">
+                  <span>桌面待命模型匹配</span>
+                  <select
+                    value={modelFallbackPolicy}
+                    onChange={(event) => setModelFallbackPolicy(event.target.value as ModelFallbackPolicy)}
+                    className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  >
+                    <option value="strict">只派给指定模型</option>
+                    <option value="fallback_same_agent">允许同一 Agent 的其它模型接棒</option>
+                  </select>
+                </label>
+              )}
+            </div>
 
             {/* 预设流水线卡片选择 + 本轮阵型配置 */}
             {mode === 'pipeline' ? (

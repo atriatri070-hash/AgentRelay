@@ -1,0 +1,73 @@
+/* ==========================================================================
+ * AgentRelay Semantic Theme Tokens (Linear + Discord Dark Industrial Tower)
+ * 集中定义全部语义化变量，便于一键换肤、主题切换或二次开发拓展
+ * ========================================================================== */
+
+:root {
+  /* 背景层次 (Background Hierarchy) */
+  --bg-canvas: #0b0d12;
+  --bg-sidebar: #10131a;
+  --bg-surface: #141821;
+  --bg-elevated: #1a202c;
+  --bg-hover: #212838;
+  --bg-active: #273044;
+  --bg-input: #0e1118;
+  --bg-code: #0a0c10;
+
+  /* 边框层次 (Border Hierarchy) */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-focus: #5e6ad2;
+
+  /* 文字层次 (Typography Hierarchy) */
+  --text-primary: #eef1f7;
+  --text-secondary: #a1abbf;
+  --text-muted: #6c768c;
+  --text-disabled: #495266;
+  --text-inverse: #0b0d12;
+
+  /* 主控制色调 (Brand & Interactive Accents) */
+  --accent-primary: #5e6ad2;
+  --accent-primary-hover: #6e7ae0;
+  --accent-primary-soft: rgba(94, 106, 210, 0.14);
+
+  /* 状态语义色 (Status Colors) */
+  --status-success: #22c55e;
+  --status-success-soft: rgba(34, 197, 94, 0.14);
+  --status-warning: #f59e0b;
+  --status-warning-soft: rgba(245, 158, 11, 0.15);
+  --status-danger: #ef4444;
+  --status-danger-soft: rgba(239, 68, 68, 0.15);
+  --status-info: #38bdf8;
+  --status-info-soft: rgba(56, 189, 248, 0.14);
+  --status-neutral: #64748b;
+  --status-neutral-soft: rgba(100, 116, 139, 0.16);
+
+  /* 4 个内置 Agent 专属主题色 (Agent Identity Colors) */
+  --agent-antigravity: #6366f1;
+  --agent-antigravity-soft: rgba(99, 102, 241, 0.16);
+  --agent-claude: #f97316;
+  --agent-claude-soft: rgba(249, 115, 22, 0.16);
+  --agent-codex: #10b981;
+  --agent-codex-soft: rgba(16, 185, 129, 0.16);
+  --agent-deepseek: #06b6d4;
+  --agent-deepseek-soft: rgba(6, 182, 212, 0.16);
+  --agent-custom: #a855f7;
+  --agent-custom-soft: rgba(168, 85, 247, 0.16);
+
+  /* Diff 高亮色 (Git Diff Colors) */
+  --diff-add-bg: rgba(34, 197, 94, 0.11);
+  --diff-add-text: #4ade80;
+  --diff-del-bg: rgba(239, 68, 68, 0.12);
+  --diff-del-text: #f87171;
+  --diff-hunk-bg: rgba(56, 189, 248, 0.08);
+  --diff-hunk-text: #7dd3fc;
+
+  /* 阴影与圆角 (Elevation & Radius) */
+  --shadow-panel: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --shadow-toast: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}

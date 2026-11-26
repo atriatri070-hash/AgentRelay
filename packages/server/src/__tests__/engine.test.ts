@@ -1,0 +1,912 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { WebSocket } from 'ws';
+import type { RolePreset, WsEnvelope } from '@agent-relay/shared';
+import { parseSafeCliJsonOrTextLine } from '../adapters/base.js';
+import { AdapterRegistry } from '../adapters/registry.js';
+import { ConfigStore } from '../config/store.js';
+import { Orchestrator } from '../engine/orchestrator.js';
+import { detectGenericSafetyFluff, parseProtocolTags } from '../engine/protocol.js';
+import { GitManager } from '../hub/gitManager.js';
+import { HubManager } from '../hub/hubManager.js';
+import { createServerApp } from '../index.js';
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('HubManager: .agent-hub 轻索引与增量游标', () => {
+  it('初始化目录、幂等写入 .gitignore、严格控制 INDEX.md <= 30 行并支持安全文件读取', () => {
+    const ws = createTempDir('agent-relay-hub-');
+    const hub = new HubManager();
+
+    hub.initHub(ws);
+    hub.initHub(ws); // idempotent
+
+    const hubDir = hub.getHubDir(ws);
+    assert.ok(fs.existsSync(path.join(hubDir, 'INDEX.md')));
+    assert.ok(fs.existsSync(path.join(hubDir, 'state.json')));
+    assert.ok(fs.existsSync(path.join(hubDir, 'public', 'rules.md')));
+    assert.ok(fs.existsSync(path.join(hubDir, 'public', 'plan.md')));
+    assert.ok(fs.existsSync(path.join(hubDir, 'public', 'feed.jsonl')));
+    assert.ok(fs.existsSync(path.join(hubDir, 'direct')));
+
+    const gitignore = fs.readFileSync(path.join(ws, '.gitignore'), 'utf8');
+    const matches = gitignore.match(/\.agent-hub\//g) ?? [];
+    assert.equal(matches.length, 1, '.gitignore 应幂等仅包含一次 .agent-hub/');
+
+    // Add many direct channels, extra artifacts, and pinned messages to stress INDEX.md line limit
+    for (let i = 0; i < 12; i++) {
+      hub.appendPublicMessage(ws, {
+        authorId: 'antigravity',
+        authorName: 'Antigravity',
+        kind: 'report',
+        content: `战报 #${i}: 完成模块拆分`,
+        pinned: i >= 8,
+      });
+      hub.appendDirectMessage(ws, {
+        channelId: `ch_${i}`,
+        fromAgentId: 'antigravity',
+        toAgentId: 'codex',
+        content: `对线消息 ${i}`,
+      });
+      hub.writePublicArtifact(ws, `artifact-${i}.md`, `# Artifact ${i}`);
+    }
+
+    const indexLines = hub.getIndexContent(ws).trimEnd().split(/\r?\n/);
+    assert.ok(indexLines.length <= 30, `INDEX.md 行数(${indexLines.length}) 必须 <= 30`);
+
+    // Path traversal protection
+    assert.throws(() => hub.readHubFile(ws, '../../package.json'), /路径穿越/);
+    assert.throws(() => hub.readHubFile(ws, 'C:\\Windows\\win.ini'), /绝对路径/);
+    const rulesText = hub.readHubFile(ws, 'public/rules.md');
+    assert.ok(rulesText.includes('全局共识'));
+    assert.ok(rulesText.includes('[INTENT:'));
+    assert.ok(rulesText.includes('[DID:'));
+  });
+
+  it('按 Agent 独立维护 watermarks 并只返回未读增量消息', () => {
+    const ws = createTempDir('agent-relay-watermark-');
+    const hub = new HubManager();
+    hub.initHub(ws);
+
+    const m1 = hub.appendPublicMessage(ws, {
+      authorId: 'human',
+      authorName: '人类指挥官',
+      kind: 'broadcast',
+      content: '第一条需求广播',
+    });
+    const m2 = hub.appendPublicMessage(ws, {
+      authorId: 'antigravity',
+      authorName: 'Antigravity',
+      kind: 'report',
+      content: '第二条计划完成通知',
+    });
+
+    assert.equal(m1.seq, 1);
+    assert.equal(m2.seq, 2);
+
+    assert.equal(hub.getUnreadPublicDelta(ws, 'claude').length, 2);
+    assert.equal(hub.getUnreadPublicDelta(ws, 'codex').length, 2);
+
+    hub.markPublicRead(ws, 'claude', 2);
+    assert.equal(hub.getUnreadPublicDelta(ws, 'claude').length, 0);
+    assert.equal(hub.getUnreadPublicDelta(ws, 'codex').length, 2);
+
+    const m3 = hub.appendPublicMessage(ws, {
+      authorId: 'deepseek',
+      authorName: 'DeepSeek',
+      kind: 'report',
+      content: '第三条测试结果',
+    });
+    const claudeDelta = hub.getUnreadPublicDelta(ws, 'claude');
+    assert.equal(claudeDelta.length, 1);
+    assert.equal(claudeDelta[0].seq, m3.seq);
+  });
+});
+
+describe('Protocol 解析与安全空话检测', () => {
+  it('正确解析所有结构化协议标签（含 INTENT 与 DID）', () => {
+    const sample = [
+      '[INTENT: 读取索引并规划 API 模块边界]',
+      '[DID: 更新了 .agent-hub/public/plan.md，拆分出 3 个接口文件]',
+      '架构分析已完成，具体变更见 plan.md。',
+      '[PUBLIC_NOTE: 已完成任务拆分]',
+      '[HANDOFF @claude: 请按 plan.md 实现 API 路由]',
+      '[DONE]',
+    ].join('\n');
+
+    const parsed = parseProtocolTags(sample);
+    assert.equal(parsed.done, true);
+    assert.equal(parsed.lgtm, false);
+    assert.equal(parsed.changesRequested, false);
+    assert.equal(parsed.intent, '读取索引并规划 API 模块边界');
+    assert.equal(parsed.didWhat, '更新了 .agent-hub/public/plan.md，拆分出 3 个接口文件');
+    assert.deepEqual(parsed.handoff, {
+      targetAgentId: 'claude',
+      reason: '请按 plan.md 实现 API 路由',
+    });
+    assert.deepEqual(parsed.publicNotes, ['已完成任务拆分']);
+
+    const reviewSample = '第 23 行缺少空值校验 [CHANGES_REQUESTED] [NEED_HUMAN：请确认默认端口]';
+    const reviewParsed = parseProtocolTags(reviewSample);
+    assert.equal(reviewParsed.changesRequested, true);
+    assert.equal(reviewParsed.needHuman, '请确认默认端口');
+  });
+
+  it('Adapter 行解析器严格丢弃上游 thinking / reasoning / thought 块', () => {
+    assert.equal(parseSafeCliJsonOrTextLine('{"type":"thinking","thinking":"secret cot"}'), null);
+    assert.equal(parseSafeCliJsonOrTextLine('{"type":"reasoning","reasoning":"internal"}'), null);
+    assert.equal(parseSafeCliJsonOrTextLine('{"type":"thought","thought":"hidden"}'), null);
+    assert.equal(parseSafeCliJsonOrTextLine('{"reasoning_content":"deepseek r1 cot"}'), null);
+    assert.equal(
+      parseSafeCliJsonOrTextLine('{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"abc"}}'),
+      null,
+    );
+
+    const textRes = parseSafeCliJsonOrTextLine('{"type":"result","result":"[DID: 完成修复] [DONE]"}');
+    assert.deepEqual(textRes, { type: 'message', text: '[DID: 完成修复] [DONE]', isFinalChunk: true });
+  });
+
+  it('准确识别泛泛安全空话并放行具体可执行意见', () => {
+    const fluff = detectGenericSafetyFluff(
+      '为了确保系统安全，建议加强输入校验、遵循安全最佳实践并请注意潜在安全风险，具体请结合实际业务场景评估。',
+    );
+    assert.equal(fluff.isFluff, true);
+    assert.ok(fluff.matchedPhrases.length >= 2);
+
+    const actionable = detectGenericSafetyFluff(
+      '请注意潜在安全风险：在 `src/hub/hubManager.ts` 第 215 行调用 `resolveSafePath(hubDir, relPath)` 阻断 `..` 穿越。',
+    );
+    assert.equal(actionable.isFluff, false);
+    assert.equal(actionable.hasActionableDetails, true);
+  });
+});
+
+describe('Orchestrator 演练模式全自动流转与熔断', () => {
+  function setupEngine() {
+    const dataDir = createTempDir('agent-relay-data-');
+    const workspace = createTempDir('agent-relay-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager,
+      gitManager,
+      registry,
+      simCooldownMs: 5,
+    });
+    return { store, hubManager, orchestrator, registry, workspace };
+  }
+
+  it('计划和代码示例中的标记都不能自动完成普通步骤', async () => {
+    const { orchestrator, registry } = setupEngine();
+    registry.execute = async () => ({ output: '这是计划。\n```text\n[DONE]\n```', exitCode: 0 });
+    const run = await orchestrator.startRun({ mode: 'pipeline', prompt: '验证完成协议', simulationMode: true });
+    const waiting = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(waiting?.status, 'waiting_human', waiting?.humanPrompt);
+    assert.match(waiting?.humanPrompt ?? '', /\[DONE\]/);
+    assert.equal(waiting?.steps[1].status, 'pending');
+  });
+
+  it('执行期间的新广播仍保留为未读，关闭自动批准时等待确认', async () => {
+    const { hubManager, orchestrator, registry, workspace } = setupEngine();
+    registry.execute = async (ctx) => {
+      hubManager.appendPublicMessage(workspace, {
+        authorId: 'human', authorName: '人类指挥官', kind: 'broadcast', content: '执行期间发布',
+      });
+      assert.doesNotMatch(ctx.prompt, /执行期间发布/);
+      return { output: '[DONE]', exitCode: 0 };
+    };
+    const run = await orchestrator.startRun({
+      mode: 'dynamic', entryAgentId: 'codex', prompt: '验证广播与审批', autoApprove: false,
+    });
+    const waiting = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(waiting?.status, 'waiting_human');
+    assert.ok(hubManager.getUnreadPublicDelta(workspace, 'codex').some((item) => item.content === '执行期间发布'));
+    const attempts = await Promise.allSettled([
+      orchestrator.resumeRun(run.id, { action: 'approve' }),
+      orchestrator.resumeRun(run.id, { action: 'approve' }),
+    ]);
+    assert.equal(attempts.filter((attempt) => attempt.status === 'fulfilled').length, 1);
+    assert.equal((await orchestrator.waitForRunCompletion(run.id))?.status, 'completed');
+  });
+
+  it('门禁运行中取消会等进程退出，下一棒和门禁后续写入均停止', async () => {
+    const { store, orchestrator, registry, workspace } = setupEngine();
+    let agentCalls = 0;
+    registry.execute = async () => {
+      agentCalls += 1;
+      return { output: '[DONE]', exitCode: 0 };
+    };
+    fs.writeFileSync(path.join(workspace, 'gate.cjs'), [
+      "const fs = require('node:fs');",
+      "fs.writeFileSync('gate-started', '');",
+      "setTimeout(() => fs.writeFileSync('gate-finished', ''), 3000);",
+    ].join('\n'));
+    const template = store.savePipeline({
+      id: 'gate-test', name: 'Gate test', description: '',
+      steps: [
+        { id: 'gate', name: 'Gate', kind: 'handoff', agentId: 'codex', instruction: '完成当前步骤', gateCommand: `"${process.execPath}" --preserve-symlinks-main gate.cjs` },
+        { id: 'next', name: 'Next', kind: 'handoff', agentId: 'codex', instruction: '继续执行' },
+      ],
+    });
+    const run = await orchestrator.startRun({ mode: 'pipeline', pipelineId: template.id, prompt: '验证取消' });
+    try {
+      const marker = path.join(workspace, 'gate-started');
+      const deadline = Date.now() + 2500;
+      while (!fs.existsSync(marker) && Date.now() < deadline) await delay(20);
+      const current = store.getRun(run.id);
+      assert.ok(fs.existsSync(marker), current?.humanPrompt || current?.steps[0].gateOutput || 'gate did not start');
+      const cancelled = await orchestrator.cancelRun(run.id);
+      assert.equal(cancelled.status, 'cancelled');
+      assert.equal(cancelled.steps[1].status, 'pending');
+      assert.equal(agentCalls, 1);
+      assert.ok(!fs.existsSync(path.join(workspace, 'gate-finished')));
+    } finally {
+      await orchestrator.cancelRun(run.id);
+    }
+  });
+
+  it('桌面端只领取匹配模型的任务，确认后继续下一步并记录不同的步骤模型', async () => {
+    const { store, orchestrator, registry, hubManager, workspace } = setupEngine();
+    store.updateAgent('antigravity', { driver: 'standby-bridge', cooldownMs: 0 });
+    const execute = registry.execute.bind(registry);
+    const modelOverrides: Array<string | undefined> = [];
+    registry.execute = (ctx, simulated) => {
+      if (ctx.agent.id === 'antigravity') return execute(ctx, simulated);
+      modelOverrides.push(ctx.modelOverride);
+      return Promise.resolve({ output: '[DONE]', exitCode: 0 });
+    };
+    const template = store.savePipeline({
+      id: 'desktop-routing', name: 'Desktop routing', description: '',
+      steps: [
+        { id: 'desktop', name: 'Desktop', kind: 'handoff', agentId: 'antigravity', instruction: '验证模型' },
+        { id: 'local', name: 'Local', kind: 'handoff', agentId: 'codex', instruction: '执行下一步' },
+      ],
+    });
+    const run = await orchestrator.startRun({
+      mode: 'pipeline', pipelineId: template.id, prompt: 'Run model-routing smoke test',
+      stepModelOverrides: { desktop: 'desktop-neon', local: 'gpt-6.2-astra' },
+    });
+    try {
+      const worker = { agentId: 'antigravity', workspacePath: workspace };
+      const wrong = await registry.standby.wait({ ...worker, workerId: 'wrong-model', modelTag: 'desktop-hydrogen' }, 150, new AbortController().signal);
+      assert.equal(wrong, undefined);
+      assert.equal(store.getRun(run.id)?.status, 'waiting_worker');
+      const claim = await registry.standby.wait({ ...worker, workerId: 'exact-model', modelTag: 'desktop-neon' }, 2_000, new AbortController().signal);
+      assert.ok(claim);
+      assert.equal(claim.task.requestedModel, 'desktop-neon');
+      const result = { outcome: 'done' as const, summary: 'Desktop finished', actualModel: 'desktop-neon' };
+      assert.throws(() => hubManager.settleHandoff(workspace, claim.task.id, 'antigravity', claim.claimToken,
+        { result: { ...result, actualModel: 'desktop-hydrogen' } }), /desktop-neon/);
+      const settled = hubManager.settleHandoff(workspace, claim.task.id, 'antigravity', claim.claimToken, { result });
+      registry.standby.notify(workspace, settled.task);
+      const completed = await orchestrator.waitForRunCompletion(run.id);
+      assert.equal(completed?.status, 'completed', completed?.humanPrompt);
+      assert.equal(completed?.steps[0].actualModel, 'desktop-neon');
+      assert.equal(completed?.steps[1].requestedModel, 'gpt-6.2-astra');
+      assert.deepEqual(modelOverrides, ['gpt-6.2-astra']);
+      assert.deepEqual(registry.standby.listWorkers(), []);
+    } finally {
+      await orchestrator.cancelRun(run.id);
+    }
+  });
+
+  it('MCP 交棒保留旧记录，租约过期后可再次领取，旧令牌不能确认', async () => {
+    const { hubManager, workspace, registry } = setupEngine();
+    hubManager.initHub(workspace);
+    const statePath = path.join(workspace, '.agent-hub', 'state.json');
+    const timestamp = new Date().toISOString();
+    fs.writeFileSync(statePath, JSON.stringify({
+      watermarks: {}, lastSeq: 0, updatedAt: timestamp,
+      pendingHandoffs: { codex: [{ id: 'legacy', fromAgentId: 'claude', toAgentId: 'codex', summary: 'Legacy task', timestamp }] },
+    }));
+    const first = hubManager.claimHandoff(workspace, 'legacy', 'codex', 'first-worker');
+    assert.equal(first.task.status, 'claimed');
+    assert.throws(() => hubManager.claimHandoff(workspace, 'legacy', 'codex', 'second-worker'), /已被领取/);
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    state.handoffTasks[0].leaseExpiresAt = new Date(Date.now() - 10_000).toISOString();
+    fs.writeFileSync(statePath, JSON.stringify(state));
+    const second = hubManager.claimHandoff(workspace, 'legacy', 'codex', 'second-worker');
+    assert.equal(second.task.attempts, 2);
+    const result = { outcome: 'done' as const, summary: 'Done' };
+    assert.throws(() => hubManager.settleHandoff(workspace, 'legacy', 'codex', first.claimToken, { result }), /凭据无效/);
+    assert.ok(hubManager.settleHandoff(workspace, 'legacy', 'codex', second.claimToken, { result }).changed);
+    assert.equal(hubManager.settleHandoff(workspace, 'legacy', 'codex', second.claimToken, { result }).changed, false);
+    assert.deepEqual(hubManager.peekHandoffs(workspace, 'codex'), []);
+
+    const fallback = hubManager.enqueueHandoff(workspace, {
+      fromAgentId: 'claude', toAgentId: 'codex', summary: 'Fallback', requestedModel: 'astra',
+      modelFallbackPolicy: 'fallback_same_agent', idempotencyKey: 'retry-key',
+    });
+    const duplicate = hubManager.enqueueHandoff(workspace, {
+      fromAgentId: 'claude', toAgentId: 'codex', summary: 'Fallback', requestedModel: 'astra',
+      modelFallbackPolicy: 'fallback_same_agent', idempotencyKey: 'retry-key',
+    });
+    assert.equal(duplicate.created, false);
+    assert.equal(duplicate.task.id, fallback.task.id);
+    const claim = await registry.standby.wait({
+      workspacePath: workspace, agentId: 'codex', workerId: 'fallback-worker', modelTag: 'sol',
+    }, 1_000, new AbortController().signal);
+    assert.equal(claim?.task.claimedModel, 'sol');
+  });
+
+  it('桌面接棒确认跨服务端重启保留，并从原任务继续', async () => {
+    const { store, orchestrator, hubManager, workspace } = setupEngine();
+    store.updateAgent('antigravity', { driver: 'standby-bridge', cooldownMs: 0 });
+    const run = await orchestrator.startRun({ mode: 'dynamic', entryAgentId: 'antigravity', prompt: '验证恢复' });
+    try {
+      const deadline = Date.now() + 2_000;
+      while (store.getRun(run.id)?.status !== 'waiting_worker' && Date.now() < deadline) await delay(20);
+      assert.equal(store.getRun(run.id)?.status, 'waiting_worker');
+    } finally {
+      await orchestrator.close();
+    }
+    const pending = hubManager.peekHandoffs(workspace, 'antigravity');
+    assert.equal(pending.length, 1);
+    const claim = hubManager.claimHandoff(workspace, pending[0].id, 'antigravity', 'desktop');
+    hubManager.settleHandoff(workspace, claim.task.id, 'antigravity', claim.claimToken, {
+      result: { outcome: 'done', summary: '已完成收到的任务' },
+    });
+    const reloadedStore = new ConfigStore({ dataDir: store.dataDir, repoRoot: workspace });
+    const resumed = new Orchestrator({
+      store: reloadedStore, hubManager, gitManager: new GitManager(), registry: new AdapterRegistry(hubManager),
+    });
+    assert.equal(reloadedStore.getRun(run.id)?.status, 'paused');
+    await resumed.resumeRun(run.id, { action: 'approve' });
+    const completed = await resumed.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed', completed?.humanPrompt);
+    assert.equal(hubManager.readState(workspace).handoffTasks.length, 1);
+  });
+
+  it('运行事件按字节游标分页并在进程重启后恢复', async () => {
+    const { store, orchestrator, registry, workspace } = setupEngine();
+    registry.execute = async (ctx) => {
+      for (let i = 0; i < 175; i += 1) {
+        ctx.onEvent({ runId: ctx.runId, stepId: ctx.stepId, agentId: ctx.agent.id, type: 'message', content: `消息 ${i} ${'文'.repeat(402)}` });
+      }
+      return { output: '[DONE]', exitCode: 0 };
+    };
+    const run = await orchestrator.startRun({ mode: 'dynamic', entryAgentId: 'codex', prompt: '验证日志分页' });
+    await orchestrator.waitForRunCompletion(run.id);
+    const reloaded = new ConfigStore({ dataDir: store.dataDir, repoRoot: workspace });
+    const saved = reloaded.getRun(run.id);
+    assert.equal(saved?.events.length, 80);
+    assert.equal(saved?.hasEarlierEvents, true);
+    const latest = reloaded.getRunEventPage(run.id, 80);
+    assert.ok(latest?.before);
+    const earlier = reloaded.getRunEventPage(run.id, 120, latest.before);
+    const allEvents = [...(earlier?.events ?? []), ...latest.events];
+    assert.equal(new Set(allEvents.map((e) => e.id)).size, 176);
+    assert.match(allEvents[0].content, /^消息 0 /);
+    assert.match(allEvents.at(-2)?.content ?? '', /^消息 174 /);
+  });
+
+  it('std-dev 流水线：自动唤醒全流程并触发 Review 第1轮打回 -> 第2轮 LGTM', async () => {
+    const { orchestrator, hubManager, workspace } = setupEngine();
+
+    const started = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '实现用户认证与会话校验模块',
+      workspacePath: workspace,
+      simulationMode: true,
+    });
+
+    const finished = await orchestrator.waitForRunCompletion(started.id);
+    assert.ok(finished);
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.steps.length, 4);
+    assert.ok(finished.steps.every((s) => s.status === 'completed'));
+
+    // Implement step should have run twice (initial + bounce back from review round 1)
+    assert.equal(finished.steps[1].round, 2);
+    assert.equal(finished.steps[2].round, 2);
+
+    // Must never emit thinking events; must emit transparent activity (intent / done) events & populate step briefs
+    assert.equal(
+      finished.events.some((ev) => ev.type === 'thinking'),
+      false,
+      '严禁产生任何 thinking (CoT) 事件',
+    );
+    const intentEvents = finished.events.filter(
+      (ev) => ev.type === 'activity' && ev.meta?.phase === 'intent',
+    );
+    const doneEvents = finished.events.filter(
+      (ev) => ev.type === 'activity' && ev.meta?.phase === 'done',
+    );
+    assert.ok(intentEvents.length >= 4, '每个步骤都应产生 phase=intent 的 activity 事件');
+    assert.ok(doneEvents.length >= 4, '每个步骤都应产生 phase=done 的 activity 事件');
+    assert.ok(finished.steps.every((s) => Boolean(s.intent) && Boolean(s.didWhat)));
+    assert.ok(finished.steps.every((s) => Boolean(s.roleId) && Boolean(s.roleName) && Boolean(s.roleIcon)));
+
+    const publicMsgs = hubManager.getPublicMessages(workspace);
+    assert.ok(
+      publicMsgs.some((m) => m.content.includes('[行动简报')),
+      '应自动将行动简报沉淀到公共区消息流',
+    );
+
+    const planText = hubManager.readHubFile(workspace, 'public/plan.md');
+    assert.ok(planText.includes('标准开发技术计划'));
+  });
+
+  it('支持 stepRoleOverrides / stepAgentOverrides / entryRoleId 动态合成 Prompt 并写入 StepExecution', async () => {
+    const dataDir = createTempDir('agent-relay-role-data-');
+    const workspace = createTempDir('agent-relay-role-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+
+    const capturedPrompts: Array<{ stepId: string; agentId: string; prompt: string }> = [];
+    const origExecute = registry.execute.bind(registry);
+    registry.execute = async (ctx, simulationMode) => {
+      capturedPrompts.push({
+        stepId: ctx.stepId,
+        agentId: ctx.agent.id,
+        prompt: ctx.prompt,
+      });
+      return origExecute(ctx, simulationMode);
+    };
+
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager,
+      gitManager,
+      registry,
+      simCooldownMs: 5,
+    });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '核查文件上传接口并加固',
+      workspacePath: workspace,
+      simulationMode: true,
+      stepAgentOverrides: {
+        plan: 'claude',
+        review: 'deepseek',
+      },
+      stepRoleOverrides: {
+        plan: 'translator',
+        review: 'security-auditor',
+      },
+    });
+
+    const finished = await orchestrator.waitForRunCompletion(run.id);
+    assert.ok(finished);
+    assert.equal(finished.status, 'completed');
+
+    // Step 0 ('plan'): overridden agent=claude, role=translator
+    assert.equal(finished.steps[0].agentId, 'claude');
+    assert.equal(finished.steps[0].roleId, 'translator');
+    assert.equal(finished.steps[0].roleName, '中译中翻译官 / 统筹');
+    assert.equal(finished.steps[0].roleIcon, '🗣️');
+
+    // Step 2 ('review'): overridden agent=deepseek, role=security-auditor
+    assert.equal(finished.steps[2].agentId, 'deepseek');
+    assert.equal(finished.steps[2].roleId, 'security-auditor');
+    assert.equal(finished.steps[2].roleName, '严格安全审计师');
+    assert.equal(finished.steps[2].roleIcon, '🛡️');
+
+    // Verify dynamic prompt composition contains Agent base prompt + Role prompt + rules.md + previous didWhat
+    const step0Prompt = capturedPrompts.find((p) => p.stepId === finished.steps[0].id);
+    assert.ok(step0Prompt);
+    assert.ok(step0Prompt.prompt.includes('Claude Code'));
+    assert.ok(step0Prompt.prompt.includes('中译中翻译官 / 统筹'));
+    assert.ok(step0Prompt.prompt.includes('[INTENT:'));
+    assert.ok(step0Prompt.prompt.includes('[DID:'));
+
+    const step1Prompt = capturedPrompts.find((p) => p.stepId === finished.steps[1].id);
+    assert.ok(step1Prompt);
+    assert.ok(
+      step1Prompt.prompt.includes('【上一棒实际改动】') ||
+        step1Prompt.prompt.includes('行动简报'),
+      '后续步骤的动态 Prompt 应包含上一棒实际改动简报',
+    );
+
+    const step2Prompt = capturedPrompts.find((p) => p.stepId === finished.steps[2].id);
+    assert.ok(step2Prompt);
+    assert.ok(step2Prompt.prompt.includes('DeepSeek Harness'));
+    assert.ok(step2Prompt.prompt.includes('严格安全审计师'));
+
+    // Dynamic mode with entryRoleId
+    const dynRun = await orchestrator.startRun({
+      mode: 'dynamic',
+      entryAgentId: 'antigravity',
+      entryRoleId: 'security-auditor',
+      prompt: '安全审查入口节点',
+      workspacePath: workspace,
+      simulationMode: true,
+    });
+    const dynFinished = await orchestrator.waitForRunCompletion(dynRun.id);
+    assert.ok(dynFinished);
+    assert.equal(dynFinished.steps[0].roleId, 'security-auditor');
+    assert.equal(dynFinished.steps[0].roleIcon, '🛡️');
+  });
+
+  it('diplomat-codex 外交官对线流：拦截第1轮安全空话 (redirected: true) 并逼出第2轮逐行方案', async () => {
+    const { orchestrator, hubManager, workspace } = setupEngine();
+
+    const started = await orchestrator.startRun({
+      mode: 'pipeline',
+      pipelineId: 'diplomat-codex',
+      prompt: '加固文件下载接口路径校验',
+      workspacePath: workspace,
+      simulationMode: true,
+    });
+
+    const finished = await orchestrator.waitForRunCompletion(started.id);
+    assert.ok(finished);
+    assert.equal(finished.status, 'completed');
+
+    const directMsgs = hubManager.getDirectMessages(workspace, 'antigravity__codex');
+    assert.ok(directMsgs.length >= 4);
+    assert.ok(
+      directMsgs.some((m) => m.redirected === true && m.fromAgentId === 'antigravity'),
+      '应记录 Antigravity 对安全空话的自动拦截纠偏 (redirected: true)',
+    );
+    assert.ok(
+      directMsgs.some((m) => m.content.includes('```diff') && m.content.includes('[LGTM]')),
+      '第 2 轮应逼出带 diff 的可执行方案并达成 [LGTM]',
+    );
+  });
+
+  it('动态交棒模式：antigravity -> claude -> codex 自动路由并在超出 maxHops 时熔断', async () => {
+    const { orchestrator, workspace } = setupEngine();
+
+    const okRun = await orchestrator.startRun({
+      mode: 'dynamic',
+      entryAgentId: 'antigravity',
+      prompt: '重构事件总线并补充验收',
+      workspacePath: workspace,
+      simulationMode: true,
+      maxHops: 5,
+    });
+    const completed = await orchestrator.waitForRunCompletion(okRun.id);
+    assert.ok(completed);
+    assert.equal(completed.status, 'completed');
+    assert.deepEqual(
+      completed.steps.map((s) => s.agentId),
+      ['antigravity', 'claude', 'codex'],
+    );
+    assert.equal(completed.hopsUsed, 2);
+
+    // Circuit breaker test with maxHops: 1 (2nd handoff trips breaker)
+    const trippedRun = await orchestrator.startRun({
+      mode: 'dynamic',
+      entryAgentId: 'antigravity',
+      prompt: '触发跳数熔断测试',
+      workspacePath: workspace,
+      simulationMode: true,
+      maxHops: 1,
+    });
+    const failed = await orchestrator.waitForRunCompletion(trippedRun.id);
+    assert.ok(failed);
+    assert.equal(failed.status, 'failed');
+    assert.ok(failed.humanPrompt?.includes('跳数熔断'));
+  });
+
+  it('异常人工介入 [NEED_HUMAN] 自动暂停并支持 approve 恢复完成', async () => {
+    const { orchestrator, workspace } = setupEngine();
+
+    const started = await orchestrator.startRun({
+      mode: 'dynamic',
+      entryAgentId: 'antigravity',
+      prompt: '执行迁移 [SIM_NEED_HUMAN]',
+      workspacePath: workspace,
+      simulationMode: true,
+    });
+
+    const paused = await orchestrator.waitForRunCompletion(started.id);
+    assert.ok(paused);
+    assert.equal(paused.status, 'waiting_human');
+
+    await orchestrator.resumeRun(paused.id, {
+      action: 'approve',
+      feedback: '批准执行迁移，请直接完成',
+    });
+    const resumed = await orchestrator.waitForRunCompletion(paused.id);
+    assert.ok(resumed);
+    assert.equal(resumed.status, 'completed');
+  });
+});
+
+describe('REST API 与 WebSocket 契约集成测试', () => {
+  it('保护控制台、WebSocket 与 MCP，并保留授权后的正常工作流程', async (t) => {
+    const dataDir = createTempDir('agent-relay-api-data-');
+    const workspace = createTempDir('agent-relay-api-ws-');
+    const appInstance = createServerApp({
+      dataDir,
+      repoRoot: workspace,
+      simCooldownMs: 5,
+      simDelayMs: 5,
+    });
+    t.after(() => appInstance.close());
+
+    await new Promise<void>((resolve) => {
+      appInstance.server.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
+
+    const deniedRun = await fetch(`${baseUrl}/api/runs`, { method: 'POST' });
+    assert.equal(deniedRun.status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/agents/antigravity`, { method: 'PUT' })).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/mcp/read-hub`, { method: 'POST' })).status, 401);
+    const sessionHeaders = { 'Sec-Fetch-Site': 'same-origin', 'X-AgentRelay-Session': '1' };
+    const deniedSession = await fetch(`${baseUrl}/api/session`, {
+      method: 'POST',
+      headers: { ...sessionHeaders, Origin: 'http://example.invalid' },
+    });
+    assert.equal(deniedSession.status, 403);
+    const session = await fetch(`${baseUrl}/api/session`, {
+      method: 'POST',
+      headers: { ...sessionHeaders, Origin: baseUrl },
+    });
+    assert.equal(session.status, 204);
+    const cookie = session.headers.get('set-cookie')?.split(';')[0];
+    assert.ok(cookie);
+    const token = fs.readFileSync(path.join(dataDir, 'mcp-token'), 'utf8').trim();
+    const mcpCannotStartRun = await fetch(`${baseUrl}/api/runs`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(mcpCannotStartRun.status, 401);
+    const consoleFetch = (url: string, options?: RequestInit) => {
+      const headers = new Headers(options?.headers);
+      if (options?.method === 'POST' && new URL(url).pathname.startsWith('/api/mcp/')) {
+        headers.set('Authorization', `Bearer ${token}`);
+      } else {
+        headers.set('Cookie', cookie);
+      }
+      return fetch(url, { ...options, headers });
+    };
+
+    for (const headers of [{ Origin: 'http://example.invalid', Cookie: cookie }, { Origin: baseUrl }]) {
+      const deniedWs = new WebSocket(wsUrl, { headers });
+      await new Promise<void>((resolve, reject) => {
+        deniedWs.once('open', () => reject(new Error('WebSocket accepted an unauthorized request')));
+        deniedWs.once('error', () => resolve());
+      });
+    }
+    const ws = new WebSocket(wsUrl, { headers: { Origin: baseUrl, Cookie: cookie } });
+    const receivedTypes: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.on('open', () => resolve());
+      ws.on('error', reject);
+    });
+    ws.on('message', (raw) => {
+      const parsed = JSON.parse(raw.toString()) as WsEnvelope;
+      receivedTypes.push(parsed.type);
+    });
+
+    try {
+      const healthRes = await consoleFetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as { ok: boolean };
+      assert.equal(healthJson.ok, true);
+
+      // Builtin agent deletion must be forbidden
+      const delBuiltin = await consoleFetch(`${baseUrl}/api/agents/antigravity`, { method: 'DELETE' });
+      assert.equal(delBuiltin.status, 403);
+
+      // Create & delete custom agent
+      const createRes = await consoleFetch(`${baseUrl}/api/agents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Local Llama',
+          role: '本地大模型',
+          description: 'OpenAI 兼容接口测试',
+          driver: 'openai-compat',
+          apiBaseUrl: 'http://127.0.0.1:11434/v1',
+          model: 'llama3',
+          cooldownMs: 500,
+          timeoutMs: 30000,
+          systemPrompt: '你是本地助手',
+          mode: 'simulate',
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const createdAgent = (await createRes.json()) as { id: string };
+      const literalKey = await consoleFetch(`${baseUrl}/api/agents/${createdAgent.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKeyEnv: 'sk-test-literal' }),
+      });
+      assert.equal(literalKey.status, 400);
+
+      const delCustom = await consoleFetch(`${baseUrl}/api/agents/${createdAgent.id}`, {
+        method: 'DELETE',
+      });
+      assert.equal(delCustom.status, 200);
+
+      // Doctor report
+      const docRes = await consoleFetch(`${baseUrl}/api/doctor`);
+      assert.equal(docRes.status, 200);
+      const docJson = (await docRes.json()) as { checks: unknown[] };
+      assert.ok(docJson.checks.length >= 4);
+
+      // Roles CRUD (/api/roles)
+      const rolesRes = await consoleFetch(`${baseUrl}/api/roles`);
+      assert.equal(rolesRes.status, 200);
+      const rolesList = (await rolesRes.json()) as RolePreset[];
+      assert.equal(rolesList.length, 8);
+      assert.ok(rolesList.every((r) => r.builtin === true));
+
+      const delBuiltinRole = await consoleFetch(`${baseUrl}/api/roles/translator`, { method: 'DELETE' });
+      assert.equal(delBuiltinRole.status, 403);
+
+      const createRoleRes = await consoleFetch(`${baseUrl}/api/roles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'perf-tuner',
+          name: '性能调优师',
+          icon: '⚡',
+          summary: '聚焦延迟与内存占用分析',
+          prompt: '【角色：⚡ 性能调优师】只分析真实瓶颈并给出基准测试建议。',
+          tags: ['性能', '剖析'],
+        }),
+      });
+      assert.equal(createRoleRes.status, 201);
+      const createdRole = (await createRoleRes.json()) as RolePreset;
+      assert.equal(createdRole.id, 'perf-tuner');
+      assert.equal(createdRole.builtin, false);
+
+      const updateRoleRes = await consoleFetch(`${baseUrl}/api/roles/perf-tuner`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ summary: '聚焦 P99 延迟与内存占用分析' }),
+      });
+      assert.equal(updateRoleRes.status, 200);
+      const updatedRole = (await updateRoleRes.json()) as RolePreset;
+      assert.equal(updatedRole.summary, '聚焦 P99 延迟与内存占用分析');
+
+      const delCustomRole = await consoleFetch(`${baseUrl}/api/roles/perf-tuner`, { method: 'DELETE' });
+      assert.equal(delCustomRole.status, 200);
+
+      // Broadcast public message -> triggers WS hub:public_message
+      const bcastRes = await consoleFetch(`${baseUrl}/api/hub/broadcast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '测试全局广播通知', pin: true }),
+      });
+      assert.equal(bcastRes.status, 201);
+
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(receivedTypes.includes('hub:public_message'));
+      assert.ok(receivedTypes.includes('hub:index_updated'));
+
+      // MCP Bridge endpoints (/api/mcp/*)
+      const mcpConfigRes = await consoleFetch(`${baseUrl}/api/mcp/config`);
+      assert.equal(mcpConfigRes.status, 200);
+      const mcpConfig = (await mcpConfigRes.json()) as {
+        mcpEntryPath: string;
+        tools: Array<{ name: string }>;
+        clients: Array<{ agentId: string; mcpConfigJson: string }>;
+        roles: RolePreset[];
+      };
+      assert.ok(mcpConfig.mcpEntryPath.endsWith(path.join('packages', 'mcp', 'dist', 'index.js')));
+      assert.equal(mcpConfig.tools.length, 10);
+      assert.equal(mcpConfig.clients.length, 4);
+      assert.equal(mcpConfig.roles.length, 8);
+      assert.ok(mcpConfig.clients[0].mcpConfigJson.includes('--token-file'));
+      const unknownWorkspace = createTempDir('agent-relay-unregistered-');
+      const offWorkspace = await consoleFetch(`${baseUrl}/api/mcp/read-hub`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentId: 'antigravity', workspacePath: unknownWorkspace }),
+      });
+      assert.equal(offWorkspace.status, 403);
+      assert.ok(!fs.existsSync(path.join(unknownWorkspace, '.agent-hub')));
+
+      const writeRes = await consoleFetch(`${baseUrl}/api/mcp/write-artifact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentId: 'antigravity',
+          relPath: 'mcp-plan.md',
+          content: '# MCP Plan\n由 Antigravity 桌面端写入',
+        }),
+      });
+      assert.equal(writeRes.status, 200, await writeRes.clone().text());
+
+      const badWriteRes = await consoleFetch(`${baseUrl}/api/mcp/write-artifact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          agentId: 'antigravity',
+          relPath: '../../evil.txt',
+          content: 'nope',
+        }),
+      });
+      assert.equal(badWriteRes.status, 400);
+
+      const handoffRes = await consoleFetch(`${baseUrl}/api/mcp/handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fromAgentId: 'antigravity',
+          toAgentId: 'claude',
+          summary: '请按 mcp-plan.md 实现模块',
+          artifactPath: '.agent-hub/public/mcp-plan.md',
+        }),
+      });
+      assert.equal(handoffRes.status, 201);
+
+      const readHub1 = await consoleFetch(`${baseUrl}/api/mcp/read-hub`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentId: 'claude' }),
+      });
+      assert.equal(readHub1.status, 200);
+      const hubData1 = (await readHub1.json()) as {
+        unreadMessages: unknown[];
+        pendingHandoffs: Array<{ fromAgentId: string; toAgentId: string }>;
+        watermark: number;
+        collaborationGuide: string;
+      };
+      assert.ok(hubData1.unreadMessages.length >= 1);
+      assert.equal(hubData1.pendingHandoffs.length, 1);
+      assert.equal(hubData1.pendingHandoffs[0].fromAgentId, 'antigravity');
+      assert.ok(hubData1.collaborationGuide.includes('rules.md'));
+      assert.ok(hubData1.collaborationGuide.includes('[INTENT:'));
+      assert.ok(hubData1.collaborationGuide.includes('[DID:'));
+
+      // Reading does not consume the task.
+      const readHub2 = await consoleFetch(`${baseUrl}/api/mcp/read-hub`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ agentId: 'claude' }),
+      });
+      const hubData2 = (await readHub2.json()) as {
+        unreadMessages: unknown[];
+        pendingHandoffs: unknown[];
+      };
+      assert.equal(hubData2.unreadMessages.length, 0);
+      assert.equal(hubData2.pendingHandoffs.length, 1);
+      const [pendingTask] = hubData2.pendingHandoffs as Array<{ id: string; claimToken?: string }>;
+      assert.equal(pendingTask.claimToken, undefined);
+      const postHandoffAction = (action: string, params: Record<string, unknown> = {}) =>
+        consoleFetch(`${baseUrl}/api/mcp/${action}-handoff`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ taskId: pendingTask.id, agentId: 'claude', ...params }),
+        });
+      const claims = await Promise.all([postHandoffAction('claim'), postHandoffAction('claim')]);
+      assert.deepEqual(claims.map((claim) => claim.status).sort(), [200, 409]);
+      const receipt = await claims.find((claim) => claim.ok)!.json() as { claimToken: string };
+      assert.equal((await postHandoffAction('ack', { claimToken: 'wrong', resultSummary: 'done' })).status, 409);
+      assert.equal((await postHandoffAction('ack', { ...receipt, resultSummary: 'done' })).status, 200);
+      assert.equal((await postHandoffAction('ack', { ...receipt, resultSummary: 'done' })).status, 200);
+    } finally {
+      ws.close();
+    }
+  });
+});

@@ -1,0 +1,266 @@
+import type {
+  AgentConfig,
+  AgentModelDiscoveryResponse,
+  CreateRunRequest,
+  DirectMessage,
+  DoctorReport,
+  GitDiffResponse,
+  HubOverview,
+  PipelineTemplate,
+  PublicMessage,
+  ResumeRunRequest,
+  RolePreset,
+  RunRecord,
+  RunEventPage,
+  StandbyWorkerInfo,
+  WorkspaceInfo,
+} from '@agent-relay/shared';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let sessionReady = false;
+let sessionRequest: Promise<void> | undefined;
+
+export function ensureConsoleSession(force = false): Promise<void> {
+  if (sessionRequest) return sessionRequest;
+  if (sessionReady && !force) return Promise.resolve();
+  sessionReady = false;
+  sessionRequest = fetch('/api/session', {
+    method: 'POST',
+    headers: { 'X-AgentRelay-Session': '1' },
+  }).then((res) => {
+    if (!res.ok) throw new ApiError(res.status, '无法建立本地控制台会话');
+    sessionReady = true;
+  }).finally(() => {
+    sessionRequest = undefined;
+  });
+  return sessionRequest;
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const options = {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  };
+  await ensureConsoleSession();
+  let res = await fetch(url, options);
+  if (res.status === 401) {
+    await ensureConsoleSession(true);
+    res = await fetch(url, options);
+  }
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const data = (await res.json()) as { error?: string; message?: string };
+      message = data.error || data.message || message;
+    } catch {
+      const text = await res.text().catch(() => '');
+      if (text) message = text;
+    }
+    throw new ApiError(res.status, message);
+  }
+
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    return (await res.json()) as T;
+  }
+  return (await res.text()) as unknown as T;
+}
+
+export interface DoctorTestResult {
+  ok: boolean;
+  status?: string;
+  message: string;
+  latencyMs?: number;
+  version?: string;
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+}
+
+export interface McpClientPreset {
+  agentId: string;
+  name: string;
+  configPathHint: string;
+  mcpConfigJson: string;
+  promptSnippet: string;
+}
+
+export interface McpBridgeConfig {
+  mcpEntryPath: string;
+  serverUrl: string;
+  standbyEntryPath: string;
+  mcpTokenFile: string;
+  tools: McpToolInfo[];
+  clients: McpClientPreset[];
+  roles?: RolePreset[];
+}
+
+export interface CreateRolePayload {
+  id?: string;
+  name: string;
+  icon: string;
+  summary: string;
+  prompt: string;
+  tags: string[];
+}
+
+export interface CreateAgentPayload {
+  id?: string;
+  name: string;
+  role: string;
+  description: string;
+  driver: 'custom-cli' | 'openai-compat';
+  color: string;
+  badge: string;
+  command: string;
+  argsTemplate: string[];
+  apiBaseUrl?: string;
+  apiKeyEnv?: string;
+  model?: string;
+  cooldownMs: number;
+  timeoutMs: number;
+  systemPrompt: string;
+  mode: 'real' | 'simulate';
+  enabled?: boolean;
+}
+
+export const apiClient = {
+  health: () => request<{ ok: boolean; status?: string }>('/api/health'),
+
+  getWorkspace: () => request<WorkspaceInfo>('/api/workspace'),
+  switchWorkspace: (path: string) =>
+    request<WorkspaceInfo>('/api/workspace', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  getAgents: () => request<AgentConfig[]>('/api/agents'),
+  updateAgent: (id: string, patch: Partial<AgentConfig>) =>
+    request<AgentConfig>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  createAgent: (payload: CreateAgentPayload) =>
+    request<AgentConfig>('/api/agents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteAgent: (id: string) =>
+    request<{ ok?: boolean }>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  discoverAgentModels: (
+    id: string,
+    overrides?: Partial<Pick<AgentConfig, 'command' | 'driver' | 'apiBaseUrl' | 'apiKeyEnv' | 'model'>>,
+  ) =>
+    request<AgentModelDiscoveryResponse>(`/api/agents/${encodeURIComponent(id)}/discover-models`, {
+      method: 'POST',
+      body: JSON.stringify(overrides ?? {}),
+    }),
+
+  getRoles: () => request<RolePreset[]>('/api/roles'),
+  createRole: (payload: CreateRolePayload) =>
+    request<RolePreset>('/api/roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateRole: (id: string, patch: Partial<RolePreset>) =>
+    request<RolePreset>(`/api/roles/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  deleteRole: (id: string) =>
+    request<{ ok?: boolean; id?: string }>(`/api/roles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getDoctor: () => request<DoctorReport>('/api/doctor'),
+  testDoctorAgent: (id: string) =>
+    request<DoctorTestResult>(`/api/doctor/test/${encodeURIComponent(id)}`, {
+      method: 'POST',
+    }),
+  getMcpConfig: () => request<McpBridgeConfig>('/api/mcp/config'),
+  getStandbyWorkers: () => request<StandbyWorkerInfo[]>('/api/standby/status'),
+
+  getHubOverview: () => request<HubOverview>('/api/hub/overview'),
+  getHubFile: async (relPath: string): Promise<{ relPath: string; content: string }> => {
+    const res = await request<{ relPath?: string; path?: string; content: string } | string>(
+      `/api/hub/file?path=${encodeURIComponent(relPath)}`,
+    );
+    if (typeof res === 'string') {
+      return { relPath, content: res };
+    }
+    return {
+      relPath: res.relPath || res.path || relPath,
+      content: res.content ?? '',
+    };
+  },
+  updateHubRules: (content: string) =>
+    request<{ ok?: boolean; rulesContent?: string }>('/api/hub/rules', {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  broadcastPublicMessage: (content: string, pin?: boolean) =>
+    request<PublicMessage>('/api/hub/broadcast', {
+      method: 'POST',
+      body: JSON.stringify({ content, pin }),
+    }),
+  getDirectChannel: async (channelId: string): Promise<DirectMessage[]> => {
+    const res = await request<DirectMessage[] | { messages?: DirectMessage[] }>(
+      `/api/hub/direct/${encodeURIComponent(channelId)}`,
+    );
+    if (Array.isArray(res)) return res;
+    return res.messages ?? [];
+  },
+
+  getGitDiff: () => request<GitDiffResponse>('/api/git/diff'),
+  createGitSnapshot: () =>
+    request<{ ok?: boolean; message?: string; snapshot?: string; lastSnapshot?: string }>(
+      '/api/git/snapshot',
+      { method: 'POST' },
+    ),
+
+  getPipelines: () => request<PipelineTemplate[]>('/api/pipelines'),
+  createPipeline: (template: Omit<PipelineTemplate, 'builtin'>) =>
+    request<PipelineTemplate>('/api/pipelines', {
+      method: 'POST',
+      body: JSON.stringify(template),
+    }),
+
+  getRuns: () => request<RunRecord[]>('/api/runs'),
+  getRun: (runId: string) => request<RunRecord>(`/api/runs/${encodeURIComponent(runId)}`),
+  getRunEvents: (runId: string, before?: number) => request<RunEventPage>(
+    `/api/runs/${encodeURIComponent(runId)}/events?limit=${before === undefined ? 160 : 100}${before === undefined ? '' : `&before=${before}`}`,
+  ),
+  createRun: (payload: CreateRunRequest) =>
+    request<RunRecord>('/api/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resumeRun: (runId: string, payload: ResumeRunRequest) =>
+    request<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pauseRun: (runId: string) =>
+    request<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/pause`, {
+      method: 'POST',
+    }),
+  cancelRun: (runId: string) =>
+    request<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+    }),
+};

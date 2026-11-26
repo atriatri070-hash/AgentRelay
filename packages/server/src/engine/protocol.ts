@@ -1,0 +1,137 @@
+import type { AgentId } from '@agent-relay/shared';
+
+export interface ParsedProtocol {
+  done: boolean;
+  lgtm: boolean;
+  changesRequested: boolean;
+  intent?: string;
+  didWhat?: string;
+  handoff?: {
+    targetAgentId: AgentId;
+    reason: string;
+  };
+  needHuman?: string;
+  publicNotes: string[];
+  rawMatches: string[];
+}
+
+export interface FluffDetectionResult {
+  isFluff: boolean;
+  matchedPhrases: string[];
+  hasActionableDetails: boolean;
+}
+
+const INTENT_RE = /\[INTENT\s*[:：]\s*([^\]]+)\]/gi;
+const DID_RE = /\[DID\s*[:：]\s*([^\]]+)\]/gi;
+const HANDOFF_RE = /\[HANDOFF\s+@([a-zA-Z0-9_-]+)(?:\s*[:：]\s*([^\]]+))?\]/i;
+const NEED_HUMAN_RE = /\[NEED_HUMAN(?:\s*[:：]\s*([^\]]+))?\]/i;
+const PUBLIC_NOTE_RE = /\[PUBLIC_NOTE\s*[:：]\s*([^\]]+)\]/gi;
+
+export function parseProtocolTags(output: string): ParsedProtocol {
+  const rawMatches: string[] = [];
+
+  const done = /\[DONE\]/i.test(output);
+  if (done) rawMatches.push('[DONE]');
+
+  const lgtm = /\[LGTM\]/i.test(output);
+  if (lgtm) rawMatches.push('[LGTM]');
+
+  const changesRequested = /\[CHANGES_REQUESTED\]/i.test(output);
+  if (changesRequested) rawMatches.push('[CHANGES_REQUESTED]');
+
+  const intents: string[] = [];
+  for (const match of output.matchAll(INTENT_RE)) {
+    rawMatches.push(match[0]);
+    const val = match[1]?.trim();
+    if (val) intents.push(val);
+  }
+  const intent = intents.length > 0 ? intents.join('；') : undefined;
+
+  const didItems: string[] = [];
+  for (const match of output.matchAll(DID_RE)) {
+    rawMatches.push(match[0]);
+    const val = match[1]?.trim();
+    if (val) didItems.push(val);
+  }
+  const didWhat = didItems.length > 0 ? didItems.join('；') : undefined;
+
+  let handoff: ParsedProtocol['handoff'];
+  const handoffMatch = output.match(HANDOFF_RE);
+  if (handoffMatch) {
+    rawMatches.push(handoffMatch[0]);
+    handoff = {
+      targetAgentId: handoffMatch[1].trim(),
+      reason: (handoffMatch[2] ?? '交由下一位专家继续处理').trim(),
+    };
+  }
+
+  let needHuman: string | undefined;
+  const needHumanMatch = output.match(NEED_HUMAN_RE);
+  if (needHumanMatch) {
+    rawMatches.push(needHumanMatch[0]);
+    needHuman = (needHumanMatch[1] ?? '需要人工确认后继续执行').trim();
+  }
+
+  const publicNotes: string[] = [];
+  for (const match of output.matchAll(PUBLIC_NOTE_RE)) {
+    rawMatches.push(match[0]);
+    const note = match[1]?.trim();
+    if (note) {
+      publicNotes.push(note);
+    }
+  }
+
+  return {
+    done,
+    lgtm,
+    changesRequested,
+    intent,
+    didWhat,
+    handoff,
+    needHuman,
+    publicNotes,
+    rawMatches,
+  };
+}
+
+/** Decisions belong in the final reply, after prose and any code examples. */
+export function parseTurnOutcome(output: string): ParsedProtocol {
+  const trailingTags = output.match(
+    /(?:\[(?:DONE|LGTM|CHANGES_REQUESTED|HANDOFF\s+@[^\[\]\r\n]+|NEED_HUMAN(?:\s*[:：][^\[\]\r\n]+)?|(?:INTENT|DID|PUBLIC_NOTE)\s*[:：][^\[\]\r\n]+)\]\s*)+$/i,
+  );
+  return parseProtocolTags(trailingTags?.[0] ?? '');
+}
+
+const GENERIC_FLUFF_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: '泛泛安全提示', regex: /请注意(?:潜在)?安全风险|确保(?:系统)?安全|注意数据安全/ },
+  { label: '最佳实践空话', regex: /建议遵循(?:安全)?最佳实践|best practices/i },
+  { label: '免责评估套话', regex: /具体请结合(?:实际)?业务场景评估|请自行评估风险|无法保证绝对安全/ },
+  { label: '空洞输入校验', regex: /建议加强输入校验|注意权限控制|ensure proper input validation/i },
+  { label: 'AI 推脱免责', regex: /出于安全考虑|as an ai|cannot provide specific/i },
+];
+
+const ACTIONABLE_EVIDENCE_PATTERNS: RegExp[] = [
+  /```(?:diff|ts|tsx|js|jsx|json|bash|sh|sql)/i,
+  /(?:^|\s)[+-]{1,3}\s+\S+/m, // unified diff lines
+  /\b[\w./\\-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|py|go|rs)\b/,
+  /(?:第\s*\d+\s*行|line\s+\d+|L\d+)/i,
+  /`[a-zA-Z_][a-zA-Z0-9_]*\([^)]*\)`/,
+];
+
+export function detectGenericSafetyFluff(text: string): FluffDetectionResult {
+  const matchedPhrases: string[] = [];
+  for (const item of GENERIC_FLUFF_PATTERNS) {
+    if (item.regex.test(text)) {
+      matchedPhrases.push(item.label);
+    }
+  }
+
+  const hasActionableDetails = ACTIONABLE_EVIDENCE_PATTERNS.some((re) => re.test(text));
+  const isFluff = matchedPhrases.length > 0 && !hasActionableDetails;
+
+  return {
+    isFluff,
+    matchedPhrases,
+    hasActionableDetails,
+  };
+}

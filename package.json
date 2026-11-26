@@ -1,0 +1,26 @@
+{
+  "name": "agent-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-AI Agent Relay & Visual Control Tower for Antigravity, Claude Code, Codex, and DeepSeek Harness",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:shared": "npm -w @agent-relay/shared run build",
+    "build:server": "npm -w @agent-relay/server run build",
+    "build:mcp": "npm -w @agent-relay/mcp run build",
+    "build:web": "npm -w @agent-relay/web run build",
+    "build": "npm run build:shared && npm run build:server && npm run build:mcp && npm run build:web",
+    "predev:server": "npm run build:shared",
+    "dev:server": "npm -w @agent-relay/server run dev",
+    "predev:web": "npm run build:shared",
+    "dev:web": "npm -w @agent-relay/web run dev",
+    "start": "npm -w @agent-relay/server run start",
+    "pretest": "npm run build:shared",
+    "test": "npm -w @agent-relay/server run test && npm -w @agent-relay/mcp run test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

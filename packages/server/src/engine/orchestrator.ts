@@ -1,0 +1,1439 @@
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import type {
+  AgentConfig,
+  AgentEvent,
+  AgentId,
+  CreateRunRequest,
+  DirectMessage,
+  HandoffTask,
+  HubOverview,
+  PipelineStepDef,
+  PublicMessage,
+  RelayNotification,
+  ResumeRunRequest,
+  RunRecord,
+  StepExecution,
+} from '@agent-relay/shared';
+import { isModelId, supportsModelSelection } from '@agent-relay/shared';
+import type { AdapterRegistry } from '../adapters/registry.js';
+import { killProcessTree } from '../adapters/base.js';
+import type { ConfigStore } from '../config/store.js';
+import type { GitManager } from '../hub/gitManager.js';
+import type { HubManager } from '../hub/hubManager.js';
+import {
+  CircuitBreaker,
+  CooldownManager,
+  GuardrailError,
+  WorkspaceLockManager,
+} from './guardrails.js';
+import { detectGenericSafetyFluff, parseProtocolTags, parseTurnOutcome } from './protocol.js';
+
+export interface OrchestratorCallbacks {
+  onRunUpdated?: (run: RunRecord) => void;
+  onAgentEvent?: (event: AgentEvent) => void;
+  onPublicMessage?: (msg: PublicMessage) => void;
+  onDirectMessage?: (msg: DirectMessage) => void;
+  onIndexUpdated?: (overview: HubOverview) => void;
+  onNotification?: (note: RelayNotification) => void;
+}
+
+interface ActiveRunControl {
+  abortController: AbortController;
+  pauseRequested: boolean;
+  cancelRequested: boolean;
+  circuitBreaker: CircuitBreaker;
+  stepDefs: Map<string, PipelineStepDef>;
+  runningPromise?: Promise<void>;
+}
+
+export class Orchestrator {
+  private readonly store: ConfigStore;
+  private readonly hubManager: HubManager;
+  private readonly gitManager: GitManager;
+  private readonly registry: AdapterRegistry;
+  private readonly callbacks: OrchestratorCallbacks;
+  private readonly simCooldownMs?: number;
+
+  private readonly workspaceLock = new WorkspaceLockManager();
+  private readonly cooldowns = new CooldownManager();
+  private readonly activeControls = new Map<string, ActiveRunControl>();
+
+  constructor(deps: {
+    store: ConfigStore;
+    hubManager: HubManager;
+    gitManager: GitManager;
+    registry: AdapterRegistry;
+    callbacks?: OrchestratorCallbacks;
+    simCooldownMs?: number;
+  }) {
+    this.store = deps.store;
+    this.hubManager = deps.hubManager;
+    this.gitManager = deps.gitManager;
+    this.registry = deps.registry;
+    this.callbacks = deps.callbacks ?? {};
+    this.simCooldownMs = deps.simCooldownMs;
+  }
+
+  private createStepExecution(
+    def: PipelineStepDef,
+    overrides?: { agentId?: AgentId; roleId?: string; partnerRoleId?: string; model?: string; partnerModel?: string },
+  ): StepExecution {
+    const effectiveAgentId = overrides?.agentId || def.agentId;
+    const agentCfg = this.store.getAgent(effectiveAgentId);
+    const effectiveRoleId = overrides?.roleId || def.defaultRoleId || agentCfg?.defaultRoleId;
+    const rolePreset = effectiveRoleId ? this.store.getRole(effectiveRoleId) : undefined;
+
+    const partnerCfg = def.partnerAgentId ? this.store.getAgent(def.partnerAgentId) : undefined;
+    const effectivePartnerRoleId =
+      overrides?.partnerRoleId || def.partnerRoleId || partnerCfg?.defaultRoleId;
+    const partnerRolePreset = effectivePartnerRoleId
+      ? this.store.getRole(effectivePartnerRoleId)
+      : undefined;
+
+    return {
+      id: `step_${crypto.randomUUID().slice(0, 8)}`,
+      stepDefId: def.id,
+      name: def.name,
+      kind: def.kind,
+      agentId: effectiveAgentId,
+      partnerAgentId: def.partnerAgentId,
+      roleId: rolePreset?.id,
+      roleName: rolePreset?.name,
+      roleIcon: rolePreset?.icon,
+      partnerRoleId: partnerRolePreset?.id,
+      partnerRoleName: partnerRolePreset?.name,
+      requestedModel: overrides?.model || (effectiveAgentId === def.agentId ? def.defaultModel : undefined),
+      partnerModel: overrides?.partnerModel || def.partnerModel,
+      status: 'pending',
+      round: 0,
+      maxRounds: def.maxRounds ?? (def.kind === 'handoff' ? 1 : 3),
+    };
+  }
+
+  public async startRun(req: CreateRunRequest): Promise<RunRecord> {
+    const prompt = req.prompt?.trim();
+    if (!prompt) {
+      throw new Error('任务指令 prompt 不能为空');
+    }
+
+    if (
+      req.codexModel !== undefined &&
+      !isModelId(req.codexModel)
+    ) {
+      throw new Error('Codex 模型 ID 格式无效');
+    }
+    if (req.modelFallbackPolicy !== undefined &&
+        req.modelFallbackPolicy !== 'strict' && req.modelFallbackPolicy !== 'fallback_same_agent') {
+      throw new Error('模型匹配策略无效');
+    }
+
+    const workspacePath = req.workspacePath?.trim()
+      ? req.workspacePath.trim()
+      : this.store.getWorkspaceState().currentPath;
+
+    this.hubManager.initHub(workspacePath);
+
+    const stepDefs = new Map<string, PipelineStepDef>();
+    let steps: StepExecution[] = [];
+    let pipelineName = '动态自由交棒 (Dynamic)';
+    let pipelineId = req.pipelineId;
+    let entryAgentId = req.entryAgentId;
+
+    if (req.mode === 'pipeline') {
+      const targetPipelineId = req.pipelineId || 'std-dev';
+      const template = this.store.getPipeline(targetPipelineId);
+      if (!template) {
+        throw new Error(`未找到流水线模板 "${targetPipelineId}"`);
+      }
+      pipelineId = template.id;
+      pipelineName = template.name;
+      for (const def of template.steps) {
+        stepDefs.set(def.id, def);
+      }
+      steps = template.steps.map((def) => {
+        const overrideAgentId = req.stepAgentOverrides?.[def.id]?.trim();
+        const effectiveAgentId = overrideAgentId || def.agentId;
+        if (!this.store.getAgent(effectiveAgentId)) {
+          throw new Error(`步骤 "${def.name}" 指定的 Agent "${effectiveAgentId}" 不存在`);
+        }
+        const overrideRoleId = req.stepRoleOverrides?.[def.id]?.trim();
+        if (overrideRoleId && !this.store.getRole(overrideRoleId)) {
+          throw new Error(`步骤 "${def.name}" 指定的角色帽子 "${overrideRoleId}" 不存在`);
+        }
+        return this.createStepExecution(def, {
+          agentId: effectiveAgentId,
+          roleId: overrideRoleId || undefined,
+          model: this.checkModelOverride(req.stepModelOverrides?.[def.id], effectiveAgentId),
+          partnerModel: this.checkModelOverride(req.partnerModelOverrides?.[def.id], def.partnerAgentId ?? 'codex'),
+        });
+      });
+    } else {
+      const entry = req.entryAgentId || 'antigravity';
+      if (!this.store.getAgent(entry)) {
+        throw new Error(`未找到入口 Agent "${entry}"`);
+      }
+      const overrideRoleId = (req.entryRoleId || req.stepRoleOverrides?.['dynamic-entry'])?.trim();
+      if (overrideRoleId && !this.store.getRole(overrideRoleId)) {
+        throw new Error(`指定的入口角色帽子 "${overrideRoleId}" 不存在`);
+      }
+      entryAgentId = entry;
+      const initialDef: PipelineStepDef = {
+        id: 'dynamic-entry',
+        name: `动态起点 (${entry})`,
+        kind: 'handoff',
+        agentId: entry,
+        defaultRoleId: overrideRoleId || undefined,
+        instruction: prompt,
+        maxRounds: 1,
+      };
+      stepDefs.set(initialDef.id, initialDef);
+      steps = [this.createStepExecution(initialDef, {
+        roleId: overrideRoleId || undefined, model: this.checkModelOverride(req.entryModel, entry),
+      })];
+    }
+
+    const now = new Date().toISOString();
+    const maxHops = req.maxHops && req.maxHops > 0 ? req.maxHops : 10;
+    const run: RunRecord = {
+      id: `run_${crypto.randomUUID().slice(0, 8)}`,
+      workspacePath,
+      mode: req.mode,
+      pipelineId,
+      pipelineName,
+      entryAgentId,
+      codexModel: req.codexModel,
+      modelFallbackPolicy: req.modelFallbackPolicy ?? 'strict',
+      prompt,
+      simulationMode: req.simulationMode ?? false,
+      autoApprove: req.autoApprove ?? true,
+      status: 'running',
+      currentStepIndex: 0,
+      maxHops,
+      hopsUsed: 0,
+      steps,
+      events: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.store.saveRun(run);
+
+    const control: ActiveRunControl = {
+      abortController: new AbortController(),
+      pauseRequested: false,
+      cancelRequested: false,
+      circuitBreaker: new CircuitBreaker({ maxHops, maxTurns: maxHops * 3 }),
+      stepDefs,
+    };
+    this.activeControls.set(run.id, control);
+
+    const startMsg = this.hubManager.appendPublicMessage(workspacePath, {
+      authorId: 'system',
+      authorName: 'AgentRelay 引擎',
+      kind: 'broadcast',
+      content: `启动任务 [${run.pipelineName}] (${run.simulationMode ? '演练模式' : '真实模式'}): ${prompt.slice(0, 100)}`,
+      runId: run.id,
+    });
+    this.callbacks.onPublicMessage?.(startMsg);
+    this.emitIndexUpdated(workspacePath);
+    this.callbacks.onRunUpdated?.(structuredClone(run));
+
+    this.launchExecution(run.id, control);
+
+    return structuredClone(run);
+  }
+
+  public async pauseRun(runId: string): Promise<RunRecord> {
+    return this.stopRun(runId, false);
+  }
+
+  public async cancelRun(runId: string): Promise<RunRecord> {
+    return this.stopRun(runId, true);
+  }
+
+  private async stopRun(runId: string, cancel: boolean): Promise<RunRecord> {
+    let run = this.store.getRun(runId);
+    if (!run) {
+      throw new Error(`未找到运行记录 "${runId}"`);
+    }
+    const control = this.activeControls.get(runId);
+    if (run.status === 'completed' || run.status === 'cancelled' || run.status === 'failed') {
+      return run;
+    }
+    if (!cancel && (run.status === 'paused' || run.status === 'cancelling')) return run;
+
+    const stoppingStatus = cancel ? 'cancelling' : 'pausing';
+    if (run.status !== stoppingStatus) {
+      run.status = stoppingStatus;
+      run.updatedAt = new Date().toISOString();
+      this.saveAndBroadcastRun(run);
+      if (control) {
+        control.pauseRequested = !cancel;
+        control.cancelRequested = cancel;
+        control.abortController.abort();
+      }
+    }
+    if (!control && run.steps[run.currentStepIndex]?.standbyTaskId) {
+      const task = this.activeStandbyTask(run);
+      if (task) await this.registry.standby.waitForResult(task, () => undefined, AbortSignal.abort());
+    }
+    await control?.runningPromise;
+    run = this.store.getRun(runId) ?? run;
+    if (run.status !== stoppingStatus) return run;
+
+    run.status = cancel ? 'cancelled' : 'paused';
+    run.humanPrompt = cancel ? undefined : '任务已由用户手动暂停';
+    run.updatedAt = new Date().toISOString();
+    const activeStep = run.steps[run.currentStepIndex];
+    if (cancel && activeStep && (activeStep.status === 'running' || activeStep.status === 'waiting_human')) {
+      activeStep.status = 'failed';
+      activeStep.error = '任务已被用户紧急停止';
+      activeStep.finishedAt = run.updatedAt;
+    }
+    this.saveAndBroadcastRun(run);
+    if (cancel) {
+      this.activeControls.delete(runId);
+      this.emitNotification(run.id, 'warning', '任务已停止', `运行 ${run.id} 已被用户手动终止。`);
+    }
+    return run;
+  }
+
+  public async resumeRun(runId: string, req: ResumeRunRequest): Promise<RunRecord> {
+    let run = this.store.getRun(runId);
+    if (!run) {
+      throw new Error(`未找到运行记录 "${runId}"`);
+    }
+    if (run.status !== 'waiting_human' && run.status !== 'paused') {
+      throw new Error(`当前状态 "${run.status}" 不可恢复`);
+    }
+    const desktopTask = this.activeStandbyTask(run);
+    const replaceAttempt = req.action !== 'approve' || Boolean(req.feedback || req.nextAgentId);
+    if (desktopTask?.status === 'claimed' && (replaceAttempt || run.steps[run.currentStepIndex]?.kind === 'negotiate')) {
+      throw new Error('桌面正在处理当前任务，请先在桌面端停止，并提交结果或失败状态。');
+    }
+    if (desktopTask?.status === 'pending' && (replaceAttempt || run.steps[run.currentStepIndex]?.kind === 'negotiate')) {
+      this.hubManager.cancelPendingHandoff(run.workspacePath, desktopTask.id);
+      this.registry.standby.notify(run.workspacePath);
+    }
+    await this.activeControls.get(runId)?.runningPromise;
+    run = this.store.getRun(runId) ?? run;
+    if (run.status !== 'waiting_human' && run.status !== 'paused') {
+      throw new Error(`当前状态 "${run.status}" 不可恢复`);
+    }
+
+    if (req.action === 'reject') {
+      run.status = 'cancelled';
+      run.humanPrompt = undefined;
+      run.updatedAt = new Date().toISOString();
+      const curStep = run.steps[run.currentStepIndex];
+      if (curStep) {
+        curStep.status = 'rejected';
+        curStep.error = req.feedback || '人工拒绝继续执行';
+        curStep.finishedAt = run.updatedAt;
+      }
+      this.store.saveRun(run);
+      const msg = this.hubManager.appendPublicMessage(run.workspacePath, {
+        authorId: 'human',
+        authorName: '人类指挥官',
+        kind: 'decision',
+        content: `已拒绝并终止任务: ${req.feedback || '无附加说明'}`,
+        runId: run.id,
+      });
+      this.callbacks.onPublicMessage?.(msg);
+      this.callbacks.onRunUpdated?.(structuredClone(run));
+      this.activeControls.delete(runId);
+      return run;
+    }
+
+    const feedback = req.feedback?.trim();
+    if (feedback) {
+      const msg = this.hubManager.appendPublicMessage(run.workspacePath, {
+        authorId: 'human',
+        authorName: '人类指挥官',
+        kind: 'decision',
+        content: `人工介入指令 (${req.action}): ${feedback}`,
+        runId: run.id,
+      });
+      this.callbacks.onPublicMessage?.(msg);
+      this.emitIndexUpdated(run.workspacePath);
+    }
+
+    const curStep = run.steps[run.currentStepIndex];
+    if (curStep) {
+      if (replaceAttempt || curStep.kind === 'negotiate' || desktopTask?.status === 'failed') {
+        curStep.standbyTaskId = undefined;
+        curStep.standbyRound = undefined;
+      } else if (desktopTask && curStep.standbyRound !== undefined && run.status === 'paused') {
+        curStep.round = Math.max(curStep.standbyRound - 1, 0);
+      }
+      if (feedback) {
+        curStep.handoffNote = feedback;
+      }
+      if (req.nextAgentId) {
+        if (req.nextAgentId !== curStep.agentId) {
+          curStep.requestedModel = undefined;
+          curStep.actualModel = undefined;
+        }
+        curStep.agentId = req.nextAgentId;
+      }
+      // If step was waiting_human due to [NEED_HUMAN] or gate failure, mark it ready to re-run or advance
+      if (curStep.status === 'waiting_human') {
+        if (req.action === 'approve' && !feedback && !req.nextAgentId) {
+          // Approve current step completion and move to next step
+          curStep.status = 'completed';
+          curStep.finishedAt = new Date().toISOString();
+          if (run.currentStepIndex < run.steps.length - 1) {
+            run.currentStepIndex += 1;
+          } else {
+            run.status = 'completed';
+            run.humanPrompt = undefined;
+            run.updatedAt = new Date().toISOString();
+            this.store.saveRun(run);
+            this.callbacks.onRunUpdated?.(structuredClone(run));
+            this.activeControls.delete(runId);
+            this.emitNotification(run.id, 'success', '任务全部完成', `运行 ${run.id} 经人工审批后完成。`);
+            return run;
+          }
+        } else {
+          curStep.status = 'pending';
+          if (run.mode === 'dynamic') run.steps.length = run.currentStepIndex + 1;
+        }
+      } else if (curStep.status === 'running') {
+        curStep.status = 'pending';
+      }
+    }
+
+    run.status = 'running';
+    run.humanPrompt = undefined;
+    run.updatedAt = new Date().toISOString();
+    this.store.saveRun(run);
+
+    let control = this.activeControls.get(runId);
+    if (!control) {
+      const stepDefs = new Map<string, PipelineStepDef>();
+      const template = run.pipelineId ? this.store.getPipeline(run.pipelineId) : undefined;
+      if (template) {
+        for (const def of template.steps) stepDefs.set(def.id, def);
+      }
+      control = {
+        abortController: new AbortController(),
+        pauseRequested: false,
+        cancelRequested: false,
+        circuitBreaker: new CircuitBreaker({ maxHops: run.maxHops, maxTurns: run.maxHops * 3 }),
+        stepDefs,
+      };
+      this.activeControls.set(runId, control);
+    } else {
+      control.abortController = new AbortController();
+      control.pauseRequested = false;
+      control.cancelRequested = false;
+    }
+
+    this.callbacks.onRunUpdated?.(structuredClone(run));
+    this.launchExecution(runId, control);
+
+    return run;
+  }
+
+  public async waitForRunCompletion(runId: string): Promise<RunRecord | undefined> {
+    const control = this.activeControls.get(runId);
+    if (control?.runningPromise) {
+      await control.runningPromise;
+    }
+    return this.store.getRun(runId);
+  }
+
+  public async close(): Promise<void> {
+    const controls = [...this.activeControls];
+    for (const [runId, control] of controls) {
+      const run = this.store.getRun(runId);
+      if (!run || !['running', 'waiting_worker', 'pausing', 'cancelling'].includes(run.status)) continue;
+      const task = this.activeStandbyTask(run);
+      run.status = 'paused';
+      run.humanPrompt = '控制塔已停止执行。启动后可在这里恢复任务。';
+      run.updatedAt = new Date().toISOString();
+      this.saveAndBroadcastRun(run);
+      if (task?.status !== 'pending' && task?.status !== 'claimed') control.abortController.abort();
+    }
+    this.registry.standby.close();
+    await Promise.allSettled(controls.map(([, control]) => control.runningPromise));
+  }
+
+  private launchExecution(runId: string, control: ActiveRunControl): void {
+    control.runningPromise = this.executeRunLoop(runId)
+      .catch((err) => this.failRunUnexpectedly(runId, err))
+      .finally(() => {
+        const status = this.store.getRun(runId)?.status;
+        if (status === 'completed' || status === 'failed') this.activeControls.delete(runId);
+      });
+  }
+
+  private failRunUnexpectedly(runId: string, err: unknown): void {
+    const run = this.store.getRun(runId);
+    if (!run || (run.status !== 'running' && run.status !== 'waiting_worker')) return;
+    const message = err instanceof Error ? err.message : String(err);
+    run.status = 'failed';
+    run.humanPrompt = message;
+    run.updatedAt = new Date().toISOString();
+    const curStep = run.steps[run.currentStepIndex];
+    if (curStep && curStep.status === 'running') {
+      curStep.status = 'failed';
+      curStep.error = message;
+      curStep.finishedAt = run.updatedAt;
+    }
+    this.store.saveRun(run);
+    this.callbacks.onRunUpdated?.(structuredClone(run));
+    this.emitNotification(runId, 'error', '任务执行异常', message);
+  }
+
+  private async executeRunLoop(runId: string): Promise<void> {
+    const control = this.activeControls.get(runId);
+    if (!control) return;
+
+    while (true) {
+      const run = this.store.getRun(runId);
+      if (!run) break;
+      if (control.cancelRequested || run.status === 'cancelled') break;
+      if (control.pauseRequested || run.status === 'paused') break;
+      if (run.status === 'waiting_human' || run.status === 'completed' || run.status === 'failed') {
+        break;
+      }
+
+      if (run.currentStepIndex >= run.steps.length) {
+        run.status = 'completed';
+        run.updatedAt = new Date().toISOString();
+        this.store.saveRun(run);
+        this.callbacks.onRunUpdated?.(structuredClone(run));
+        this.emitNotification(run.id, 'success', '流水线全部完成', `${run.pipelineName} 已全部执行完毕。`);
+        break;
+      }
+
+      const step = run.steps[run.currentStepIndex];
+      const stepDef = control.stepDefs.get(step.stepDefId);
+
+      try {
+        await this.workspaceLock.withLock(run.workspacePath, async () => {
+          if (run.mode === 'pipeline' && step.kind === 'negotiate') {
+            await this.executeNegotiateStep(run, step, stepDef, control);
+          } else if (run.mode === 'pipeline' && step.kind === 'review') {
+            await this.executeReviewStep(run, step, stepDef, control);
+          } else if (run.mode === 'dynamic') {
+            await this.executeDynamicStep(run, step, control);
+          } else {
+            await this.executeHandoffStep(run, step, stepDef, control);
+          }
+        }, control.abortController.signal);
+      } catch (err) {
+        if (err instanceof GuardrailError) {
+          if (err.code === 'ABORTED' && (control.pauseRequested || control.cancelRequested)) {
+            break;
+          }
+          const latest = this.store.getRun(runId);
+          if (latest) {
+            latest.status = 'failed';
+            latest.humanPrompt = err.message;
+            latest.updatedAt = new Date().toISOString();
+            const activeStep = latest.steps[latest.currentStepIndex];
+            if (activeStep) {
+              activeStep.status = 'failed';
+              activeStep.error = err.message;
+              activeStep.finishedAt = latest.updatedAt;
+            }
+            this.store.saveRun(latest);
+            this.callbacks.onRunUpdated?.(structuredClone(latest));
+            this.emitNotification(runId, 'error', '触发安全护栏熔断', err.message);
+          }
+          break;
+        }
+        throw err;
+      }
+    }
+  }
+
+  private async runAgentTurn(options: {
+    run: RunRecord;
+    step: StepExecution;
+    agent: AgentConfig;
+    instruction: string;
+    control: ActiveRunControl;
+    role: 'primary' | 'partner' | 'diplomat' | 'counterpart';
+    forceLgtmInSim?: boolean;
+  }): Promise<string> {
+    const { run, step, agent, instruction, control, role, forceLgtmInSim } = options;
+
+    if (!agent.enabled) {
+      throw new Error(`Agent "${agent.name}" (${agent.id}) 已被禁用`);
+    }
+
+    control.circuitBreaker.recordTurn();
+
+    const effectiveCooldown = run.simulationMode
+      ? this.simCooldownMs ?? Math.min(agent.cooldownMs, 80)
+      : agent.cooldownMs;
+
+    await this.cooldowns.waitIfNeeded(
+      agent.id,
+      effectiveCooldown,
+      control.abortController.signal,
+      (waitMs) => {
+        this.recordAgentEvent(run.id, {
+          runId: run.id,
+          stepId: step.id,
+          agentId: agent.id,
+          type: 'status',
+              content: `等待调用冷却 ${waitMs}ms…`,
+        });
+      },
+    );
+
+    const activeRoleId =
+      role === 'counterpart'
+        ? step.partnerRoleId || agent.defaultRoleId
+        : step.roleId || agent.defaultRoleId;
+    const activeRole = activeRoleId ? this.store.getRole(activeRoleId) : undefined;
+    const requestedModel = (role === 'counterpart' ? step.partnerModel : step.requestedModel) ||
+      (agent.driver === 'codex-cli' ? run.codexModel : undefined) ||
+      (supportsModelSelection(agent) ? agent.model : undefined);
+    if (requestedModel) this.checkModelOverride(requestedModel, agent.id);
+    if (role === 'counterpart') step.partnerModel = requestedModel;
+    else step.requestedModel = requestedModel;
+
+    let emittedIntentActivity = false;
+    let emittedDoneActivity = false;
+    let capturedIntent: string | undefined;
+    let capturedDidWhat: string | undefined;
+
+    const { prompt, lastDeliveredSeq } = await this.assemblePrompt(run, step, agent, instruction, role);
+    const signal = control.abortController.signal;
+    signal.throwIfAborted();
+    const result = await this.registry.execute(
+      {
+        runId: run.id,
+        stepId: step.id,
+        workspacePath: run.workspacePath,
+        prompt,
+        agent,
+        modelOverride: requestedModel,
+        modelFallbackPolicy: run.modelFallbackPolicy,
+        handoffTaskId: step.standbyRound === step.round ? step.standbyTaskId : undefined,
+        onHandoffChanged: (task) => {
+          step.standbyTaskId = task.id;
+          step.standbyRound = step.round;
+          const latest = this.store.getRun(run.id);
+          if (!latest || signal.aborted || !['running', 'waiting_worker'].includes(latest.status)) return;
+          latest.steps[latest.currentStepIndex] = structuredClone(step);
+          latest.status = task.status === 'pending' ? 'waiting_worker' : 'running';
+          latest.humanPrompt = task.status === 'pending'
+            ? `等待 ${agent.name}${requestedModel ? ` · ${requestedModel}` : ''} 待命端领取，可在 MCP 桥接中复制待命指令。`
+            : undefined;
+          latest.updatedAt = new Date().toISOString();
+          this.saveAndBroadcastRun(latest);
+        },
+        signal,
+        round: step.round,
+        kind: step.kind,
+        role,
+        roleId: activeRole?.id,
+        roleName: activeRole?.name,
+        roleIcon: activeRole?.icon,
+        partnerAgentId: step.partnerAgentId,
+        mode: run.mode,
+        userPrompt: run.prompt,
+        forceLgtmInSim,
+        onEvent: (ev) => {
+          // Strictly drop any upstream thinking / CoT events
+          if (signal.aborted || ev.type === 'thinking') {
+            return;
+          }
+          if (ev.type === 'activity') {
+            const phase = ev.meta?.phase;
+            if (phase === 'intent') {
+              emittedIntentActivity = true;
+              capturedIntent = ev.content;
+            } else if (phase === 'done') {
+              emittedDoneActivity = true;
+              capturedDidWhat = ev.content;
+            }
+          }
+          this.recordAgentEvent(run.id, ev);
+          if (ev.type === 'file_changed') {
+            this.emitIndexUpdated(run.workspacePath);
+          }
+        },
+      },
+      run.simulationMode,
+    );
+
+    this.cooldowns.markInvoked(agent.id);
+    signal.throwIfAborted();
+    if (result.error) throw new Error(result.error);
+    if (role === 'counterpart') step.partnerActualModel = result.actualModel;
+    else step.actualModel = result.actualModel;
+    const recorded = this.store.getRun(run.id);
+    const executedStep = recorded?.steps[recorded.currentStepIndex];
+    if (recorded && executedStep?.id === step.id) {
+      Object.assign(executedStep, {
+        requestedModel: step.requestedModel, actualModel: step.actualModel,
+        partnerModel: step.partnerModel, partnerActualModel: step.partnerActualModel,
+      });
+      this.saveAndBroadcastRun(recorded);
+    }
+    if (lastDeliveredSeq !== undefined) {
+      this.hubManager.markPublicRead(run.workspacePath, agent.id, lastDeliveredSeq);
+    }
+
+    const parsed = parseProtocolTags(result.output);
+    const finalIntent = parsed.intent || capturedIntent;
+    const finalDidWhat = parsed.didWhat || capturedDidWhat;
+
+    if (finalIntent) {
+      step.intent = finalIntent;
+      if (!emittedIntentActivity) {
+        this.recordAgentEvent(run.id, {
+          runId: run.id,
+          stepId: step.id,
+          agentId: agent.id,
+          type: 'activity',
+          content: finalIntent,
+          meta: {
+            phase: 'intent',
+            roleId: activeRole?.id,
+            roleName: activeRole?.name,
+            roleIcon: activeRole?.icon,
+          },
+        });
+      }
+    }
+
+    if (finalDidWhat) {
+      step.didWhat = finalDidWhat;
+      if (!emittedDoneActivity) {
+        this.recordAgentEvent(run.id, {
+          runId: run.id,
+          stepId: step.id,
+          agentId: agent.id,
+          type: 'activity',
+          content: finalDidWhat,
+          meta: {
+            phase: 'done',
+            roleId: activeRole?.id,
+            roleName: activeRole?.name,
+            roleIcon: activeRole?.icon,
+          },
+        });
+      }
+    }
+
+    if (finalIntent || finalDidWhat) {
+      const runToSync = this.store.getRun(run.id);
+      const storedStep = runToSync?.steps[runToSync.currentStepIndex];
+      if (runToSync && storedStep && storedStep.id === step.id) {
+        if (finalIntent) storedStep.intent = finalIntent;
+        if (finalDidWhat) storedStep.didWhat = finalDidWhat;
+        runToSync.updatedAt = new Date().toISOString();
+        this.saveAndBroadcastRun(runToSync);
+      }
+    }
+
+    if (finalDidWhat) {
+      const roleTag = activeRole ? ` · ${activeRole.icon} ${activeRole.name}` : '';
+      const briefMsg = this.hubManager.appendPublicMessage(run.workspacePath, {
+        authorId: agent.id,
+        authorName: agent.name,
+        kind: 'report',
+        content: `[行动简报${roleTag}] ${finalDidWhat}`,
+        runId: run.id,
+      });
+      this.callbacks.onPublicMessage?.(briefMsg);
+      this.emitIndexUpdated(run.workspacePath);
+    }
+
+    for (const note of parsed.publicNotes) {
+      const pubMsg = this.hubManager.appendPublicMessage(run.workspacePath, {
+        authorId: agent.id,
+        authorName: agent.name,
+        kind: 'report',
+        content: note,
+        runId: run.id,
+      });
+      this.callbacks.onPublicMessage?.(pubMsg);
+    }
+    if (parsed.publicNotes.length > 0) {
+      this.emitIndexUpdated(run.workspacePath);
+    }
+
+    this.recordAgentEvent(run.id, {
+      runId: run.id,
+      stepId: step.id,
+      agentId: agent.id,
+      type: 'done',
+      content: result.summary || `${agent.name} 完成本轮响应`,
+    });
+
+    return result.output;
+  }
+
+  private async executeHandoffStep(
+    run: RunRecord,
+    step: StepExecution,
+    stepDef: PipelineStepDef | undefined,
+    control: ActiveRunControl,
+  ): Promise<void> {
+    const agent = this.store.getAgent(step.agentId);
+    if (!agent) {
+      throw new Error(`步骤 "${step.name}" 指定的 Agent "${step.agentId}" 不存在`);
+    }
+
+    step.status = 'running';
+    step.round += 1;
+    step.startedAt = step.startedAt ?? new Date().toISOString();
+    run.updatedAt = new Date().toISOString();
+    this.saveAndBroadcastRun(run);
+
+    const output = await this.runAgentTurn({
+      run,
+      step,
+      agent,
+      instruction: stepDef?.instruction || run.prompt,
+      control,
+      role: 'primary',
+    });
+
+    if (control.pauseRequested || control.cancelRequested) return;
+
+    const latestRun = this.store.getRun(run.id) ?? run;
+    const latestStep = latestRun.steps[latestRun.currentStepIndex];
+    const parsed = parseTurnOutcome(output);
+
+    if (parsed.needHuman) {
+      this.pauseForHuman(latestRun, latestStep, parsed.needHuman);
+      return;
+    }
+    if (!parsed.done || parsed.changesRequested) {
+      this.pauseForHuman(latestRun, latestStep, '当前步骤需要明确的 [DONE] 才能自动交棒。');
+      return;
+    }
+
+    if (stepDef?.gateCommand) {
+      const gateResult = await this.runGateCommand(latestRun.workspacePath, stepDef.gateCommand, control.abortController.signal);
+      if (control.abortController.signal.aborted) return;
+      latestStep.gateOutput = gateResult.output;
+      if (!gateResult.ok) {
+        this.pauseForHuman(
+          latestRun,
+          latestStep,
+          `门禁命令 "${stepDef.gateCommand}" 执行失败，请人工检查:\n${gateResult.output.slice(0, 500)}`,
+        );
+        return;
+      }
+    }
+
+    latestStep.summary = output.slice(0, 240);
+
+    const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
+    if (nextStep) {
+      nextStep.handoffNote = this.buildHandoffSummary(latestStep, output);
+      latestRun.hopsUsed = control.circuitBreaker.recordHop();
+    }
+    this.completeStep(latestRun, latestStep);
+  }
+
+  private async executeReviewStep(
+    run: RunRecord,
+    step: StepExecution,
+    stepDef: PipelineStepDef | undefined,
+    control: ActiveRunControl,
+  ): Promise<void> {
+    const reviewer = this.store.getAgent(step.agentId);
+    if (!reviewer) {
+      throw new Error(`审查 Agent "${step.agentId}" 不存在`);
+    }
+
+    step.status = 'running';
+    step.round += 1;
+    step.startedAt = step.startedAt ?? new Date().toISOString();
+    const partnerId = step.partnerAgentId || 'claude';
+    step.channelId = `${step.agentId}__${partnerId}`;
+    run.updatedAt = new Date().toISOString();
+    this.saveAndBroadcastRun(run);
+
+    const output = await this.runAgentTurn({
+      run,
+      step,
+      agent: reviewer,
+      instruction: stepDef?.instruction || '请审查代码并输出 [LGTM] 或 [CHANGES_REQUESTED]。',
+      control,
+      role: 'primary',
+    });
+
+    if (control.pauseRequested || control.cancelRequested) return;
+
+    const latestRun = this.store.getRun(run.id) ?? run;
+    const latestStep = latestRun.steps[latestRun.currentStepIndex];
+    const parsed = parseTurnOutcome(output);
+
+    if (parsed.needHuman) {
+      this.pauseForHuman(latestRun, latestStep, parsed.needHuman);
+      return;
+    }
+
+    const dm = this.hubManager.appendDirectMessage(latestRun.workspacePath, {
+      channelId: step.channelId,
+      fromAgentId: reviewer.id,
+      toAgentId: partnerId,
+      roleTag: 'reviewer',
+      content: output,
+      round: latestStep.round,
+      runId: latestRun.id,
+    });
+    this.callbacks.onDirectMessage?.(dm);
+
+    if (parsed.changesRequested && !parsed.lgtm) {
+      latestStep.status = 'rejected';
+      latestStep.summary = `第 ${latestStep.round} 轮审查打回修改`;
+
+      const targetId = stepDef?.rejectTargetStepId;
+      const targetIndex = targetId
+        ? latestRun.steps.findIndex((s) => s.stepDefId === targetId)
+        : latestRun.currentStepIndex - 1;
+
+      if (latestStep.round < latestStep.maxRounds && targetIndex >= 0 && targetIndex < latestRun.currentStepIndex) {
+        // Bounce back to target step
+        for (let i = targetIndex; i < latestRun.currentStepIndex; i++) {
+          latestRun.steps[i].status = 'pending';
+          latestRun.steps[i].finishedAt = undefined;
+        }
+        latestRun.steps[targetIndex].handoffNote = `[审查打回 Round ${latestStep.round}] ${output}`;
+        latestRun.currentStepIndex = targetIndex;
+        latestRun.hopsUsed = control.circuitBreaker.recordHop();
+        latestRun.updatedAt = new Date().toISOString();
+        this.saveAndBroadcastRun(latestRun);
+        return;
+      }
+
+      this.pauseForHuman(
+        latestRun,
+        latestStep,
+        `审查打回已达上限 (${latestStep.round}/${latestStep.maxRounds})，请人工决策是否放行或介入修改。`,
+      );
+      return;
+    }
+    if (!parsed.lgtm || parsed.changesRequested) {
+      this.pauseForHuman(latestRun, latestStep, '审查需要明确的 [LGTM] 才能自动通过。');
+      return;
+    }
+
+    if (stepDef?.gateCommand) {
+      const gateResult = await this.runGateCommand(latestRun.workspacePath, stepDef.gateCommand, control.abortController.signal);
+      if (control.abortController.signal.aborted) return;
+      latestStep.gateOutput = gateResult.output;
+      if (!gateResult.ok) {
+        this.pauseForHuman(
+          latestRun,
+          latestStep,
+          `审查通过但门禁命令 "${stepDef.gateCommand}" 失败:\n${gateResult.output.slice(0, 500)}`,
+        );
+        return;
+      }
+    }
+
+    latestStep.summary = output.slice(0, 240);
+
+    const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
+    if (nextStep) {
+      nextStep.handoffNote = this.buildHandoffSummary(latestStep, output);
+      latestRun.hopsUsed = control.circuitBreaker.recordHop();
+    }
+    this.completeStep(latestRun, latestStep);
+  }
+
+  private async executeNegotiateStep(
+    run: RunRecord,
+    step: StepExecution,
+    stepDef: PipelineStepDef | undefined,
+    control: ActiveRunControl,
+  ): Promise<void> {
+    const diplomat = this.store.getAgent(step.agentId);
+    const partnerId = step.partnerAgentId || 'codex';
+    const partner = this.store.getAgent(partnerId);
+    if (!diplomat || !partner) {
+      throw new Error(`对线双方 Agent 不存在: ${step.agentId} / ${partnerId}`);
+    }
+
+    const channelId = `${diplomat.id}__${partner.id}`;
+    step.status = 'running';
+    step.channelId = channelId;
+    step.startedAt = step.startedAt ?? new Date().toISOString();
+    run.updatedAt = new Date().toISOString();
+    this.saveAndBroadcastRun(run);
+
+    let agreed = false;
+    let lastSummary = '';
+
+    for (let r = step.round + 1; r <= step.maxRounds; r++) {
+      if (control.pauseRequested || control.cancelRequested) return;
+
+      step.round = r;
+      this.saveAndBroadcastRun(this.syncStepIntoRun(run.id, step));
+
+      // 1. Diplomat opening / constraint reminder
+      const diplomatOutput = await this.runAgentTurn({
+        run,
+        step,
+        agent: diplomat,
+        instruction:
+          r === 1
+            ? `${stepDef?.instruction || run.prompt}\n请向 @${partner.id} 发起首轮技术对线，严禁接受泛泛安全空话，要求对方给出具体文件路径、行号或 Diff。`
+            : `请对线第 ${r} 轮继续审查 @${partner.id} 的回复，若已给出具体可执行代码且达成一致，写入 plan.md 并输出 [LGTM]。`,
+        control,
+        role: 'diplomat',
+      });
+
+      if (control.pauseRequested || control.cancelRequested) return;
+
+      const diplomatDm = this.hubManager.appendDirectMessage(run.workspacePath, {
+        channelId,
+        fromAgentId: diplomat.id,
+        toAgentId: partner.id,
+        roleTag: 'diplomat',
+        content: diplomatOutput,
+        round: r,
+        runId: run.id,
+      });
+      this.callbacks.onDirectMessage?.(diplomatDm);
+
+      const diplomatParsed = parseTurnOutcome(diplomatOutput);
+      if (diplomatParsed.needHuman) {
+        const latest = this.syncStepIntoRun(run.id, step);
+        this.pauseForHuman(latest, latest.steps[latest.currentStepIndex], diplomatParsed.needHuman);
+        return;
+      }
+
+      if (r >= 2 && diplomatParsed.lgtm && !diplomatParsed.changesRequested) {
+        agreed = true;
+        lastSummary = diplomatOutput;
+        break;
+      }
+
+      // 2. Counterpart response
+      const counterpartOutput = await this.runAgentTurn({
+        run,
+        step,
+        agent: partner,
+        instruction: `外交官 @${diplomat.id} 要求如下：\n${diplomatOutput}\n请给出具体到文件、行号与 diff 的可执行技术方案，严禁空泛安全套话；达成一致时在末尾输出 [LGTM]。`,
+        control,
+        role: 'counterpart',
+      });
+
+      if (control.pauseRequested || control.cancelRequested) return;
+
+      const fluffCheck = detectGenericSafetyFluff(counterpartOutput);
+      const counterpartParsed = parseTurnOutcome(counterpartOutput);
+
+      const counterpartDm = this.hubManager.appendDirectMessage(run.workspacePath, {
+        channelId,
+        fromAgentId: partner.id,
+        toAgentId: diplomat.id,
+        roleTag: 'counterpart',
+        content: counterpartOutput,
+        round: r,
+        runId: run.id,
+      });
+      this.callbacks.onDirectMessage?.(counterpartDm);
+
+      if (counterpartParsed.needHuman) {
+        const latest = this.syncStepIntoRun(run.id, step);
+        this.pauseForHuman(latest, latest.steps[latest.currentStepIndex], counterpartParsed.needHuman);
+        return;
+      }
+
+      // Auto-intercept generic safety fluff!
+      if (fluffCheck.isFluff) {
+        const interceptText = `[外交官自动拦截纠偏] 检测到空泛安全套话（${fluffCheck.matchedPhrases.join('、')}），已驳回！必须直接给出精确到文件路径、行号或 Unified Diff 的可执行改动，禁止免责声明。`;
+        const redirectDm = this.hubManager.appendDirectMessage(run.workspacePath, {
+          channelId,
+          fromAgentId: diplomat.id,
+          toAgentId: partner.id,
+          roleTag: 'diplomat',
+          content: interceptText,
+          round: r,
+          redirected: true,
+          runId: run.id,
+        });
+        this.callbacks.onDirectMessage?.(redirectDm);
+        step.handoffNote = interceptText;
+        continue;
+      }
+
+      if (counterpartParsed.lgtm && !counterpartParsed.changesRequested) {
+        // Final diplomat confirmation to persist plan.md artifact
+        step.round = r + 1;
+        const confirmOutput = await this.runAgentTurn({
+          run,
+          step,
+          agent: diplomat,
+          instruction: `对方已输出可执行方案并确认 [LGTM]：\n${counterpartOutput}\n请汇总定稿并写入 .agent-hub/public/plan.md，末尾输出 [LGTM]。`,
+          control,
+          role: 'diplomat',
+        });
+        if (control.abortController.signal.aborted) return;
+        const confirmation = parseTurnOutcome(confirmOutput);
+        const confirmDm = this.hubManager.appendDirectMessage(run.workspacePath, {
+          channelId,
+          fromAgentId: diplomat.id,
+          toAgentId: partner.id,
+          roleTag: 'diplomat',
+          content: confirmOutput,
+          round: r,
+          runId: run.id,
+        });
+        this.callbacks.onDirectMessage?.(confirmDm);
+        if (confirmation.needHuman) {
+          const latest = this.syncStepIntoRun(run.id, step);
+          this.pauseForHuman(latest, latest.steps[latest.currentStepIndex], confirmation.needHuman);
+          return;
+        }
+        agreed = confirmation.lgtm && !confirmation.changesRequested;
+        lastSummary = confirmOutput;
+        break;
+      }
+
+      step.handoffNote = counterpartOutput;
+    }
+
+    const latestRun = this.syncStepIntoRun(run.id, step);
+    const latestStep = latestRun.steps[latestRun.currentStepIndex];
+
+    if (!agreed) {
+      this.pauseForHuman(
+        latestRun,
+        latestStep,
+        '对线尚未取得明确的 [LGTM]，请确认结果或重新执行。',
+      );
+      return;
+    }
+
+    latestStep.summary = (lastSummary || '对线完成').slice(0, 240);
+
+    const nextStep = latestRun.steps[latestRun.currentStepIndex + 1];
+    if (nextStep) {
+      nextStep.handoffNote = this.buildHandoffSummary(latestStep, lastSummary);
+      latestRun.hopsUsed = control.circuitBreaker.recordHop();
+    }
+    this.completeStep(latestRun, latestStep);
+  }
+
+  private async executeDynamicStep(
+    run: RunRecord,
+    step: StepExecution,
+    control: ActiveRunControl,
+  ): Promise<void> {
+    const agent = this.store.getAgent(step.agentId);
+    if (!agent) {
+      throw new Error(`动态节点 Agent "${step.agentId}" 不存在`);
+    }
+
+    step.status = 'running';
+    step.round += 1;
+    step.startedAt = step.startedAt ?? new Date().toISOString();
+    run.updatedAt = new Date().toISOString();
+    this.saveAndBroadcastRun(run);
+
+    const output = await this.runAgentTurn({
+      run,
+      step,
+      agent,
+      instruction: step.handoffNote
+        ? `上一棒交接说明：\n${step.handoffNote}\n\n请继续完成用户目标，如需转交请输出 [HANDOFF @agentId: 原因]，全部完成请输出 [DONE]。`
+        : `${run.prompt}\n完成后请输出 [DONE] 或通过 [HANDOFF @agentId: 原因] 动态交棒给下一位 Agent。`,
+      control,
+      role: 'primary',
+    });
+
+    if (control.pauseRequested || control.cancelRequested) return;
+
+    const latestRun = this.store.getRun(run.id) ?? run;
+    const latestStep = latestRun.steps[latestRun.currentStepIndex];
+    const parsed = parseTurnOutcome(output);
+
+    if (parsed.needHuman) {
+      this.pauseForHuman(latestRun, latestStep, parsed.needHuman);
+      return;
+    }
+    if (parsed.done === Boolean(parsed.handoff) || parsed.changesRequested) {
+      this.pauseForHuman(latestRun, latestStep, '动态接力需要明确的 [DONE] 或 [HANDOFF @agent: 原因]，请只提供一个结果。');
+      return;
+    }
+
+    latestStep.summary = output.slice(0, 240);
+
+    if (parsed.handoff) {
+      const targetId = parsed.handoff.targetAgentId;
+      const targetAgent = this.store.getAgent(targetId);
+      if (!targetAgent) {
+        this.pauseForHuman(
+          latestRun,
+          latestStep,
+          `动态交棒目标 Agent "@${targetId}" 未注册，请人工指定下一步 Agent。`,
+        );
+        return;
+      }
+
+      latestRun.hopsUsed = control.circuitBreaker.recordHop();
+      const targetRole = targetAgent.defaultRoleId
+        ? this.store.getRole(targetAgent.defaultRoleId)
+        : undefined;
+      const nextStep: StepExecution = {
+        id: `step_${crypto.randomUUID().slice(0, 8)}`,
+        stepDefId: `dynamic-hop-${latestRun.hopsUsed}`,
+        name: `动态接力 (${targetAgent.name})`,
+        kind: 'handoff',
+        agentId: targetId,
+        roleId: targetRole?.id,
+        roleName: targetRole?.name,
+        roleIcon: targetRole?.icon,
+        status: 'pending',
+        round: 0,
+        maxRounds: 1,
+        handoffNote: this.buildHandoffSummary(latestStep, parsed.handoff.reason),
+      };
+      latestRun.steps.push(nextStep);
+    }
+
+    this.completeStep(latestRun, latestStep);
+  }
+
+  private completeStep(run: RunRecord, step: StepExecution): void {
+    if (!run.autoApprove) {
+      this.pauseForHuman(run, step, '当前步骤已返回完成结果，请审批后继续。');
+      return;
+    }
+    step.status = 'completed';
+    step.finishedAt = new Date().toISOString();
+    run.currentStepIndex += 1;
+    run.updatedAt = step.finishedAt;
+    this.saveAndBroadcastRun(run);
+  }
+
+  private activeStandbyTask(run: RunRecord): HandoffTask | undefined {
+    const id = run.steps[run.currentStepIndex]?.standbyTaskId;
+    return id ? this.hubManager.getHandoff(run.workspacePath, id) : undefined;
+  }
+
+  private checkModelOverride(model: unknown, agentId: AgentId): string | undefined {
+    if (model === undefined) return undefined;
+    if (!isModelId(model)) throw new Error('模型 ID 格式无效');
+    const agent = this.store.getAgent(agentId);
+    if (!agent || !supportsModelSelection(agent)) {
+      throw new Error(`Agent ${agentId} 的驱动当前不支持指定模型，请配置 {{model}} 参数或使用桌面待命驱动。`);
+    }
+    return model;
+  }
+
+  private buildHandoffSummary(step: StepExecution, detailText: string): string {
+    const parts: string[] = [];
+    if (step.intent) {
+      parts.push(`【上一棒意图】${step.intent}`);
+    }
+    if (step.didWhat) {
+      parts.push(`【上一棒实际改动】${step.didWhat}`);
+    }
+    const trimmedDetail = detailText.trim();
+    if (trimmedDetail) {
+      parts.push(`【交接上下文】${trimmedDetail.slice(-500)}`);
+    }
+    return parts.join('\n');
+  }
+
+  private async assemblePrompt(
+    run: RunRecord,
+    step: StepExecution,
+    agent: AgentConfig,
+    stepInstruction: string,
+    turnRole: 'primary' | 'partner' | 'diplomat' | 'counterpart' = 'primary',
+  ): Promise<{ prompt: string; lastDeliveredSeq?: number }> {
+    const indexContent = this.hubManager.getIndexContent(run.workspacePath);
+    const rulesContent = this.hubManager.getRules(run.workspacePath);
+    const unreadMsgs = this.hubManager.getUnreadPublicDelta(run.workspacePath, agent.id);
+    const diffStat = await this.gitManager.getDiffStatSummary(run.workspacePath);
+
+    const activeRoleId =
+      turnRole === 'counterpart'
+        ? step.partnerRoleId || agent.defaultRoleId
+        : step.roleId || agent.defaultRoleId;
+    const rolePreset = activeRoleId ? this.store.getRole(activeRoleId) : undefined;
+
+    const prevCompletedStep =
+      run.currentStepIndex > 0 ? run.steps[run.currentStepIndex - 1] : undefined;
+    const prevDidWhatSection =
+      prevCompletedStep?.didWhat && !(step.handoffNote ?? '').includes(prevCompletedStep.didWhat)
+        ? `上一棒 (${prevCompletedStep.name}) 行动简报: ${prevCompletedStep.didWhat}`
+        : '';
+
+    const deltaSection =
+      unreadMsgs.length > 0
+        ? unreadMsgs
+            .map((m) => `- [#${m.seq} ${m.authorName}/${m.kind}] ${m.content}`)
+            .join('\n')
+        : '(无未读公共区新消息)';
+
+    const prompt = [
+      '=== 1. Agent 基础说明与当前所戴角色帽子 ===',
+      `当前执行成员: ${agent.name} (${agent.id})`,
+      agent.systemPrompt,
+      rolePreset
+        ? [
+            '',
+            `当前所戴角色帽子: ${rolePreset.icon} ${rolePreset.name} (${rolePreset.id})`,
+            `角色简介: ${rolePreset.summary}`,
+            rolePreset.prompt,
+          ].join('\n')
+        : '',
+      '',
+      '=== 2. 公共区代码规范与协作公约 (.agent-hub/public/rules.md) ===',
+      rulesContent.trim(),
+      '',
+      '=== 3. .agent-hub/INDEX.md 轻索引 (<=30行) ===',
+      indexContent.trim(),
+      '',
+      '=== 4. 公共区未读增量消息 (Delta) ===',
+      deltaSection,
+      '',
+      '=== 5. 当前任务与上一棒交接简报 ===',
+      `用户原始需求: ${run.prompt}`,
+      `当前步骤: ${step.name} (round=${step.round})`,
+      `步骤指令: ${stepInstruction}`,
+      prevDidWhatSection,
+      step.handoffNote ? `上一棒 Handoff 摘要:\n${step.handoffNote}` : '',
+      `最近 Git 状态:\n${diffStat}`,
+      '',
+      '=== 6. 透明行动简报与结构化协议要求 (严禁输出原始思维链) ===',
+      '请在公开回复中明确包含以下两项行动简报标签，方便人类指挥官审阅与下一棒无缝配合：',
+      '- [INTENT: 一句话说明你打算干什么]',
+      '- [DID: 简述你实际做了哪些改动、改了什么文件、遇到了什么取舍或注意点]',
+      '并在输出末尾附带结构化协议标记：[DONE] / [LGTM] / [CHANGES_REQUESTED] / [HANDOFF @agentId: reason] / [NEED_HUMAN: question]。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return { prompt, lastDeliveredSeq: unreadMsgs.at(-1)?.seq };
+  }
+
+  private async runGateCommand(
+    workspacePath: string,
+    command: string,
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; output: string }> {
+    signal.throwIfAborted();
+    return new Promise((resolve) => {
+      const child = spawn(command, {
+        cwd: workspacePath,
+        shell: true,
+        detached: process.platform !== 'win32',
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let output = '';
+      let timedOut = false;
+      let termination: Promise<void> | undefined;
+      const appendOutput = (chunk: string) => {
+        output = (output + chunk).slice(-64_000);
+      };
+      const stop = () => {
+        termination ??= killProcessTree(child.pid);
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, 60_000);
+      signal.addEventListener('abort', stop, { once: true });
+      child.stdout.setEncoding('utf8').on('data', appendOutput);
+      child.stderr.setEncoding('utf8').on('data', appendOutput);
+      child.on('error', (err) => appendOutput(err.message));
+      child.once('close', async (code) => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        await termination;
+        if (timedOut) appendOutput('\n门禁执行超时');
+        resolve({ ok: code === 0 && !timedOut && !signal.aborted, output: output.trim() });
+      });
+    });
+  }
+
+  private pauseForHuman(run: RunRecord, step: StepExecution, reason: string): void {
+    step.status = 'waiting_human';
+    run.status = 'waiting_human';
+    run.humanPrompt = reason;
+    run.updatedAt = new Date().toISOString();
+    this.saveAndBroadcastRun(run);
+
+    this.recordAgentEvent(run.id, {
+      runId: run.id,
+      stepId: step.id,
+      agentId: step.agentId,
+      type: 'need_human',
+      content: reason,
+    });
+
+    const alertMsg = this.hubManager.appendPublicMessage(run.workspacePath, {
+      authorId: 'system',
+      authorName: 'AgentRelay 护栏',
+      kind: 'alert',
+      content: `任务暂停等待人工决策: ${reason}`,
+      runId: run.id,
+    });
+    this.callbacks.onPublicMessage?.(alertMsg);
+    this.emitIndexUpdated(run.workspacePath);
+    this.emitNotification(run.id, 'warning', '需要人工介入', reason);
+  }
+
+  private syncStepIntoRun(runId: string, step: StepExecution): RunRecord {
+    const latest = this.store.getRun(runId);
+    if (!latest) {
+      throw new Error(`运行记录不存在: ${runId}`);
+    }
+    latest.steps[latest.currentStepIndex] = structuredClone(step);
+    latest.updatedAt = new Date().toISOString();
+    return latest;
+  }
+
+  private saveAndBroadcastRun(run: RunRecord): void {
+    this.store.saveRun(run);
+    this.callbacks.onRunUpdated?.(this.store.getRun(run.id) ?? structuredClone(run));
+  }
+
+  private recordAgentEvent(
+    runId: string,
+    partial: Omit<AgentEvent, 'id' | 'timestamp'>,
+  ): void {
+    const event: AgentEvent = {
+      ...partial,
+      id: `evt_${crypto.randomUUID().slice(0, 8)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.store.appendRunEvent(event);
+    this.callbacks.onAgentEvent?.(event);
+  }
+
+  private emitIndexUpdated(workspacePath: string): void {
+    if (this.callbacks.onIndexUpdated) {
+      this.callbacks.onIndexUpdated(this.hubManager.getOverview(workspacePath));
+    }
+  }
+
+  private emitNotification(
+    runId: string,
+    level: RelayNotification['level'],
+    title: string,
+    message: string,
+  ): void {
+    this.callbacks.onNotification?.({
+      id: `notif_${crypto.randomUUID().slice(0, 8)}`,
+      level,
+      title,
+      message,
+      runId,
+      timestamp: new Date().toISOString(),
+    });
+  }
+}

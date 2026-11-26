@@ -1,0 +1,15 @@
+{
+  "name": "@agent-relay/mcp",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Zero-dependency local MCP stdio bridge for AgentRelay (.agent-hub)",
+  "main": "./dist/index.js",
+  "bin": {
+    "agent-relay-mcp": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "test": "tsx --test src/**/*.test.ts"
+  }
+}

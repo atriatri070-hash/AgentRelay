@@ -1,0 +1,450 @@
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type {
+  AdapterDriverType,
+  AgentConfig,
+  AgentEvent,
+  AgentEventType,
+  AgentId,
+  HandoffTask,
+  ModelFallbackPolicy,
+  PipelineStepKind,
+} from '@agent-relay/shared';
+
+const execFileAsync = promisify(execFile);
+
+export interface AdapterRunContext {
+  runId: string;
+  stepId: string;
+  workspacePath: string;
+  prompt: string;
+  agent: AgentConfig;
+  modelOverride?: string;
+  modelFallbackPolicy?: ModelFallbackPolicy;
+  handoffTaskId?: string;
+  onHandoffChanged?: (task: HandoffTask) => void;
+  signal?: AbortSignal;
+  round?: number;
+  kind?: PipelineStepKind;
+  role?: 'primary' | 'partner' | 'diplomat' | 'counterpart';
+  roleId?: string;
+  roleName?: string;
+  roleIcon?: string;
+  partnerAgentId?: AgentId;
+  mode?: 'pipeline' | 'dynamic';
+  userPrompt?: string;
+  forceLgtmInSim?: boolean;
+  onEvent: (event: Omit<AgentEvent, 'id' | 'timestamp'>) => void;
+}
+
+export interface AdapterRunResult {
+  output: string;
+  summary?: string;
+  actualModel?: string;
+  error?: string;
+  exitCode?: number;
+}
+
+export interface AgentAdapter {
+  readonly driver: AdapterDriverType;
+  execute(ctx: AdapterRunContext): Promise<AdapterRunResult>;
+  testConnectivity?(agent: AgentConfig): Promise<{
+    ok: boolean;
+    message: string;
+    version?: string;
+    resolvedPath?: string;
+  }>;
+}
+
+export async function resolveCommandPath(command: string): Promise<string | undefined> {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+
+  if (path.isAbsolute(trimmed) || trimmed.includes('\\') || trimmed.includes('/')) {
+    return fs.existsSync(trimmed) ? trimmed : undefined;
+  }
+
+  const locator = process.platform === 'win32' ? 'where.exe' : 'which';
+  try {
+    const { stdout } = await execFileAsync(locator, [trimmed], {
+      timeout: 5000,
+      windowsHide: true,
+    });
+    const candidates = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (candidates.length === 0) return undefined;
+    // Prefer .exe over .cmd/.bat on Windows if both exist
+    const exeMatch = candidates.find((c) => c.toLowerCase().endsWith('.exe'));
+    return exeMatch ?? candidates[0];
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildCliArgs(
+  agent: AgentConfig,
+  prompt: string,
+  workspacePath: string,
+  model?: string,
+): { args: string[]; passPromptViaStdin: boolean } {
+  let template = Array.isArray(agent.argsTemplate) ? agent.argsTemplate : [];
+  const hasPlaceholder = template.some((arg) => arg.includes('{{model}}'));
+  if (hasPlaceholder && !model) throw new Error('参数模板要求模型，请设置默认模型或为此步骤选择模型');
+  if (model && !hasPlaceholder && (agent.driver === 'codex-cli' || agent.driver === 'claude-cli')) {
+    const separator = template.indexOf('--');
+    const limit = separator < 0 ? template.length : separator;
+    const options: string[] = [];
+    for (let i = 0; i < limit; i += 1) {
+      const arg = template[i];
+      const isCodex = agent.driver === 'codex-cli';
+      if (arg === '--model' || (isCodex && arg === '-m')) {
+        i += 1;
+      } else if (!arg.startsWith('--model=') && !(isCodex && arg.startsWith('-m'))) {
+        options.push(arg);
+      }
+    }
+    template = [...options, '--model', model, ...template.slice(limit)];
+  }
+  let usedPromptPlaceholder = false;
+
+  const args = template.map((item) => {
+    let replaced = item.replace(/\{\{workspace\}\}/g, () => workspacePath);
+    if (model) replaced = replaced.replaceAll('{{model}}', model);
+    if (replaced.includes('{{prompt}}')) {
+      usedPromptPlaceholder = true;
+      replaced = replaced.replace(/\{\{prompt\}\}/g, () => prompt);
+    }
+    return replaced;
+  });
+
+  return {
+    args,
+    passPromptViaStdin: !usedPromptPlaceholder,
+  };
+}
+
+export async function killProcessTree(pid: number | undefined): Promise<void> {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true })
+      .catch(() => undefined);
+  } else {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export interface CliSpawnOptions {
+  ctx: AdapterRunContext;
+  parseStdoutLine?: (line: string) => { type?: AgentEventType; text: string; isFinalChunk?: boolean } | null;
+}
+
+const THINKING_JSON_TYPES = new Set([
+  'thinking',
+  'reasoning',
+  'thought',
+  'redacted_thinking',
+  'thinking_delta',
+  'reasoning_delta',
+]);
+
+/**
+ * Drop upstream CoT / thinking / reasoning JSON blocks so raw internal reasoning
+ * is never emitted, stored, or forwarded across agents.
+ */
+export function parseSafeCliJsonOrTextLine(
+  line: string,
+): { type?: AgentEventType; text: string; isFinalChunk?: boolean } | null {
+  if (!line.startsWith('{')) {
+    return { type: 'message', text: line, isFinalChunk: true };
+  }
+  try {
+    const obj = JSON.parse(line) as Record<string, unknown>;
+    const rawType = typeof obj.type === 'string' ? obj.type.toLowerCase() : '';
+    if (THINKING_JSON_TYPES.has(rawType)) {
+      return null;
+    }
+
+    const contentBlock = obj.content_block as { type?: unknown } | undefined;
+    if (
+      contentBlock &&
+      typeof contentBlock.type === 'string' &&
+      THINKING_JSON_TYPES.has(contentBlock.type.toLowerCase())
+    ) {
+      return null;
+    }
+
+    const delta = obj.delta as { type?: unknown; text?: unknown } | undefined;
+    if (delta && typeof delta.type === 'string') {
+      const deltaType = delta.type.toLowerCase();
+      if (THINKING_JSON_TYPES.has(deltaType)) {
+        return null;
+      }
+      if (deltaType === 'text_delta' && typeof delta.text === 'string' && delta.text.trim()) {
+        return { type: 'message', text: delta.text, isFinalChunk: true };
+      }
+    }
+
+    const textCandidate =
+      typeof obj.result === 'string'
+        ? obj.result
+        : typeof obj.text === 'string'
+          ? obj.text
+          : typeof obj.content === 'string'
+            ? obj.content
+            : undefined;
+    if (textCandidate !== undefined) {
+      return textCandidate.trim()
+        ? { type: 'message', text: textCandidate, isFinalChunk: true }
+        : null;
+    }
+
+    // Drop pure thinking/reasoning/thought payloads with no public text
+    if ('thinking' in obj || 'reasoning' in obj || 'reasoning_content' in obj || 'thought' in obj) {
+      return null;
+    }
+
+    return { type: 'message', text: line, isFinalChunk: true };
+  } catch {
+    return { type: 'message', text: line, isFinalChunk: true };
+  }
+}
+
+export async function spawnCliProcess(options: CliSpawnOptions): Promise<AdapterRunResult> {
+  const { ctx, parseStdoutLine } = options;
+  const { agent, workspacePath, prompt, signal, runId, stepId, onEvent } = ctx;
+
+  const resolved = await resolveCommandPath(agent.command);
+  if (signal?.aborted) return { output: '', error: '任务已取消', exitCode: -1 };
+  if (!resolved) {
+    const msg = `未找到 CLI 可执行文件 "${agent.command}"，请在 Doctor 中检查安装或切换为演练模式 (simulate)。`;
+    onEvent({
+      runId,
+      stepId,
+      agentId: agent.id,
+      type: 'error',
+      content: msg,
+    });
+    return { output: '', error: msg, exitCode: -1 };
+  }
+
+  const { args, passPromptViaStdin } = buildCliArgs(agent, prompt, workspacePath, ctx.modelOverride);
+  const isWindowsBatch =
+    process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved);
+
+  // On Windows, .cmd/.bat shims cannot be spawned without shell (CVE-2024-27980);
+  // if prompt is multiline and using .cmd, pass sanitized single-line or stdin when supported.
+  const spawnArgs = isWindowsBatch
+    ? args.map((a) => `"${a.replace(/"/g, '\\"').replace(/\r?\n/g, ' ')}"`)
+    : args;
+
+  onEvent({
+    runId,
+    stepId,
+    agentId: agent.id,
+    type: 'tool_call',
+    content: `启动 CLI: ${path.basename(resolved)} (${agent.driver})`,
+    meta: { command: resolved },
+  });
+
+  return new Promise<AdapterRunResult>((resolve) => {
+    const child = spawn(resolved, spawnArgs, {
+      cwd: workspacePath,
+      shell: isWindowsBatch,
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      env: { ...process.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
+    const textOutputParts: string[] = [];
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let termination: Promise<void> | undefined;
+
+    const finish = (result: AdapterRunResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutHandle);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      termination ??= killProcessTree(child.pid);
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timeoutMs = agent.timeoutMs > 0 ? agent.timeoutMs : 180_000;
+    const timeoutHandle = setTimeout(() => {
+      timedOut = true;
+      termination ??= killProcessTree(child.pid);
+    }, timeoutMs);
+
+    const handleStdoutLine = (line: string) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      stdoutLines.push(trimmed);
+
+      if (parseStdoutLine) {
+        const parsed = parseStdoutLine(trimmed);
+        if (parsed) {
+          // Hard guard: never emit raw thinking events
+          if (parsed.type === 'thinking') {
+            return;
+          }
+          if (parsed.type === 'message' || parsed.isFinalChunk) {
+            textOutputParts.push(parsed.text);
+          }
+          onEvent({
+            runId,
+            stepId,
+            agentId: agent.id,
+            type: parsed.type ?? 'message',
+            content: parsed.text,
+          });
+          return;
+        }
+        return;
+      }
+
+      textOutputParts.push(trimmed);
+      onEvent({
+        runId,
+        stepId,
+        agentId: agent.id,
+        type: 'message',
+        content: trimmed,
+      });
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        handleStdoutLine(line);
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t) continue;
+        stderrLines.push(t);
+        onEvent({
+          runId,
+          stepId,
+          agentId: agent.id,
+          type: 'status',
+          content: `[stderr] ${t}`,
+        });
+      }
+    });
+
+    child.on('error', (err) => {
+      const msg = `CLI 进程启动失败: ${err.message}`;
+      onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
+      finish({ output: textOutputParts.join('\n'), error: msg, exitCode: -1 });
+    });
+
+    child.on('close', async (code) => {
+      if (termination) await termination;
+      if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
+      if (stderrBuf.trim()) stderrLines.push(stderrBuf.trim());
+
+      const output =
+        textOutputParts.length > 0
+          ? textOutputParts.join('\n')
+          : stdoutLines.join('\n');
+
+      if (aborted) {
+        finish({ output, error: '执行被用户中止', exitCode: code ?? -1 });
+        return;
+      }
+      if (timedOut) {
+        const msg = `CLI 执行超时 (${timeoutMs}ms)`;
+        onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
+        finish({ output, error: msg, exitCode: code ?? -1 });
+        return;
+      }
+      if (code !== 0) {
+        const errDetail = stderrLines.slice(-5).join('\n') || `进程退出码 ${code}`;
+        const msg = `CLI 执行失败 (exit=${code}): ${errDetail}`;
+        onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
+        finish({ output, error: msg, exitCode: code ?? 1 });
+        return;
+      }
+
+      finish({
+        output,
+        summary: output.split(/\r?\n/).slice(-3).join(' ').slice(0, 200),
+        exitCode: 0,
+      });
+    });
+
+    if (passPromptViaStdin && child.stdin) {
+      child.stdin.write(prompt, 'utf8');
+      child.stdin.end();
+    } else {
+      child.stdin?.end();
+    }
+  });
+}
+
+export async function probeCliVersion(
+  agent: AgentConfig,
+  versionArgs: string[] = ['--version'],
+): Promise<{ ok: boolean; message: string; version?: string; resolvedPath?: string }> {
+  const resolved = await resolveCommandPath(agent.command);
+  if (!resolved) {
+    return {
+      ok: false,
+      message: `未在 PATH 或指定路径找到 "${agent.command}"`,
+    };
+  }
+
+  try {
+    const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved);
+    const { stdout, stderr } = await execFileAsync(resolved, versionArgs, {
+      timeout: 6000,
+      windowsHide: true,
+      shell: isBatch,
+    });
+    const version = (stdout || stderr).trim().split(/\r?\n/)[0]?.slice(0, 80);
+    return {
+      ok: true,
+      resolvedPath: resolved,
+      version: version || 'detected',
+      message: version ? `CLI 连通正常 (${version})` : 'CLI 连通正常',
+    };
+  } catch (err) {
+    const e = err as { message?: string };
+    return {
+      ok: false,
+      resolvedPath: resolved,
+      message: `已找到二进制 (${resolved})，但执行版本检测失败: ${e.message ?? 'unknown error'}`,
+    };
+  }
+}

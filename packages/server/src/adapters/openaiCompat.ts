@@ -1,4 +1,4 @@
-import type { AgentConfig } from '@agent-relay/shared';
+import { normalizeTokenUsage, type AgentConfig } from '@agent-relay/shared';
 import type { AdapterRunContext, AdapterRunResult, AgentAdapter } from './base.js';
 
 export class OpenAICompatAdapter implements AgentAdapter {
@@ -16,7 +16,8 @@ export class OpenAICompatAdapter implements AgentAdapter {
   }
 
   public async execute(ctx: AdapterRunContext): Promise<AdapterRunResult> {
-    const { agent, prompt, signal, runId, stepId, onEvent } = ctx;
+    const { agent, prompt, signal, runId, stepId, turnId, onEvent } = ctx;
+    const startedAtMs = Date.now();
     const endpoint = this.resolveEndpoint(agent);
     const apiKey = this.resolveApiKey(agent);
     const model = ctx.modelOverride || agent.model?.trim() || 'gpt-4o-mini';
@@ -24,9 +25,11 @@ export class OpenAICompatAdapter implements AgentAdapter {
     onEvent({
       runId,
       stepId,
+      turnId,
       agentId: agent.id,
       type: 'tool_call',
       content: `调用 OpenAI 兼容接口: ${model} @ ${endpoint}`,
+      meta: { turnId },
     });
 
     const controller = new AbortController();
@@ -67,34 +70,55 @@ export class OpenAICompatAdapter implements AgentAdapter {
       const data = (await res.json()) as {
         model?: string;
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: unknown;
+          completion_tokens?: unknown;
+          prompt_tokens_details?: { cached_tokens?: unknown };
+        };
       };
       // Strictly read only final public message.content; ignore reasoning_content / reasoning / thinking / thought
       const rawContent = data.choices?.[0]?.message?.content ?? '';
       const content = rawContent.replace(/<(?:think|thought|reasoning)>[\s\S]*?<\/(?:think|thought|reasoning)>/gi, '').trim();
       if (!content) {
         const msg = 'OpenAI 兼容接口返回内容为空';
-        onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
-        return { output: '', error: msg, exitCode: 1 };
+        onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId } });
+        return { output: '', error: msg, exitCode: 1, durationMs: Date.now() - startedAtMs, logEventCount: 2, reconnectCount: 0 };
       }
+
+      const usage = data.usage
+        ? normalizeTokenUsage({
+            inputTokens: data.usage.prompt_tokens,
+            cachedInputTokens: data.usage.prompt_tokens_details?.cached_tokens,
+            outputTokens: data.usage.completion_tokens,
+            cachedInputSeparate: false,
+            source: 'openai-compat:usage',
+          })
+        : undefined;
 
       onEvent({
         runId,
         stepId,
+        turnId,
         agentId: agent.id,
         type: 'message',
         content,
+        meta: { turnId },
       });
 
       return {
         output: content,
         summary: content.slice(0, 200),
         actualModel: typeof data.model === 'string' ? data.model : undefined,
+        usage,
+        durationMs: Date.now() - startedAtMs,
+        logEventCount: 2,
+        reconnectCount: 0,
         exitCode: 0,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
-      return { output: '', error: msg, exitCode: -1 };
+      onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId } });
+      return { output: '', error: msg, exitCode: -1, durationMs: Date.now() - startedAtMs, logEventCount: 2, reconnectCount: 0 };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onExternalAbort);

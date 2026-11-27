@@ -184,6 +184,7 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     const id = paramStr(req.params.id);
     try {
       const updated = store.updateAgent(id, req.body ?? {});
+      doctor.invalidateAgentCache(id);
       res.json(updated);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -195,6 +196,7 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     const id = paramStr(req.params.id);
     try {
       store.deleteAgent(id);
+      doctor.invalidateAgentCache(id);
       res.json({ ok: true, id });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -306,6 +308,21 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
           ok: check.status === 'ready',
           latencyMs,
         });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new HttpError(msg.includes('未找到') ? 404 : 400, msg);
+      }
+    }),
+  );
+
+  router.post(
+    '/doctor/verify-execution/:id',
+    asyncHandler(async (req, res) => {
+      const id = paramStr(req.params.id);
+      const model = optionalText((req.body as { model?: unknown } | undefined)?.model, 'model', 120);
+      try {
+        const result = await doctor.verifyAgentExecution(id, model);
+        res.json(result);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new HttpError(msg.includes('未找到') ? 404 : 400, msg);
@@ -462,6 +479,22 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
   });
 
   router.post(
+    '/runs/preflight',
+    asyncHandler(async (req, res) => {
+      const body = req.body as CreateRunRequest;
+      if (!body || (body.mode !== 'pipeline' && body.mode !== 'dynamic')) {
+        throw new HttpError(400, 'mode 必须为 "pipeline" 或 "dynamic"');
+      }
+      try {
+        const report = await orchestrator.preflightRun(body);
+        res.json(report);
+      } catch (err) {
+        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+      }
+    }),
+  );
+
+  router.post(
     '/runs',
     asyncHandler(async (req, res) => {
       const body = req.body as CreateRunRequest;
@@ -472,7 +505,11 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
         const run = await orchestrator.startRun(body);
         res.status(201).json(run);
       } catch (err) {
-        throw new HttpError(400, err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('STALE_PREFLIGHT:')) {
+          throw new HttpError(409, msg.replace(/^STALE_PREFLIGHT:\s*/, ''));
+        }
+        throw new HttpError(400, msg);
       }
     }),
   );

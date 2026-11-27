@@ -5,8 +5,16 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
-import { supportsModelSelection, type RolePreset, type WsEnvelope } from '@agent-relay/shared';
+import {
+  computeRunTelemetrySummary,
+  normalizeTokenUsage,
+  supportsModelSelection,
+  type RolePreset,
+  type RunRecord,
+  type WsEnvelope,
+} from '@agent-relay/shared';
 import { parseAntigravityCliLine } from '../adapters/antigravity.js';
+import { parseCodexCliLine } from '../adapters/codex.js';
 import { buildCliArgs, extractSessionIdFromLine, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
@@ -1902,6 +1910,7 @@ describe('智能随窗关机与一键关闭服务', () => {
     autoExitOnClose?: boolean;
     idleExitGraceMs?: number;
     initialConnectGraceMs?: number;
+    consoleHeartbeatMs?: number;
     onShutdownRequested?: () => void;
     simDelayMs?: number;
     simCooldownMs?: number;
@@ -1938,14 +1947,38 @@ describe('智能随窗关机与一键关闭服务', () => {
     return cookie;
   }
 
-  async function connectWsClient(baseUrl: string, wsUrl: string, cookie: string): Promise<WebSocket> {
-    const ws = new WebSocket(wsUrl, { headers: { Origin: baseUrl, Cookie: cookie } });
+  async function connectWsClient(baseUrl: string, wsUrl: string, cookie: string, autoPong = true): Promise<WebSocket> {
+    const ws = new WebSocket(wsUrl, { autoPong, headers: { Origin: baseUrl, Cookie: cookie } });
     await new Promise<void>((resolve, reject) => {
       ws.once('open', () => resolve());
       ws.once('error', reject);
     });
     return ws;
   }
+
+  it('清理失联页面并在最后一个正常页面关闭后释放端口', { timeout: 5000 }, async (t) => {
+    const { appInstance, baseUrl, wsUrl } = await startTestServer({
+      autoExitOnClose: true,
+      consoleHeartbeatMs: 100,
+      idleExitGraceMs: 40,
+      initialConnectGraceMs: 1000,
+    });
+    t.after(() => appInstance.close());
+    const cookie = await obtainSessionCookie(baseUrl);
+    const healthy = await connectWsClient(baseUrl, wsUrl, cookie);
+    const stale = await connectWsClient(baseUrl, wsUrl, cookie, false);
+    const staleClosed = new Promise<void>((resolve) => stale.once('close', () => resolve()));
+    const serverClosed = new Promise<void>((resolve) => appInstance.server.once('close', () => resolve()));
+    const healthCheck = await fetch(baseUrl + '/api/health');
+    assert.equal(healthCheck.headers.get('x-agentrelay-auto-exit'), '1');
+
+    await staleClosed;
+    assert.equal(healthy.readyState, WebSocket.OPEN);
+    assert.equal(appInstance.server.listening, true);
+    healthy.close();
+    await serverClosed;
+    assert.equal(appInstance.server.listening, false);
+  });
 
   it('POST /api/shutdown 未授权返回 401，授权后返回 202 并触发 onShutdownRequested', async (t) => {
     let shutdownCalls = 0;
@@ -2292,6 +2325,9 @@ describe('Antigravity CLI (agy) 适配器与参数构建', () => {
       type: 'message',
       text: '[DID: 完成验证]\n[DONE]',
       isFinalChunk: true,
+      usage: undefined,
+      usageEventKey: 'agy:result:781fbf56-1038-429b-91e9-9f6923284d05:1',
+      isTerminalReceipt: true,
     });
 
     const errorEnvelope = JSON.stringify({
@@ -2304,6 +2340,1455 @@ describe('Antigravity CLI (agy) 适配器与参数构建', () => {
       type: 'error',
       text: 'invalid model selection',
       isFinalChunk: false,
+      usage: undefined,
+      usageEventKey: 'agy:result:single:1',
+      isTerminalReceipt: true,
     });
+  });
+});
+
+describe('Item 1: 运行调用回合、底层重连与任务级用量统计', () => {
+  it('mock CLI 返回 hello 并产生 49+ 条日志与多次重连时，归属同 1 个 Agent 回合并可单独查看重连和日志', async () => {
+    const dataDir = createTempDir('agent-relay-item1-data-');
+    const workspace = createTempDir('agent-relay-item1-ws-');
+    const mockScript = path.join(workspace, 'mock-codex-49.cjs');
+    fs.writeFileSync(
+      mockScript,
+      [
+        "console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr_item1_001', model: 'gpt-6.2-sol' }));",
+        "for (let i = 1; i <= 45; i++) console.error('verbose diagnostic line #' + i);",
+        "console.error('stream disconnected, reconnecting attempt 1/3');",
+        "console.error('reconnecting attempt 2/3 succeeded');",
+        "console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '[INTENT: 简单测试]\\n[DID: 返回 hello]\\nhello\\n[DONE]' } }));",
+        // Emit duplicate turn.completed events to verify deduplication (counted only once!)
+        "const doneEvt = { type: 'turn.completed', turn_id: 'turn_dup_1', usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 50 } };",
+        "console.log(JSON.stringify(doneEvt));",
+        "console.log(JSON.stringify(doneEvt));",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('codex', {
+      driver: 'codex-cli',
+      command: process.execPath,
+      argsTemplate: [mockScript],
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '回复 hello',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'hello-step', name: 'Hello 测试', kind: 'handoff', agentId: 'codex', instruction: 'reply hello' },
+      ],
+    });
+
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.telemetrySummary?.realTurnCount, 1, '49 条日志和 2 次重连必须归属同 1 个真实回合');
+    assert.equal(completed?.telemetrySummary?.reconnectCount, 2, '应准确统计 2 次底层重连');
+    assert.ok((completed?.telemetrySummary?.logEventCount ?? 0) >= 49, '原始日志数应 >= 49');
+    assert.equal(completed?.turns?.length, 1);
+    const turnId = completed?.turns?.[0].id;
+    assert.ok(turnId);
+
+    // Duplicate turn.completed must be counted ONCE, and cached_input_tokens (800) must NOT be double-counted into totalTokens!
+    assert.equal(completed?.telemetrySummary?.usage.coverage, 'complete');
+    assert.equal(completed?.telemetrySummary?.usage.inputTokens, 1000);
+    assert.equal(completed?.telemetrySummary?.usage.cachedInputTokens, 800);
+    assert.equal(completed?.telemetrySummary?.usage.outputTokens, 50);
+    assert.equal(completed?.telemetrySummary?.usage.totalTokens, 1050);
+
+    // All reconnect events in the event log carry the original turnId
+    const page = store.getRunEventPage(run.id, 200);
+    const reconnectEvts = (page?.events ?? []).filter((e) => e.type === 'reconnect');
+    assert.equal(reconnectEvts.length, 2);
+    assert.ok(reconnectEvts.every((e) => e.turnId === turnId));
+  });
+
+  it('用量汇总准确区分完整统计、部分统计、缺少数据、演练与历史记录，且缓存输入不重复累加', () => {
+    const parsedCodex = parseCodexCliLine(
+      JSON.stringify({
+        type: 'turn.completed',
+        turn_id: 't1',
+        usage: { input_tokens: 24763, cached_input_tokens: 24448, output_tokens: 122 },
+      }),
+    );
+    assert.equal(parsedCodex?.usage?.inputTokens, 24763);
+    assert.equal(parsedCodex?.usage?.cachedInputTokens, 24448);
+    assert.equal(parsedCodex?.usage?.outputTokens, 122);
+    assert.equal(parsedCodex?.usage?.totalTokens, 24885, 'totalTokens = input + output，不能重复累加 cached_input_tokens');
+
+    // Anthropic separate cache_read_input_tokens normalization
+    const claudeNorm = normalizeTokenUsage({
+      inputTokens: 200,
+      cachedInputTokens: 800,
+      outputTokens: 100,
+      cachedInputSeparate: true,
+    });
+    assert.equal(claudeNorm?.inputTokens, 1000);
+    assert.equal(claudeNorm?.cachedInputTokens, 800);
+    assert.equal(claudeNorm?.totalTokens, 1100);
+
+    // Partial coverage (1 turn has usage, 1 turn missing usage)
+    const partialSummary = computeRunTelemetrySummary({
+      simulationMode: false,
+      events: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      status: 'completed',
+      turns: [
+        {
+          id: 't1', runId: 'r1', stepId: 's1', stepDefId: 's1', round: 1, agentId: 'codex', role: 'primary',
+          driver: 'codex-cli', status: 'completed', startedAt: '', reconnectCount: 0, logEventCount: 5, durationMs: 1200,
+          usage: { inputTokens: 500, cachedInputTokens: 300, outputTokens: 100, totalTokens: 600, cachedInputSemantics: 'included_in_input' },
+        },
+        {
+          id: 't2', runId: 'r1', stepId: 's2', stepDefId: 's2', round: 1, agentId: 'deepseek', role: 'primary',
+          driver: 'deepseek-cli', status: 'completed', startedAt: '', reconnectCount: 1, logEventCount: 3, durationMs: 800,
+        },
+      ],
+    });
+    assert.equal(partialSummary.usage.coverage, 'partial');
+    assert.equal(partialSummary.usage.turnsWithUsage, 1);
+    assert.equal(partialSummary.usage.totalTurns, 2);
+    assert.equal(partialSummary.usage.totalTokens, 600);
+    assert.equal(partialSummary.totalDurationMs, 2000);
+
+    // Historical pre-upgrade record (no turns array)
+    const historicalSummary = computeRunTelemetrySummary({
+      simulationMode: false,
+      events: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:01:00.000Z',
+      status: 'completed',
+    });
+    assert.equal(historicalSummary.usage.coverage, 'historical');
+  });
+
+  it('断线且缺少终态回执时保留「结果未知」与已有日志，并沿用人工恢复规则', async () => {
+    const dataDir = createTempDir('agent-relay-disconnect-data-');
+    const workspace = createTempDir('agent-relay-disconnect-ws-');
+    const mockScript = path.join(workspace, 'mock-disconnect.cjs');
+    fs.writeFileSync(
+      mockScript,
+      [
+        "console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr_drop_1' }));",
+        "console.error('reconnecting attempt 1...');",
+        "console.error('stream disconnected unexpectedly: ECONNRESET');",
+        'process.exit(1);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('codex', {
+      driver: 'codex-cli',
+      command: process.execPath,
+      argsTemplate: [mockScript],
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '测试断线无回执',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'drop-step', name: '断线步骤', kind: 'handoff', agentId: 'codex', instruction: 'do work' },
+      ],
+    });
+    const paused = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human');
+    assert.equal(paused?.steps[0].outcomeUnknown, true);
+    assert.equal(paused?.turns?.[0].status, 'unknown');
+    assert.equal(paused?.turns?.[0].missingTerminalReceipt, true);
+    assert.ok((paused?.turns?.[0].reconnectCount ?? 0) >= 1);
+    assert.match(paused?.humanPrompt ?? '', /结果未知/);
+  });
+});
+
+describe('Item 2: 审查与门禁可追溯验收证据', () => {
+  it('模型自述「测试通过」但门禁返回非零时阻塞下游；修复后新轮次门禁通过再交棒，且保留前轮失败证据与完整原文', async () => {
+    const dataDir = createTempDir('agent-relay-item2-data-');
+    const workspace = createTempDir('agent-relay-item2-ws-');
+    const flagFile = path.join(workspace, 'gate-pass.flag');
+    const gateScript = path.join(workspace, 'check-gate.cjs');
+    fs.writeFileSync(
+      gateScript,
+      [
+        "const fs = require('node:fs');",
+        `if (fs.existsSync(${JSON.stringify(flagFile)})) { console.log('ALL_OK'); process.exit(0); }`,
+        "console.error('ASSERTION_FAILED in test suite');",
+        'process.exit(2);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    let step1Calls = 0;
+    let step2SawHandoff = '';
+    registry.execute = async (ctx) => {
+      if (ctx.stepId === ctx.runId) {
+        return { output: '[DONE]', exitCode: 0 };
+      }
+      if (ctx.agent.id === 'claude') {
+        step1Calls += 1;
+        ctx.onEvent({
+          runId: ctx.runId,
+          stepId: ctx.stepId,
+          agentId: ctx.agent.id,
+          type: 'file_changed',
+          content: '修改文件: src/feature.ts',
+          meta: { filePath: 'src/feature.ts' },
+        });
+        if (step1Calls === 1) {
+          return {
+            output: '[INTENT: 完成功能]\n[DID: 修改 src/feature.ts，全部测试通过]\n本地测试通过，可直接交付。ROUND1_SECRET_MARKER\n[DONE]',
+            exitCode: 0,
+          };
+        }
+        return {
+          output: '[INTENT: 修复失败单测]\n[DID: 修复 src/feature.ts 断言]\n已修复单测问题。ROUND2_FINAL_MARKER\n[DONE]',
+          exitCode: 0,
+        };
+      }
+      step2SawHandoff = ctx.prompt;
+      return { output: '[INTENT: 下游验收]\n[DID: 已收到完整交接]\n[DONE]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证门禁证据与返工闭环',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'impl',
+          name: '编码与门禁',
+          kind: 'handoff',
+          agentId: 'claude',
+          instruction: '实现功能',
+          gateCommand: `"${process.execPath}" "${gateScript}"`,
+          acceptance: { requireGatePass: true },
+        },
+        {
+          id: 'downstream',
+          name: '下游步骤',
+          kind: 'handoff',
+          agentId: 'codex',
+          instruction: '继续处理',
+        },
+      ],
+    });
+
+    const waiting = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(waiting?.status, 'waiting_human');
+    const step1Fail = waiting?.steps[0];
+    const step2Wait = waiting?.steps[1];
+    assert.equal(step2Wait?.status, 'pending', '门禁失败时下游必须保持等待');
+    assert.equal(step1Fail?.latestGateStatus, 'failed');
+    assert.equal(step1Fail?.latestGateExitCode, 2);
+    assert.equal(step1Fail?.acceptanceStatus, 'unsatisfied');
+
+    const r1SelfReports = (step1Fail?.evidences ?? []).filter((e) => e.round === 1 && e.source === 'model_self_report');
+    const r1GateEvs = (step1Fail?.evidences ?? []).filter((e) => e.round === 1 && e.source === 'gate_command');
+    assert.ok(r1SelfReports.length >= 1, '模型回复中的“测试通过”必须显式标为模型自述');
+    assert.equal(r1SelfReports[0].verdict, 'claimed');
+    assert.equal(r1GateEvs.length, 1);
+    assert.equal(r1GateEvs[0].verdict, 'failed');
+    assert.equal(r1GateEvs[0].exitCode, 2);
+    assert.ok(r1GateEvs[0].changedFiles?.includes('src/feature.ts'));
+    assert.ok(r1GateEvs[0].handoffFilePath, '失败轮次也必须保留完整交接原文链接');
+    const r1Verbatim = hubManager.readHubFile(workspace, r1GateEvs[0].handoffFilePath!);
+    assert.match(r1Verbatim, /ROUND1_SECRET_MARKER/);
+
+    // Fix test and re-run step 1 -> Round 2 gate passes and auto-hands off to step 2
+    fs.writeFileSync(flagFile, 'ok', 'utf8');
+    await orchestrator.resumeRun(run.id, { action: 'inject', feedback: '已修复测试，请复跑门禁' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.steps[0].status, 'completed');
+    assert.equal(completed?.steps[1].status, 'completed');
+    assert.equal(completed?.steps[0].latestGateStatus, 'passed');
+    assert.equal(completed?.steps[0].latestGateExitCode, 0);
+    assert.equal(completed?.steps[0].acceptanceStatus, 'satisfied');
+
+    const allEvs = completed?.steps[0].evidences ?? [];
+    assert.ok(allEvs.some((e) => e.round === 1 && e.source === 'gate_command' && e.verdict === 'failed' && e.exitCode === 2), '必须可追溯前一次失败证据');
+    assert.ok(allEvs.some((e) => e.round === 2 && e.source === 'gate_command' && e.verdict === 'passed' && e.exitCode === 0), '新轮次通过证据必须关联到 Round 2');
+    assert.match(step2SawHandoff, /ROUND2_FINAL_MARKER/);
+  });
+
+  it('门禁超时、测试未运行分别准确展示，且单 Agent 轻任务无需门禁即可跑通', async () => {
+    const dataDir = createTempDir('agent-relay-item2-states-data-');
+    const workspace = createTempDir('agent-relay-item2-states-ws-');
+    const slowGate = path.join(workspace, 'slow-gate.cjs');
+    fs.writeFileSync(slowGate, 'setTimeout(() => {}, 5000);', 'utf8');
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    // 1. Timeout gate
+    registry.execute = async () => ({ output: '[DONE]', exitCode: 0 });
+    const timeoutRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证门禁超时',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 't-step',
+          name: '超时门禁步',
+          kind: 'handoff',
+          agentId: 'codex',
+          instruction: 'run',
+          gateCommand: `"${process.execPath}" "${slowGate}"`,
+          gateTimeoutMs: 200,
+        },
+      ],
+    });
+    const timeoutPaused = await orchestrator.waitForRunCompletion(timeoutRun.id);
+    assert.equal(timeoutPaused?.status, 'waiting_human');
+    assert.equal(timeoutPaused?.steps[0].latestGateStatus, 'timeout');
+    assert.ok(timeoutPaused?.steps[0].evidences?.some((e) => e.source === 'gate_command' && e.verdict === 'timeout'));
+
+    // 2. Gate not_run when model omits [DONE]
+    registry.execute = async () => ({ output: '尚未完成，忘记加标签', exitCode: 0 });
+    const notRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证测试未运行',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'nr-step',
+          name: '未运行门禁步',
+          kind: 'handoff',
+          agentId: 'codex',
+          instruction: 'run',
+          gateCommand: 'echo ok',
+        },
+      ],
+    });
+    const notRunPaused = await orchestrator.waitForRunCompletion(notRun.id);
+    assert.equal(notRunPaused?.status, 'waiting_human');
+    assert.equal(notRunPaused?.steps[0].latestGateStatus, 'not_run');
+    assert.ok(notRunPaused?.steps[0].evidences?.some((e) => e.source === 'gate_command' && e.verdict === 'not_run'));
+
+    // 3. Single-agent light task without gate completes cleanly
+    registry.execute = async () => ({ output: '轻任务回答 hello [DONE]', exitCode: 0 });
+    const lightRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '轻任务验收输出',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'light', name: '单步轻任务', kind: 'handoff', agentId: 'codex', instruction: 'reply' },
+      ],
+    });
+    const lightDone = await orchestrator.waitForRunCompletion(lightRun.id);
+    assert.equal(lightDone?.status, 'completed');
+    assert.equal(lightDone?.steps[0].acceptanceStatus, 'not_configured');
+  });
+});
+
+describe('Item 3: 发车前预检与三态就绪校验', () => {
+  it('停用两个 Agent 后，仅依赖剩余 Agent 的流水线可跑，依赖停用 Agent 的必需步骤在发车前阻塞', async () => {
+    const dataDir = createTempDir('agent-relay-item3-disable-data-');
+    const workspace = createTempDir('agent-relay-item3-disable-ws-');
+    const okCli = path.join(workspace, 'mock-ok-cli.cjs');
+    fs.writeFileSync(
+      okCli,
+      [
+        "if (process.argv.includes('--version')) { console.log('mock-cli 1.0.0'); process.exit(0); }",
+        "console.log('[DID: 已完成] [DONE]');",
+      ].join('\n'),
+      'utf8',
+    );
+    // Wrapper .cmd on Windows or node script: use process.execPath directly so resolveCommandPath finds it!
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('antigravity', { enabled: true, command: process.execPath, argsTemplate: [okCli], cooldownMs: 0, mode: 'real' });
+    store.updateAgent('codex', { enabled: true, command: process.execPath, argsTemplate: [okCli], cooldownMs: 0, mode: 'real' });
+    store.updateAgent('claude', { enabled: false });
+    store.updateAgent('deepseek', { enabled: false });
+
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    // Pipeline relying only on enabled agents (antigravity + codex)
+    const okPreflight = await orchestrator.preflightRun({
+      mode: 'pipeline',
+      prompt: '仅用剩余 Agent',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 's1', name: '规划', kind: 'handoff', agentId: 'antigravity', instruction: 'plan' },
+        { id: 's2', name: '实现', kind: 'handoff', agentId: 'codex', instruction: 'code' },
+      ],
+    });
+    assert.equal(okPreflight.canLaunch, true, okPreflight.blockingReasons.join('; '));
+
+    const runOk = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '仅用剩余 Agent 实际执行',
+      workspacePath: workspace,
+      simulationMode: false,
+      preflightFingerprint: okPreflight.configFingerprint,
+      customSteps: [
+        { id: 's1', name: '规划', kind: 'handoff', agentId: 'antigravity', instruction: 'plan' },
+        { id: 's2', name: '实现', kind: 'handoff', agentId: 'codex', instruction: 'code' },
+      ],
+    });
+    const doneOk = await orchestrator.waitForRunCompletion(runOk.id);
+    assert.equal(doneOk?.status, 'completed');
+
+    // Pipeline depending on disabled required agent (claude)
+    const blockedPreflight = await orchestrator.preflightRun({
+      mode: 'pipeline',
+      prompt: '依赖停用 Agent',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 's1', name: '规划', kind: 'handoff', agentId: 'antigravity', instruction: 'plan' },
+        { id: 's2', name: '核心编码', kind: 'handoff', agentId: 'claude', instruction: 'code' },
+      ],
+    });
+    assert.equal(blockedPreflight.canLaunch, false);
+    assert.equal(blockedPreflight.steps[1].status, 'blocked');
+    assert.ok(blockedPreflight.steps[1].blockingReasons.some((r) => r.includes('已停用')));
+    await assert.rejects(
+      () =>
+        orchestrator.startRun({
+          mode: 'pipeline',
+          prompt: '强制发车应被后端拦截',
+          workspacePath: workspace,
+          simulationMode: false,
+          customSteps: [
+            { id: 's1', name: '规划', kind: 'handoff', agentId: 'antigravity', instruction: 'plan' },
+            { id: 's2', name: '核心编码', kind: 'handoff', agentId: 'claude', instruction: 'code' },
+          ],
+        }),
+      /已停用/,
+    );
+  });
+
+  it('CLI 版本检查通过但模型发现返回 404 时分别展示三态：安装成功、模型发现失败、账户执行未验证', async (t) => {
+    const http = await import('node:http');
+    const mockApi = http.createServer((req, res) => {
+      if (req.url === '/v1/models') {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Not Found' }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end('{}');
+    });
+    await new Promise<void>((resolve) => mockApi.listen(0, '127.0.0.1', () => resolve()));
+    t.after(() => new Promise<void>((resolve) => mockApi.close(() => resolve())));
+    const addr = mockApi.address();
+    assert.ok(addr && typeof addr === 'object');
+    const apiBaseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const dataDir = createTempDir('agent-relay-item3-404-data-');
+    const workspace = createTempDir('agent-relay-item3-404-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace, simCooldownMs: 0, simDelayMs: 5 });
+    t.after(() => appInstance.close());
+
+    // custom-cli with valid executable (node --version works) + apiBaseUrl returning 404 on /models
+    const custom = appInstance.store.createAgent({
+      id: 'custom-404',
+      name: 'Mock404',
+      driver: 'custom-cli',
+      command: process.execPath,
+      argsTemplate: ['-e', "console.log('OK')"],
+      apiBaseUrl,
+      mode: 'real',
+    });
+
+    const singleCheck = await appInstance.doctor.testSingleAgent(custom.id);
+    assert.equal(singleCheck.readiness?.cliInstall.status, 'installed');
+    assert.equal(singleCheck.readiness?.accountExecution.status, 'unverified', '只跑 --version 账户执行能力必须保持未验证');
+
+    const disc = await appInstance.doctor.discoverModels(custom.id);
+    assert.equal(disc.readiness?.cliInstall.status, 'installed', 'CLI 安装状态仍为已安装');
+    assert.equal(disc.readiness?.modelDiscovery.status, 'failed', '模型发现必须显示失败');
+    assert.match(disc.readiness?.modelDiscovery.error ?? '', /404/);
+    assert.equal(disc.readiness?.accountExecution.status, 'unverified', '账户可执行状态仍为未验证');
+
+    // Explicit user-triggered execution verification transitions accountExecution to verified
+    const verified = await appInstance.doctor.verifyAgentExecution(custom.id);
+    assert.equal(verified.ok, true);
+    assert.equal(verified.status, 'verified');
+    assert.equal(verified.readiness.accountExecution.status, 'verified');
+  });
+
+  it('严格指定模型不可用时即使其他模型在线也保持阻塞；允许替换/跳过按确认选择执行并检测配置变更失效(409)', async (t) => {
+    const dataDir = createTempDir('agent-relay-item3-strict-data-');
+    const workspace = createTempDir('agent-relay-item3-strict-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace, simCooldownMs: 0, simDelayMs: 5 });
+    t.after(() => appInstance.close());
+    await new Promise<void>((resolve) => appInstance.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    // Configure antigravity as standby-bridge with online worker on DIFFERENT model ('desktop-hydrogen')
+    appInstance.store.updateAgent('antigravity', { driver: 'standby-bridge', enabled: true, cooldownMs: 0, mode: 'real' });
+    appInstance.store.updateAgent('codex', {
+      driver: 'codex-cli',
+      enabled: true,
+      command: process.execPath,
+      argsTemplate: ['-e', "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'[DONE]'}}))"],
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    appInstance.store.updateAgent('claude', { enabled: false });
+    appInstance.store.updateAgent('deepseek', { enabled: false });
+
+    const workerAbort = new AbortController();
+    const waitPromise = appInstance.registry.standby.wait(
+      { workerId: 'other-model-worker', agentId: 'antigravity', workspacePath: workspace, modelTag: 'desktop-hydrogen' },
+      10_000,
+      workerAbort.signal,
+    );
+    t.after(async () => {
+      workerAbort.abort();
+      await waitPromise;
+    });
+
+    // 1. Strict model 'desktop-neon' unavailable even though 'desktop-hydrogen' is online -> MUST BLOCK!
+    const strictBlocked = await appInstance.orchestrator.preflightRun({
+      mode: 'pipeline',
+      prompt: '严格指定模型测试',
+      workspacePath: workspace,
+      simulationMode: false,
+      modelFallbackPolicy: 'strict',
+      customSteps: [
+        {
+          id: 'strict-step',
+          name: '严格模型步',
+          kind: 'handoff',
+          agentId: 'antigravity',
+          defaultModel: 'desktop-neon',
+          strictModel: true,
+          instruction: 'plan',
+        },
+      ],
+    });
+    assert.equal(strictBlocked.canLaunch, false);
+    assert.equal(strictBlocked.steps[0].status, 'blocked');
+    assert.ok(strictBlocked.steps[0].blockingReasons.some((r) => r.includes('desktop-neon')));
+
+    // 2. Substitutable disabled step + optional disabled step -> confirmed resolutions run and record actual executor!
+    const subSteps = [
+      { id: 'opt-step', name: '可选补测', kind: 'handoff' as const, agentId: 'deepseek', optional: true, instruction: 'test' },
+      { id: 'sub-step', name: '核心编码', kind: 'handoff' as const, agentId: 'claude', allowAgentSubstitution: true, instruction: 'code' },
+    ];
+    const resolvedPreview = await appInstance.orchestrator.preflightRun({
+      mode: 'pipeline',
+      prompt: '替换与跳过测试',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: subSteps,
+      preflightResolutions: [
+        { stepId: 'opt-step', action: 'skip' },
+        { stepId: 'sub-step', action: 'substitute', agentId: 'codex' },
+      ],
+    });
+    assert.equal(resolvedPreview.canLaunch, true, resolvedPreview.blockingReasons.join('; '));
+    assert.equal(resolvedPreview.steps[0].status, 'skipped');
+    assert.equal(resolvedPreview.steps[1].effectiveAgentId, 'codex');
+
+    const executedAgents: string[] = [];
+    appInstance.registry.execute = async (ctx) => {
+      executedAgents.push(ctx.agent.id);
+      return { output: '[DID: 已执行] [DONE]', exitCode: 0 };
+    };
+
+    const run = await appInstance.orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '按预检确认执行',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: subSteps,
+      preflightFingerprint: resolvedPreview.configFingerprint,
+      preflightResolutions: [
+        { stepId: 'opt-step', action: 'skip' },
+        { stepId: 'sub-step', action: 'substitute', agentId: 'codex' },
+      ],
+    });
+    const completed = await appInstance.orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.steps[0].status, 'skipped');
+    assert.equal(completed?.steps[1].status, 'completed');
+    assert.equal(completed?.steps[1].agentId, 'codex');
+    assert.equal(completed?.steps[1].substitutedFromAgentId, 'claude');
+    assert.deepEqual(executedAgents, ['codex']);
+    assert.equal(completed?.preflightSnapshot?.stepDecisions[1].effectiveAgentId, 'codex');
+
+    // 3. Stale fingerprint after agent config changes -> HTTP 409 asking to refresh preview!
+    appInstance.store.updateAgent('codex', { enabled: false });
+    const sessRes = await fetch(`${baseUrl}/api/session`, {
+      method: 'POST',
+      headers: { 'Sec-Fetch-Site': 'same-origin', 'X-AgentRelay-Session': '1' },
+    });
+    const cookie = sessRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const staleRes = await fetch(`${baseUrl}/api/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        mode: 'pipeline',
+        prompt: '使用过期预览启动',
+        workspacePath: workspace,
+        simulationMode: false,
+        customSteps: subSteps,
+        preflightFingerprint: resolvedPreview.configFingerprint,
+        preflightResolutions: [
+          { stepId: 'opt-step', action: 'skip' },
+          { stepId: 'sub-step', action: 'substitute', agentId: 'codex' },
+        ],
+      }),
+    });
+    assert.equal(staleRes.status, 409);
+    const staleBody = (await staleRes.json()) as { error?: string };
+    assert.match(staleBody.error ?? '', /刷新发车预检/);
+  });
+});
+
+describe('GPT 审查回归测试 (5 P1 + 3 P2)', () => {
+  it('P1-1: [DONE] 不得自动判过自定义 acceptance.criteria，人工批准后才放行并保留交接原文', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p1-1-data-');
+    const workspace = createTempDir('agent-relay-reg-p1-1-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    let downstreamPrompt = '';
+    registry.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        return {
+          output: '[INTENT: 完成功能]\n[DID: 实现完成]\nCUSTOM_CRITERIA_VERBATIM_PAYLOAD\n[DONE]',
+          exitCode: 0,
+        };
+      }
+      downstreamPrompt = ctx.prompt;
+      return { output: '[DID: 下游完成]\n[DONE]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证自定义验收条件不被 [DONE] 自动判过',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'custom-acc',
+          name: '带自定义验收条件步骤',
+          kind: 'handoff',
+          agentId: 'claude',
+          instruction: '实现并核对自定义条件',
+          acceptance: {
+            criteria: ['接口必须兼容 v1 响应体', '完成人工视觉走查'],
+          },
+        },
+        {
+          id: 'next-step',
+          name: '下游步骤',
+          kind: 'handoff',
+          agentId: 'codex',
+          instruction: '接手继续',
+        },
+      ],
+    });
+
+    const paused = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human', '仅凭 [DONE] 不得自动判过自定义验收条件');
+    assert.equal(paused?.steps[0].acceptanceStatus, 'unsatisfied');
+    assert.equal(paused?.steps[1].status, 'pending', '自定义验收未满足时下游必须保持等待');
+    assert.match(paused?.humanPrompt ?? '', /不能仅凭 \[DONE\]/);
+    const protoEv = paused?.steps[0].evidences?.find((e) => e.source === 'output_protocol');
+    assert.ok(protoEv);
+    assert.equal(protoEv.verdict, 'claimed', 'output_protocol 只能记为 claimed，不能记为 passed');
+
+    // After explicit human approval, step completes and downstream receives full verbatim handoff
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.steps[0].acceptanceStatus, 'satisfied');
+    assert.ok(completed?.steps[0].evidences?.some((e) => e.source === 'human_approval' && e.verdict === 'approved'));
+    assert.ok(completed?.steps[1].handoffFilePath, '人工放行后下游必须拿到交接文件路径');
+    assert.match(downstreamPrompt, /CUSTOM_CRITERIA_VERBATIM_PAYLOAD/, '下游 Prompt 必须包含上一棒完整交接内容');
+  });
+
+  it('P1-2: 对线步骤 (negotiate) 配置必需门禁失败时阻塞下游，复跑通过后才交棒', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p1-2-data-');
+    const workspace = createTempDir('agent-relay-reg-p1-2-ws-');
+    const flagFile = path.join(workspace, 'neg-gate.ok');
+    const gateScript = path.join(workspace, 'neg-gate.cjs');
+    fs.writeFileSync(
+      gateScript,
+      [
+        "const fs = require('node:fs');",
+        `if (fs.existsSync(${JSON.stringify(flagFile)})) { console.log('NEG_GATE_PASS'); process.exit(0); }`,
+        "console.error('NEG_GATE_FAIL');",
+        'process.exit(3);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    let downstreamPrompt = '';
+    registry.execute = async (ctx) => {
+      if (ctx.role === 'diplomat') {
+        return {
+          output: '[INTENT: 对线敲定方案]\n[DID: 已定稿方案]\nNEGOTIATE_FINAL_PLAN_MARKER\n[LGTM]',
+          exitCode: 0,
+        };
+      }
+      if (ctx.role === 'counterpart') {
+        return {
+          output: '具体修改 packages/server/src/app.ts:42，同意方案。\n[LGTM]',
+          exitCode: 0,
+        };
+      }
+      downstreamPrompt = ctx.prompt;
+      return { output: '[DID: 下游执行完成]\n[DONE]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证 negotiate 门禁拦截',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'neg',
+          name: '对线敲定方案',
+          kind: 'negotiate',
+          agentId: 'antigravity',
+          partnerAgentId: 'codex',
+          maxRounds: 4,
+          instruction: '对线出具体方案',
+          gateCommand: `"${process.execPath}" "${gateScript}"`,
+          acceptance: { requireGatePass: true },
+        },
+        {
+          id: 'impl',
+          name: '下游落地',
+          kind: 'handoff',
+          agentId: 'claude',
+          instruction: '落地实现',
+        },
+      ],
+    });
+
+    const paused = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human', '对线步骤门禁失败必须暂停，不得直接放行');
+    assert.equal(paused?.steps[0].latestGateStatus, 'failed');
+    assert.equal(paused?.steps[0].latestGateExitCode, 3);
+    assert.equal(paused?.steps[0].acceptanceStatus, 'unsatisfied');
+    assert.equal(paused?.steps[1].status, 'pending', '对线门禁失败时下游必须保持等待');
+    assert.ok(paused?.steps[0].evidences?.some((e) => e.source === 'gate_command' && e.verdict === 'failed' && e.exitCode === 3));
+
+    // Fix gate and re-run negotiate step -> passes and hands off verbatim output to downstream
+    fs.writeFileSync(flagFile, 'ok', 'utf8');
+    await orchestrator.resumeRun(run.id, { action: 'inject', feedback: '门禁已修好，请重新确认并过门禁' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed', completed?.humanPrompt);
+    assert.equal(completed?.steps[0].latestGateStatus, 'passed');
+    assert.equal(completed?.steps[0].latestGateExitCode, 0);
+    assert.equal(completed?.steps[0].acceptanceStatus, 'satisfied');
+    assert.equal(completed?.steps[1].status, 'completed');
+    assert.ok(completed?.steps[1].handoffFilePath, '下游必须收到对线交接原文路径');
+    assert.match(downstreamPrompt, /NEGOTIATE_FINAL_PLAN_MARKER/, '下游必须收到对线完整交接原文');
+  });
+
+  it('P1-3: 跳过中间可选步骤后，下游仍能收到上游完整交接原文与交接文件路径', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p1-3-data-');
+    const workspace = createTempDir('agent-relay-reg-p1-3-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('antigravity', { enabled: true, command: process.execPath, argsTemplate: ['-e', "console.log('ok')"], cooldownMs: 0, mode: 'real' });
+    store.updateAgent('codex', { enabled: true, command: process.execPath, argsTemplate: ['-e', "console.log('ok')"], cooldownMs: 0, mode: 'real' });
+    store.updateAgent('deepseek', { enabled: false });
+
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const STEP1_MARKER = 'CRITICAL_UPSTREAM_RULE: 必须保留 legacyToken 字段且不得修改端口 4789';
+    let step3Prompt = '';
+    const executedStepIds: string[] = [];
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      executedStepIds.push(step?.stepDefId ?? '');
+      if (step?.stepDefId === 's1-plan') {
+        return {
+          output: `[INTENT: 产出架构约束]\n[DID: 明确端口与兼容字段限制]\n${STEP1_MARKER}\n[DONE]`,
+          exitCode: 0,
+        };
+      }
+      step3Prompt = ctx.prompt;
+      return { output: '[DID: 已按上游约束完成]\n[DONE]', exitCode: 0 };
+    };
+
+    const customSteps = [
+      { id: 's1-plan', name: '上游规划', kind: 'handoff' as const, agentId: 'antigravity', instruction: '规划' },
+      { id: 's2-opt', name: '中间可选步骤', kind: 'handoff' as const, agentId: 'deepseek', optional: true, instruction: '可选处理' },
+      { id: 's3-final', name: '下游执行', kind: 'handoff' as const, agentId: 'codex', instruction: '按上游交接执行' },
+    ];
+    const preview = await orchestrator.preflightRun({
+      mode: 'pipeline',
+      prompt: '验证跳步不丢交接原文',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps,
+      preflightResolutions: [{ stepId: 's2-opt', action: 'skip' }],
+    });
+    assert.equal(preview.canLaunch, true, preview.blockingReasons.join('; '));
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证跳步不丢交接原文',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps,
+      preflightFingerprint: preview.configFingerprint,
+      preflightResolutions: [{ stepId: 's2-opt', action: 'skip' }],
+    });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.deepEqual(executedStepIds, ['s1-plan', 's3-final']);
+    assert.equal(completed?.steps[1].status, 'skipped');
+    assert.equal(completed?.steps[1].handoffFilePath, undefined, '被跳过的步骤不应拦截交接文件');
+    assert.ok(completed?.steps[2].handoffFilePath, '下游步骤必须拿到上游交接文件路径');
+    assert.match(step3Prompt, /CRITICAL_UPSTREAM_RULE/, '下游 Prompt 必须完整拿到上游交接原文');
+    assert.match(step3Prompt, /明确端口与兼容字段限制/, '下游 Prompt 必须保留上游行动简报');
+    const diskHandoff = hubManager.readHubFile(workspace, completed!.steps[2].handoffFilePath!);
+    assert.match(diskHandoff, /CRITICAL_UPSTREAM_RULE/, '落盘交接文件必须保留上游完整原文');
+  });
+
+  it('P1-4: 预检确认的模型与实际运行 modelOverride 严格一致（涵盖 action=run 指定模型与 substitute 替换模型/默认模型）', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p1-4-data-');
+    const workspace = createTempDir('agent-relay-reg-p1-4-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('antigravity', {
+      enabled: true,
+      driver: 'antigravity-cli',
+      command: process.execPath,
+      argsTemplate: ['-e', "console.log('ok')"],
+      model: 'agy-default-model',
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    store.updateAgent('codex', {
+      enabled: true,
+      driver: 'codex-cli',
+      command: process.execPath,
+      argsTemplate: ['-e', "console.log('ok')"],
+      model: 'codex-default-v1',
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    store.updateAgent('claude', { enabled: false });
+
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const observedExecutions: Array<{ stepDefId: string; agentId: string; modelOverride?: string }> = [];
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      observedExecutions.push({
+        stepDefId: step?.stepDefId ?? '',
+        agentId: ctx.agent.id,
+        modelOverride: ctx.modelOverride,
+      });
+      return { output: '[DID: ok]\n[DONE]', exitCode: 0 };
+    };
+
+    const customSteps = [
+      { id: 's1', name: '步骤1(run改模型)', kind: 'handoff' as const, agentId: 'antigravity', defaultModel: 'agy-old', instruction: 'p1' },
+      { id: 's2', name: '步骤2(替换指定模型)', kind: 'handoff' as const, agentId: 'claude', defaultModel: 'claude-sonnet-4-5', allowAgentSubstitution: true, instruction: 'p2' },
+      { id: 's3', name: '步骤3(替换用默认模型)', kind: 'handoff' as const, agentId: 'claude', defaultModel: 'claude-opus-4-1', allowAgentSubstitution: true, instruction: 'p3' },
+    ];
+    const resolutions = [
+      { stepId: 's1', action: 'run' as const, model: 'agy-confirmed-v2' },
+      { stepId: 's2', action: 'substitute' as const, agentId: 'codex', model: 'gpt-6.2-sol' },
+      { stepId: 's3', action: 'substitute' as const, agentId: 'codex' },
+    ];
+    const preview = await orchestrator.preflightRun({
+      mode: 'pipeline',
+      prompt: '验证预检模型与实际运行严格一致',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps,
+      stepModelOverrides: { s3: 'claude-override-should-not-leak' },
+      preflightResolutions: resolutions,
+    });
+    assert.equal(preview.canLaunch, true, preview.blockingReasons.join('; '));
+    assert.equal(preview.steps[0].requestedModel, 'agy-confirmed-v2');
+    assert.equal(preview.steps[1].requestedModel, 'gpt-6.2-sol');
+    assert.equal(preview.steps[2].requestedModel, 'codex-default-v1');
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证预检模型与实际运行严格一致',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps,
+      stepModelOverrides: { s3: 'claude-override-should-not-leak' },
+      preflightFingerprint: preview.configFingerprint,
+      preflightResolutions: resolutions,
+    });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+
+    assert.deepEqual(observedExecutions, [
+      { stepDefId: 's1', agentId: 'antigravity', modelOverride: 'agy-confirmed-v2' },
+      { stepDefId: 's2', agentId: 'codex', modelOverride: 'gpt-6.2-sol' },
+      { stepDefId: 's3', agentId: 'codex', modelOverride: 'codex-default-v1' },
+    ]);
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(completed?.steps[i].requestedModel, preview.steps[i].requestedModel);
+      assert.equal(completed?.preflightSnapshot?.stepDecisions[i].requestedModel, preview.steps[i].requestedModel);
+    }
+  });
+
+  it('P1-5: 断线且缺少终态回执时，即使退出码为 0 也必须记为结果未知 (unknown) 而非 completed', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p1-5-data-');
+    const workspace = createTempDir('agent-relay-reg-p1-5-ws-');
+    const mockScript = path.join(workspace, 'mock-disconnect-exit0.cjs');
+    fs.writeFileSync(
+      mockScript,
+      [
+        "console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr_exit0_drop' }));",
+        "console.error('stream disconnected unexpectedly, reconnecting attempt 1/3');",
+        "console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'partial output [DONE]' } }));",
+        // Missing turn.completed, yet exits with code 0!
+        'process.exit(0);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('codex', {
+      driver: 'codex-cli',
+      command: process.execPath,
+      argsTemplate: [mockScript],
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '测试断线 exit=0 无终态回执',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [{ id: 's1', name: '断线零退出步', kind: 'handoff', agentId: 'codex', instruction: 'work' }],
+    });
+
+    const paused = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human', '断线缺终态回执即使 exit=0 也不得误记为 completed');
+    assert.equal(paused?.steps[0].outcomeUnknown, true);
+    assert.equal(paused?.turns?.[0].status, 'unknown');
+    assert.equal(paused?.turns?.[0].missingTerminalReceipt, true);
+    assert.match(paused?.humanPrompt ?? '', /结果未知/);
+  });
+
+  it('P2-1: 同一次重连同时打印到 stdout 和 stderr 时只计 1 次，且两条原始日志仍保留', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p2-1-data-');
+    const workspace = createTempDir('agent-relay-reg-p2-1-ws-');
+    const mockScript = path.join(workspace, 'mock-dual-reconnect.cjs');
+    fs.writeFileSync(
+      mockScript,
+      [
+        "console.log(JSON.stringify({ type: 'thread.started', thread_id: 'thr_dual_1' }));",
+        // Same reconnect emitted to both stderr and stdout JSON
+        "console.error('2026-11-27T12:00:00Z WARN Reconnecting... 1/5 (stream disconnected)');",
+        "console.log(JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (stream disconnected)' }));",
+        "console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '[DID: ok]\\nhello\\n[DONE]' } }));",
+        "console.log(JSON.stringify({ type: 'turn.completed', turn_id: 't_dual_1', usage: { input_tokens: 100, output_tokens: 20 } }));",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('codex', {
+      driver: 'codex-cli',
+      command: process.execPath,
+      argsTemplate: [mockScript],
+      cooldownMs: 0,
+      mode: 'real',
+    });
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '测试跨流重连去重',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [{ id: 's1', name: '跨流重连测试', kind: 'handoff', agentId: 'codex', instruction: 'hello' }],
+    });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.telemetrySummary?.reconnectCount, 1, '同一次重连在 stdout/stderr 双写只能计 1 次');
+    assert.equal(completed?.turns?.[0].reconnectCount, 1);
+    const page = store.getRunEventPage(run.id, 100);
+    const reconnectEvts = (page?.events ?? []).filter((e) => e.type === 'reconnect');
+    const mirroredStatusEvts = (page?.events ?? []).filter((e) => e.meta?.duplicateOfReconnect === true);
+    assert.equal(reconnectEvts.length, 1);
+    assert.equal(mirroredStatusEvts.length, 1, '镜像日志仍应保留在原始事件流中');
+  });
+
+  it('P2-2: doctor.verifyAgentExecution 遇到退出码为 0 但空响应时必须判定为 failed 而非 verified', async (t) => {
+    const dataDir = createTempDir('agent-relay-reg-p2-2-data-');
+    const workspace = createTempDir('agent-relay-reg-p2-2-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace, simCooldownMs: 0, simDelayMs: 5 });
+    t.after(() => appInstance.close());
+
+    const emptyCli = appInstance.store.createAgent({
+      id: 'empty-output-cli',
+      name: 'EmptyCLI',
+      driver: 'custom-cli',
+      command: process.execPath,
+      argsTemplate: ['-e', 'process.stdout.write("   \\n")'],
+      mode: 'real',
+    });
+
+    const verifyRes = await appInstance.doctor.verifyAgentExecution(emptyCli.id);
+    assert.equal(verifyRes.ok, false, '空响应不得认定为账户可执行');
+    assert.equal(verifyRes.status, 'failed');
+    assert.equal(verifyRes.readiness.accountExecution.status, 'failed');
+    assert.match(verifyRes.error ?? '', /空响应/);
+  });
+
+  it('P2-3: 旧模板未显式配置 allowAgentSubstitution 时默认禁止替换，显式开启后才允许替换', async () => {
+    const dataDir = createTempDir('agent-relay-reg-p2-3-data-');
+    const workspace = createTempDir('agent-relay-reg-p2-3-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('antigravity', { enabled: true, command: process.execPath, argsTemplate: ['-e', "console.log('ok')"], cooldownMs: 0, mode: 'real' });
+    store.updateAgent('codex', { enabled: true, command: process.execPath, argsTemplate: ['-e', "console.log('ok')"], cooldownMs: 0, mode: 'real' });
+    store.updateAgent('claude', { enabled: false });
+    store.updateAgent('deepseek', { enabled: false });
+
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    // Legacy builtin template 'std-dev' does NOT specify allowAgentSubstitution
+    const legacyPreview = await orchestrator.preflightRun({
+      mode: 'pipeline',
+      pipelineId: 'std-dev',
+      prompt: '测试旧模板默认禁止替换',
+      workspacePath: workspace,
+      simulationMode: false,
+      preflightResolutions: [{ stepId: 'implement', action: 'substitute', agentId: 'codex' }],
+    });
+    const implCheck = legacyPreview.steps.find((s) => s.stepId === 'implement');
+    assert.equal(implCheck?.allowAgentSubstitution, false, '旧模板步骤默认不得获得替换 Agent 权限');
+    assert.equal(legacyPreview.canLaunch, false);
+    assert.ok(implCheck?.blockingReasons.some((r) => r.includes('不允许替换')));
+
+    await assert.rejects(
+      () =>
+        orchestrator.startRun({
+          mode: 'pipeline',
+          pipelineId: 'std-dev',
+          prompt: '旧模板强行替换应被后端拒绝',
+          workspacePath: workspace,
+          simulationMode: false,
+          preflightResolutions: [{ stepId: 'implement', action: 'substitute', agentId: 'codex' }],
+        }),
+      /不允许替换/,
+    );
+  });
+
+  it('复审 P1-1: 真实门禁退出码为 0 时仍不得自动放行同一步的自定义 acceptance.criteria，人工批准后才交棒', async () => {
+    const dataDir = createTempDir('agent-relay-r2-p1-1-data-');
+    const workspace = createTempDir('agent-relay-r2-p1-1-ws-');
+    const passGate = path.join(workspace, 'pass-gate.cjs');
+    fs.writeFileSync(passGate, "console.log('LINT_OK'); process.exit(0);", 'utf8');
+
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    let downstreamPrompt = '';
+    registry.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        return {
+          output: '[INTENT: 完成改动]\n[DID: 已通过基础命令]\nGATE_PASS_STILL_NEEDS_CRITERIA_CHECK\n[DONE]',
+          exitCode: 0,
+        };
+      }
+      downstreamPrompt = ctx.prompt;
+      return { output: '[DID: 下游完成]\n[DONE]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证无关门禁通过不放行自定义条件',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'impl-with-both',
+          name: '门禁+自定义验收步',
+          kind: 'handoff',
+          agentId: 'claude',
+          instruction: '实现并满足自定义验收',
+          gateCommand: `"${process.execPath}" "${passGate}"`,
+          acceptance: {
+            requireGatePass: true,
+            criteria: ['确认旧版接口字段完全兼容', '人工确认前端视觉排版'],
+          },
+        },
+        {
+          id: 'downstream',
+          name: '下游步骤',
+          kind: 'handoff',
+          agentId: 'codex',
+          instruction: '继续处理',
+        },
+      ],
+    });
+
+    const paused = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human', '即使真实门禁退出码为 0，也不得自动放行自定义验收条件');
+    assert.equal(paused?.steps[0].latestGateStatus, 'passed');
+    assert.equal(paused?.steps[0].latestGateExitCode, 0);
+    assert.equal(paused?.steps[0].acceptanceStatus, 'unsatisfied');
+    assert.equal(paused?.steps[1].status, 'pending', '自定义条件未核验时下游必须保持等待');
+    assert.ok(paused?.steps[0].evidences?.some((e) => e.source === 'gate_command' && e.verdict === 'passed' && e.exitCode === 0));
+    assert.match(paused?.humanPrompt ?? '', /不能仅凭 \[DONE\]/);
+
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.steps[0].acceptanceStatus, 'satisfied');
+    assert.match(downstreamPrompt, /GATE_PASS_STILL_NEEDS_CRITERIA_CHECK/);
+  });
+
+  it('复审 P1-2: 全局允许回退 (fallback_same_agent) 时，单步 strictModel=true 在桌面待命执行中仍严格拒绝其他模型领取', async (t) => {
+    const dataDir = createTempDir('agent-relay-r2-p1-2-data-');
+    const workspace = createTempDir('agent-relay-r2-p1-2-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace, simCooldownMs: 0, simDelayMs: 5 });
+    t.after(() => appInstance.close());
+
+    await new Promise<void>((resolve) => appInstance.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const mcpToken = fs.readFileSync(path.join(dataDir, 'mcp-token'), 'utf8').trim();
+
+    appInstance.store.updateAgent('antigravity', { driver: 'standby-bridge', enabled: true, cooldownMs: 0, mode: 'real' });
+
+    const run = await appInstance.orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证单步 strictModel 在桌面待命端严格锁定模型',
+      workspacePath: workspace,
+      simulationMode: false,
+      modelFallbackPolicy: 'fallback_same_agent',
+      customSteps: [
+        {
+          id: 'strict-desktop-step',
+          name: '严格锁模型桌面步',
+          kind: 'handoff',
+          agentId: 'antigravity',
+          defaultModel: 'desktop-neon',
+          strictModel: true,
+          instruction: '必须由 desktop-neon 执行',
+        },
+      ],
+    });
+
+    try {
+      // 1. Different-model worker ('desktop-hydrogen') tries to claim -> MUST NOT claim!
+      const wrongModelRes = await fetch(`${baseUrl}/api/mcp/wait-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpToken}` },
+        body: JSON.stringify({
+          workspacePath: workspace,
+          agentId: 'antigravity',
+          workerId: 'wrong-model-worker',
+          modelTag: 'desktop-hydrogen',
+          timeoutMs: 350,
+        }),
+      });
+      assert.equal(wrongModelRes.status, 200);
+      const wrongClaim = (await wrongModelRes.json()) as { wake: boolean; task?: { id: string } };
+      assert.equal(wrongClaim.wake, false, '单步 strictModel=true 时，即使任务级策略为 fallback_same_agent，其他模型也不得领取');
+
+      // 2. Exact-model worker ('desktop-neon') claims and acknowledges -> succeeds!
+      const exactModelRes = await fetch(`${baseUrl}/api/mcp/wait-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpToken}` },
+        body: JSON.stringify({
+          workspacePath: workspace,
+          agentId: 'antigravity',
+          workerId: 'exact-model-worker',
+          modelTag: 'desktop-neon',
+          timeoutMs: 2000,
+        }),
+      });
+      assert.equal(exactModelRes.status, 200);
+      const exactClaim = (await exactModelRes.json()) as {
+        wake: boolean;
+        task?: { id: string; modelFallbackPolicy?: string; requestedModel?: string };
+        claimToken?: string;
+      };
+      assert.equal(exactClaim.wake, true, '精确匹配模型应能正常领取');
+      assert.equal(exactClaim.task?.requestedModel, 'desktop-neon');
+      assert.equal(exactClaim.task?.modelFallbackPolicy, 'strict');
+
+      const ackRes = await fetch(`${baseUrl}/api/mcp/ack-handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpToken}` },
+        body: JSON.stringify({
+          workspacePath: workspace,
+          agentId: 'antigravity',
+          taskId: exactClaim.task!.id,
+          claimToken: exactClaim.claimToken,
+          outcome: 'done',
+          resultSummary: 'exact model done',
+          actualModel: 'desktop-neon',
+        }),
+      });
+      assert.equal(ackRes.status, 200);
+
+      const completed = await appInstance.orchestrator.waitForRunCompletion(run.id);
+      assert.equal(completed?.status, 'completed');
+      assert.equal(completed?.steps[0].actualModel, 'desktop-neon');
+    } finally {
+      await appInstance.orchestrator.cancelRun(run.id);
+    }
+  });
+
+  it('复审 P2-2: doctor.verifyAgentExecution 遇到 [NEED_HUMAN: ...] 响应时必须判定为 failed 而非 verified', async (t) => {
+    const dataDir = createTempDir('agent-relay-r2-p2-2-data-');
+    const workspace = createTempDir('agent-relay-r2-p2-2-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace, simCooldownMs: 0, simDelayMs: 5 });
+    t.after(() => appInstance.close());
+
+    const needHumanCli = appInstance.store.createAgent({
+      id: 'need-human-cli',
+      name: 'NeedHumanCLI',
+      driver: 'custom-cli',
+      command: process.execPath,
+      argsTemplate: ['-e', "console.log('[NEED_HUMAN: 请先完成账户登录]')"],
+      mode: 'real',
+    });
+
+    const verifyRes = await appInstance.doctor.verifyAgentExecution(needHumanCli.id);
+    assert.equal(verifyRes.ok, false, '返回 [NEED_HUMAN] 不得认定为账户可执行');
+    assert.equal(verifyRes.status, 'failed');
+    assert.equal(verifyRes.readiness.accountExecution.status, 'failed');
+    assert.match(verifyRes.error ?? '', /请求人工介入/);
+  });
+
+  it('终审 P1-1: 审查步骤输出通用 [LGTM] 不得跳过未核验的自定义 acceptance.criteria，人工确认后才放行下游', async () => {
+    const dataDir = createTempDir('agent-relay-r3-p1-1-data-');
+    const workspace = createTempDir('agent-relay-r3-p1-1-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    let downstreamPrompt = '';
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      if (step?.stepDefId === 'rev-custom') {
+        return {
+          output: '[INTENT: 审查代码]\n[DID: 代码风格没问题]\nGENERIC_REVIEW_LGTM_VERBATIM\n[LGTM]',
+          exitCode: 0,
+        };
+      }
+      downstreamPrompt = ctx.prompt;
+      return { output: '[DID: 下游完成]\n[DONE]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证通用 [LGTM] 不能跳过自定义条件',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'rev-custom',
+          name: '带自定义条件的审查步',
+          kind: 'review',
+          agentId: 'codex',
+          partnerAgentId: 'claude',
+          maxRounds: 2,
+          instruction: '审查代码',
+          acceptance: {
+            requireReviewLgtm: true,
+            criteria: ['确认生产库迁移脚本包含回滚语句'],
+          },
+        },
+        {
+          id: 'release',
+          name: '下游发布步',
+          kind: 'handoff',
+          agentId: 'antigravity',
+          instruction: '执行发布',
+        },
+      ],
+    });
+
+    const paused = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human', '通用 [LGTM] 不得直接放行未核验的自定义验收条件');
+    assert.equal(paused?.steps[0].acceptanceStatus, 'unsatisfied');
+    assert.equal(paused?.steps[1].status, 'pending', '未通过自定义条件时下游必须保持等待');
+    assert.ok(paused?.steps[0].evidences?.some((e) => e.source === 'review_agent' && e.verdict === 'passed'));
+    assert.match(paused?.humanPrompt ?? '', /通用 \[LGTM\]/);
+
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(completed?.steps[0].acceptanceStatus, 'satisfied');
+    assert.match(downstreamPrompt, /GENERIC_REVIEW_LGTM_VERBATIM/);
+  });
+
+  it('终审 P1-2: 返工第二轮人工审批放行后，下游实际读到第二轮新交接原文而非第一轮旧原文', async () => {
+    const dataDir = createTempDir('agent-relay-r3-p1-2-data-');
+    const workspace = createTempDir('agent-relay-r3-p1-2-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    let implRound = 0;
+    let reviewRound = 0;
+    const reviewPromptsByRound: string[] = [];
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      if (step?.stepDefId === 'impl') {
+        implRound += 1;
+        if (implRound === 1) {
+          return {
+            output: '[INTENT: 第一轮实现]\n[DID: 提交第一版]\nROUND1_STALE_VERBATIM_CONTENT\n[DONE]',
+            exitCode: 0,
+          };
+        }
+        // Round 2 rework pauses for human via [NEED_HUMAN] (or gate/criteria) after persisting Round 2 verbatim
+        return {
+          output: '[INTENT: 第二轮返工修复]\n[DID: 已按审查意见重写 auth.ts]\nROUND2_FRESH_REWORK_VERBATIM_CONTENT\n[NEED_HUMAN: 请人工确认第二轮返工后放行]',
+          exitCode: 0,
+        };
+      }
+      reviewRound += 1;
+      reviewPromptsByRound.push(ctx.prompt);
+      if (reviewRound === 1) {
+        return {
+          output: '[INTENT: 首轮审查]\n[DID: 打回修复 auth.ts]\n请重写 auth.ts\n[CHANGES_REQUESTED]',
+          exitCode: 0,
+        };
+      }
+      return {
+        output: '[INTENT: 复审第二轮]\n[DID: 确认第二轮修改无误]\n[LGTM]',
+        exitCode: 0,
+      };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证返工后人工审批交接刷新为第二轮原文',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'impl', name: '编码实现', kind: 'handoff', agentId: 'claude', instruction: '实现功能' },
+        {
+          id: 'rev',
+          name: '代码审查',
+          kind: 'review',
+          agentId: 'codex',
+          partnerAgentId: 'claude',
+          maxRounds: 3,
+          rejectTargetStepId: 'impl',
+          instruction: '严格复审',
+        },
+      ],
+    });
+
+    // Round 1 impl -> Round 1 review rejects -> Round 2 impl pauses for human
+    const pausedOnRound2 = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(pausedOnRound2?.status, 'waiting_human');
+    assert.equal(pausedOnRound2?.steps[0].round, 2);
+    const round1HandoffPath = pausedOnRound2?.steps[1].handoffFilePath;
+    const round2OutputPath = pausedOnRound2?.steps[0].outputHandoffFilePath;
+    assert.ok(round1HandoffPath && round2OutputPath);
+    assert.notEqual(round1HandoffPath, round2OutputPath, '第二轮应落盘新的交接文件路径');
+
+    // Human approves Round 2 rework -> downstream review MUST receive Round 2 verbatim & path!
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed', completed?.humanPrompt);
+    assert.equal(reviewPromptsByRound.length, 2);
+    assert.match(reviewPromptsByRound[0], /ROUND1_STALE_VERBATIM_CONTENT/);
+    assert.match(reviewPromptsByRound[1], /ROUND2_FRESH_REWORK_VERBATIM_CONTENT/, '第二轮审批放行后，下游必须实际读到第二轮新原文');
+    assert.ok(!reviewPromptsByRound[1].includes('ROUND1_STALE_VERBATIM_CONTENT'), '第二轮下游不得再读到第一轮旧原文');
+    assert.equal(completed?.steps[1].handoffFilePath, round2OutputPath, '下游 handoffFilePath 必须更新为第二轮交接文件');
   });
 });

@@ -165,3 +165,43 @@ export function detectGenericSafetyFluff(text: string): FluffDetectionResult {
     hasActionableDetails,
   };
 }
+
+const MODEL_TEST_CLAIM_PATTERNS: RegExp[] = [
+  /测试(?:已|全部|均已)?通过/,
+  /单测(?:已|全部)?通过/,
+  /门禁(?:已)?通过/,
+  /构建(?:与测试)?(?:已|全部)?通过/,
+  /\ball\s+tests?\s+pass(?:ed|ing)?\b/i,
+  /\btests?\s+pass(?:ed|ing)?\b/i,
+  /\btest\s+suite\s+pass(?:ed)?\b/i,
+  /\bbuild\s+(?:and\s+tests?\s+)?pass(?:ed)?\b/i,
+];
+
+/**
+ * Extract model self-reported test/verification claims from reply prose or [VERIFIED: ...] tags.
+ * These are explicitly labeled as model self-reports and NEVER satisfy a required gate command.
+ */
+export function detectModelTestClaims(text: string): string[] {
+  const claims: string[] = [];
+  const seen = new Set<string>();
+  const parsed = parseProtocolTags(text);
+  for (const v of parsed.verifications) {
+    const clean = v.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      claims.push(clean);
+    }
+  }
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('[VERIFIED')) continue;
+    if (MODEL_TEST_CLAIM_PATTERNS.some((re) => re.test(line))) {
+      const compact = line.slice(0, 140);
+      if (!seen.has(compact)) {
+        seen.add(compact);
+        claims.push(compact);
+      }
+    }
+  }
+  return claims.slice(0, 5);
+}

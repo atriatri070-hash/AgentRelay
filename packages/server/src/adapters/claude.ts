@@ -1,4 +1,4 @@
-import type { AgentConfig } from '@agent-relay/shared';
+import { normalizeTokenUsage, type AgentConfig } from '@agent-relay/shared';
 import {
   type AdapterRunContext,
   type AdapterRunResult,
@@ -22,7 +22,14 @@ export class ClaudeCliAdapter implements AgentAdapter {
           const obj = JSON.parse(line) as {
             type?: string;
             subtype?: string;
+            session_id?: string;
             result?: string;
+            usage?: {
+              input_tokens?: unknown;
+              output_tokens?: unknown;
+              cache_read_input_tokens?: unknown;
+              cache_creation_input_tokens?: unknown;
+            };
             message?: { content?: Array<{ type?: string; text?: string; name?: string }> };
             content_block?: { type?: string; text?: string; name?: string };
           };
@@ -37,7 +44,25 @@ export class ClaudeCliAdapter implements AgentAdapter {
             return null;
           }
           if (obj.type === 'result' && typeof obj.result === 'string') {
-            return { type: 'message', text: obj.result, isFinalChunk: true };
+            const usage = obj.usage
+              ? normalizeTokenUsage({
+                  inputTokens: obj.usage.input_tokens,
+                  cachedInputTokens: obj.usage.cache_read_input_tokens,
+                  cacheCreationInputTokens: obj.usage.cache_creation_input_tokens,
+                  outputTokens: obj.usage.output_tokens,
+                  // Anthropic reports cache_read_input_tokens separately from non-cached input_tokens
+                  cachedInputSeparate: true,
+                  source: 'claude:result',
+                })
+              : undefined;
+            return {
+              type: 'message',
+              text: obj.result,
+              isFinalChunk: true,
+              usage,
+              usageEventKey: `claude:result:${obj.session_id || 'single'}`,
+              isTerminalReceipt: true,
+            };
           }
           if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
             const texts = obj.message.content

@@ -1,4 +1,4 @@
-import type { AgentConfig } from '@agent-relay/shared';
+import { normalizeTokenUsage, type AgentConfig } from '@agent-relay/shared';
 import {
   type AdapterRunContext,
   type AdapterRunResult,
@@ -41,12 +41,31 @@ function parseResultPayload(payload: Record<string, unknown>): CliParsedLine | n
   const status = typeof payload.status === 'string' ? payload.status.toUpperCase() : '';
   const errorText = typeof payload.error === 'string' ? payload.error.trim() : '';
   const responseText = typeof payload.response === 'string' ? payload.response.trimEnd() : '';
+  const convId = typeof payload.conversation_id === 'string' ? payload.conversation_id.trim() : '';
+  const numTurns = typeof payload.num_turns === 'number' ? payload.num_turns : undefined;
+  const rawUsage = (payload.usage && typeof payload.usage === 'object'
+    ? payload.usage
+    : undefined) as Record<string, unknown> | undefined;
+  const usage = rawUsage
+    ? normalizeTokenUsage({
+        inputTokens: rawUsage.input_tokens,
+        cachedInputTokens: rawUsage.cache_read_tokens,
+        outputTokens: rawUsage.output_tokens,
+        // agy CLI reports total_tokens = input_tokens + output_tokens (cache_read_tokens is a subset of input_tokens)
+        cachedInputSeparate: false,
+        source: 'antigravity:result',
+      })
+    : undefined;
+  const usageEventKey = `agy:result:${convId || 'single'}:${numTurns ?? 1}`;
 
   if (status && status !== 'SUCCESS') {
     return {
       type: 'error',
       text: errorText || `Antigravity CLI 执行异常 (${status})`,
       isFinalChunk: false,
+      usage,
+      usageEventKey,
+      isTerminalReceipt: true,
     };
   }
   if (responseText.trim()) {
@@ -54,6 +73,9 @@ function parseResultPayload(payload: Record<string, unknown>): CliParsedLine | n
       type: 'message',
       text: responseText,
       isFinalChunk: true,
+      usage,
+      usageEventKey,
+      isTerminalReceipt: true,
     };
   }
   if (errorText) {
@@ -61,6 +83,9 @@ function parseResultPayload(payload: Record<string, unknown>): CliParsedLine | n
       type: 'error',
       text: errorText,
       isFinalChunk: false,
+      usage,
+      usageEventKey,
+      isTerminalReceipt: true,
     };
   }
   return null;

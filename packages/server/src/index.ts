@@ -25,6 +25,7 @@ export interface ServerAppOptions {
   autoExitOnClose?: boolean;
   idleExitGraceMs?: number;
   initialConnectGraceMs?: number;
+  consoleHeartbeatMs?: number;
   onShutdownRequested?: () => void;
 }
 
@@ -66,6 +67,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   const app = express();
   const consoleToken = randomBytes(32).toString('hex');
   const buildId = consoleBuildId(store.dataDir);
+  const autoExitOnClose = options?.autoExitOnClose ?? false;
   const mcpCredential = loadMcpCredential(store.dataDir);
 
   const server = options?.server ?? http.createServer();
@@ -96,7 +98,10 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
 
   app.use('/api', (req, res, next) => {
     const isHealthCheck = req.method === 'GET' && req.path === '/health';
-    if (isHealthCheck) res.set('X-AgentRelay-Build', buildId);
+    if (isHealthCheck) {
+      res.set('X-AgentRelay-Build', buildId);
+      res.set('X-AgentRelay-Auto-Exit', autoExitOnClose ? '1' : '0');
+    }
     const isMcpTool = req.method === 'POST' && /^\/mcp\//i.test(req.path);
     const authorized = isMcpTool
       ? matchesToken(req.get('Authorization'), `Bearer ${mcpCredential.token}`)
@@ -123,9 +128,20 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   };
   registry.standby.onWorkersChanged = (workers) => broadcast('standby:updated', workers);
 
-  const autoExitOnClose = options?.autoExitOnClose ?? false;
   const idleExitGraceMs = options?.idleExitGraceMs ?? 5000;
   const initialConnectGraceMs = options?.initialConnectGraceMs ?? 30000;
+  const awaitingPong = new WeakSet<WebSocket>();
+  const heartbeat = autoExitOnClose ? setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.readyState !== WebSocket.OPEN || awaitingPong.has(client)) {
+        client.terminate();
+        continue;
+      }
+      awaitingPong.add(client);
+      client.ping();
+    }
+  }, options?.consoleHeartbeatMs ?? 10_000) : undefined;
+  heartbeat?.unref();
   let hadClient = false;
   let closed = false;
   let shutdownTriggered = false;
@@ -202,6 +218,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
   }
 
   wss.on('connection', (socket) => {
+    socket.on('error', () => socket.terminate());
     const hello: WsEnvelope<{ connected: boolean }> = {
       type: 'notification',
       payload: { connected: true },
@@ -212,6 +229,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
     if (autoExitOnClose) {
       hadClient = true;
       clearExitTimers();
+      socket.on('pong', () => awaitingPong.delete(socket));
       socket.once('close', () => {
         queueMicrotask(() => {
           if (closed || shutdownTriggered) return;
@@ -232,6 +250,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
     hubManager,
     gitManager,
     registry,
+    doctor,
     simCooldownMs: options?.simCooldownMs,
     callbacks: {
       onRunUpdated: (run) => broadcast('run:updated', run),
@@ -282,6 +301,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
     closePromise = (async () => {
       closed = true;
       clearExitTimers();
+      clearInterval(heartbeat);
       await orchestrator.close();
       for (const client of wss.clients) {
         client.close();
@@ -387,8 +407,13 @@ if (isMainEntry) {
           redirect: 'error',
         }).catch(() => undefined);
         if (response?.ok && response.headers.get('x-agentrelay-build') === consoleBuildId(dataDir)) {
-          console.log(`[AgentRelay] Already running at ${consoleUrl}`);
-          openBrowser();
+          if (!autoExitOnClose || response.headers.get('x-agentrelay-auto-exit') === '1') {
+            console.log(`[AgentRelay] Already running at ${consoleUrl}`);
+            openBrowser();
+            return;
+          }
+          console.error('[AgentRelay] The existing server is set to stay running. Stop it, then launch AgentRelay again to enable automatic exit.');
+          process.exitCode = 1;
           return;
         }
       }

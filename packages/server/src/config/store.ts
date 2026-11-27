@@ -694,8 +694,28 @@ export class ConfigStore {
       run.hasEarlierEvents = page.before !== undefined;
       if (run.status === 'running' || run.status === 'waiting_worker' || run.status === 'queued' || run.status === 'pausing' || run.status === 'cancelling') {
         changed = true;
+        const recoveredTurns = Array.isArray(run.turns)
+          ? run.turns.map((turn) =>
+              turn.status === 'running'
+                ? {
+                    ...turn,
+                    status: 'unknown' as const,
+                    missingTerminalReceipt: true,
+                    finishedAt: turn.finishedAt ?? new Date().toISOString(),
+                    error: turn.error ?? '服务端重启导致回合中断，结果未知',
+                  }
+                : turn,
+            )
+          : run.turns;
+        const recoveredSteps = run.steps.map((step, idx) =>
+          idx === run.currentStepIndex && step.status === 'running' && Array.isArray(recoveredTurns)
+            ? { ...step, outcomeUnknown: true }
+            : step,
+        );
         return {
           ...run,
+          turns: recoveredTurns,
+          steps: recoveredSteps,
           status: 'paused' as const,
           humanPrompt: run.humanPrompt ?? '服务端曾重启，任务已自动暂停，可手动恢复或取消。',
           updatedAt: new Date().toISOString(),

@@ -27,6 +27,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AcceptanceEvidence,
   AgentConfig,
   AgentEvent,
   AgentEventType,
@@ -34,16 +35,20 @@ import type {
   PipelineStepDef,
   PipelineStepKind,
   PipelineTemplate,
+  PreflightStepResolution,
   ResumeRunRequest,
   RolePreset,
   RunMode,
+  RunPreflightResponse,
   RunRecord,
   StepExecution,
 } from '@agent-relay/shared';
 import {
+  computeRunTelemetrySummary,
   supportsModelSelection,
   type ModelFallbackPolicy,
   type SessionResumeFallbackPolicy,
+  type UsageSummary,
 } from '@agent-relay/shared';
 import { formatTime, getAgentVisual, STEP_STATUS_META } from '../utils/agentStyle';
 import { apiClient } from '../api/client';
@@ -86,6 +91,12 @@ function normalizeStepForSubmit(step: PipelineStepDef): PipelineStepDef {
     instruction: step.instruction,
     maxRounds: step.maxRounds,
     gateCommand: step.gateCommand?.trim() || undefined,
+    gateTimeoutMs: step.gateTimeoutMs,
+    acceptance: step.acceptance,
+    optional: step.optional,
+    allowAgentSubstitution: step.allowAgentSubstitution,
+    fallbackAgentIds: step.fallbackAgentIds,
+    strictModel: step.strictModel,
     rejectTargetStepId: step.kind === 'review' ? step.rejectTargetStepId?.trim() || undefined : undefined,
     outputArtifact: step.outputArtifact?.trim() || undefined,
   };
@@ -108,6 +119,9 @@ function areStepsEqual(a: PipelineStepDef[], b: PipelineStepDef[]): boolean {
       (step.instruction || '') === (other.instruction || '') &&
       step.maxRounds === other.maxRounds &&
       (step.gateCommand || '') === (other.gateCommand || '') &&
+      Boolean(step.optional) === Boolean(other.optional) &&
+      step.allowAgentSubstitution === other.allowAgentSubstitution &&
+      Boolean(step.strictModel) === Boolean(other.strictModel) &&
       (step.rejectTargetStepId || '') === (other.rejectTargetStepId || '') &&
       (step.outputArtifact || '') === (other.outputArtifact || '')
     );
@@ -132,6 +146,48 @@ function sanitizeReviewTargets(steps: PipelineStepDef[]): PipelineStepDef[] {
 
 const PROTOCOL_TAG_REGEX =
   /(\[DONE\]|\[LGTM\]|\[CHANGES_REQUESTED\]|\[HANDOFF\s+@[^\]]+\]|\[NEED_HUMAN:[^\]]+\]|\[PUBLIC_NOTE:[^\]]+\]|\[INTENT:[^\]]+\]|\[DID:[^\]]+\])/g;
+
+function formatDuration(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '未知';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const min = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${min}m ${rem}s`;
+}
+
+function formatUsageLabel(usage?: UsageSummary): { badge: string; detail: string; tone: 'neutral' | 'info' | 'warning' | 'success' } {
+  if (!usage) {
+    return { badge: '未知', detail: '未上报任务用量', tone: 'neutral' };
+  }
+  if (usage.coverage === 'historical') {
+    return { badge: '历史缺数据', detail: usage.note || '历史记录未采集用量', tone: 'neutral' };
+  }
+  if (usage.coverage === 'simulated') {
+    return { badge: '演练模式', detail: '未调用真实模型', tone: 'info' };
+  }
+  if (usage.coverage === 'unknown') {
+    return { badge: '未知', detail: usage.note || '适配器未上报用量', tone: 'neutral' };
+  }
+  const inputPart = `输入 ${(usage.inputTokens ?? 0).toLocaleString()}${
+    usage.cachedInputTokens !== undefined ? `（含缓存 ${usage.cachedInputTokens.toLocaleString()}）` : ''
+  }`;
+  const outputPart = `输出 ${(usage.outputTokens ?? 0).toLocaleString()}`;
+  const totalPart = `合计 ${(usage.totalTokens ?? 0).toLocaleString()}`;
+  if (usage.coverage === 'partial') {
+    return {
+      badge: `部分统计 (${usage.turnsWithUsage}/${usage.totalTurns})`,
+      detail: `${inputPart} · ${outputPart} · ${totalPart}`,
+      tone: 'warning',
+    };
+  }
+  return {
+    badge: '完整统计',
+    detail: `${inputPart} · ${outputPart} · ${totalPart}`,
+    tone: 'success',
+  };
+}
 
 const CODEX_MODELS = [
   ['gpt-6.2-astra', 'GPT-6.2 Astra'],
@@ -192,8 +248,14 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [prompt, setPrompt] = useState<string>('');
   const [launching, setLaunching] = useState<boolean>(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  const [preflight, setPreflight] = useState<RunPreflightResponse | null>(null);
+  const [preflightLoading, setPreflightLoading] = useState<boolean>(false);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [preflightResolutions, setPreflightResolutions] = useState<Record<string, PreflightStepResolution>>({});
+  const [preflightRefreshTick, setPreflightRefreshTick] = useState<number>(0);
 
   const [eventFilter, setEventFilter] = useState<'all' | AgentEventType>('all');
+  const [rawLogsExpanded, setRawLogsExpanded] = useState<boolean>(false);
   const [earlierLog, setEarlierLog] = useState<{ runId: string; events: AgentEvent[]; before?: number }>();
   const [logLoading, setLogLoading] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
@@ -201,6 +263,22 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [hitlNextAgentId, setHitlNextAgentId] = useState<string>('');
   const [hitlSubmitting, setHitlSubmitting] = useState<boolean>(false);
   const [hitlError, setHitlError] = useState<string | null>(null);
+  const [viewerFile, setViewerFile] = useState<{ relPath: string; content: string; loading?: boolean; error?: string } | null>(null);
+
+  const openHubFilePreview = async (relPath: string) => {
+    setViewerFile({ relPath, content: '', loading: true });
+    try {
+      const res = await apiClient.getHubFile(relPath);
+      setViewerFile({ relPath: res.relPath, content: res.content, loading: false });
+    } catch (err) {
+      setViewerFile({
+        relPath,
+        content: '',
+        loading: false,
+        error: err instanceof Error ? err.message : '读取交接原文失败',
+      });
+    }
+  };
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -244,6 +322,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     setSelectedPipelineId(pipelineId);
     const tpl = pipelines.find((p) => p.id === pipelineId);
     setDraftSteps(tpl ? cloneSteps(tpl.steps) : []);
+    setPreflightResolutions({});
     setExpandedInstructions({});
     setSaveTemplateOpen(false);
     setTemplateError(null);
@@ -253,6 +332,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const handleResetFormation = () => {
     if (!selectedPipeline) return;
     setDraftSteps(cloneSteps(selectedPipeline.steps));
+    setPreflightResolutions({});
     setExpandedInstructions({});
     setLaunchError(null);
   };
@@ -264,6 +344,70 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       selectedPipeline.steps.map(normalizeStepForSubmit),
     );
   }, [draftSteps, selectedPipeline]);
+
+  useEffect(() => {
+    if (!launcherExpanded) return;
+    if (mode === 'pipeline' && draftSteps.length === 0) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setPreflightLoading(true);
+      setPreflightError(null);
+      const normalizedDraft = mode === 'pipeline'
+        ? sanitizeReviewTargets(draftSteps).map(normalizeStepForSubmit)
+        : [];
+      const activeResolutions = Object.values(preflightResolutions).filter(
+        (r) => r.action === 'skip' || r.action === 'substitute',
+      );
+      void apiClient
+        .preflightRun({
+          mode,
+          pipelineId: mode === 'pipeline' ? selectedPipelineId || undefined : undefined,
+          customSteps: mode === 'pipeline' && isDraftModified ? normalizedDraft : undefined,
+          preflightResolutions: activeResolutions.length > 0 ? activeResolutions : undefined,
+          entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
+          entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
+          entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
+          modelFallbackPolicy,
+          resumeFallbackPolicy,
+          prompt: prompt.trim() || 'preflight',
+          workspacePath,
+          simulationMode,
+          autoApprove,
+        })
+        .then((res) => {
+          if (!cancelled) setPreflight(res);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setPreflightError(err instanceof Error ? err.message : '发车预检失败');
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setPreflightLoading(false);
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    launcherExpanded,
+    mode,
+    selectedPipelineId,
+    draftSteps,
+    isDraftModified,
+    preflightResolutions,
+    entryAgentId,
+    entryRoleId,
+    entryModel,
+    modelFallbackPolicy,
+    resumeFallbackPolicy,
+    workspacePath,
+    simulationMode,
+    autoApprove,
+    agents,
+    preflightRefreshTick,
+  ]);
 
   const updateDraftStep = (stepId: string, updater: (step: PipelineStepDef) => PipelineStepDef) => {
     setDraftSteps((prev) => sanitizeReviewTargets(prev.map((s) => (s.id === stepId ? updater(s) : s))));
@@ -421,10 +565,15 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       const normalizedDraft = mode === 'pipeline'
         ? sanitizeReviewTargets(draftSteps).map(normalizeStepForSubmit)
         : [];
+      const activeResolutions = Object.values(preflightResolutions).filter(
+        (r) => r.action === 'skip' || r.action === 'substitute',
+      );
       await onLaunchRun({
         mode,
         pipelineId: mode === 'pipeline' ? selectedPipelineId || undefined : undefined,
         customSteps: mode === 'pipeline' && isDraftModified ? normalizedDraft : undefined,
+        preflightResolutions: activeResolutions.length > 0 ? activeResolutions : undefined,
+        preflightFingerprint: preflight?.configFingerprint,
         entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
         entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
         entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
@@ -438,6 +587,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       });
       setPrompt('');
       setEntryModel('');
+      setPreflightResolutions({});
       onToggleLauncher(false);
     } catch (err) {
       setLaunchError(err instanceof Error ? err.message : '发起任务失败');
@@ -487,8 +637,13 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     const events = [...(earlier?.events ?? []), ...(activeRun?.events ?? [])];
     return [...new Map(events.map((event) => [event.id, event])).values()].filter((ev) => ev.type !== 'thinking');
   }, [earlier, activeRun?.events]);
+  const reconnectEvents = useMemo(() => logEvents.filter((ev) => ev.type === 'reconnect'), [logEvents]);
   const filteredEvents = eventFilter === 'all' ? logEvents : logEvents.filter((ev) => ev.type === eventFilter);
   const canLoadEarlier = earlier ? earlier.before !== undefined : activeRun?.hasEarlierEvents;
+  const runTelemetry = useMemo(
+    () => (activeRun ? activeRun.telemetrySummary ?? computeRunTelemetrySummary(activeRun) : null),
+    [activeRun],
+  );
 
   const loadEarlier = async () => {
     if (!activeRun) return;
@@ -1059,7 +1214,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                             </div>
 
                             {isInstructionExpanded && (
-                              <div className="pl-6">
+                              <div className="space-y-2 pl-6">
                                 <textarea
                                   rows={2}
                                   value={s.instruction}
@@ -1072,6 +1227,56 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                                   placeholder="可选：输入本步的细分要求或协议提示（留空则沿用任务总目标或默认审查指令）"
                                   className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
                                 />
+                                <input
+                                  type="text"
+                                  value={s.gateCommand ?? ''}
+                                  onChange={(e) =>
+                                    updateDraftStep(s.id, (step) => ({
+                                      ...step,
+                                      gateCommand: e.target.value || undefined,
+                                    }))
+                                  }
+                                  placeholder="可选：门禁命令（例如 npm test；配置后当前轮次退出码为 0 才自动交棒）"
+                                  className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+                                />
+                                <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--text-secondary)]">
+                                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                                    <input
+                                      type="checkbox"
+                                      checked={s.optional === true}
+                                      onChange={(e) =>
+                                        updateDraftStep(s.id, (step) => ({ ...step, optional: e.target.checked || undefined }))
+                                      }
+                                      className="accent-[var(--accent-primary)]"
+                                    />
+                                    可选步骤（预检不可用时允许跳过）
+                                  </label>
+                                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                                    <input
+                                      type="checkbox"
+                                      checked={s.allowAgentSubstitution === true}
+                                      onChange={(e) =>
+                                        updateDraftStep(s.id, (step) => ({
+                                          ...step,
+                                          allowAgentSubstitution: e.target.checked ? true : undefined,
+                                        }))
+                                      }
+                                      className="accent-[var(--accent-primary)]"
+                                    />
+                                    允许预检替换 Agent
+                                  </label>
+                                  <label className="inline-flex cursor-pointer items-center gap-1.5">
+                                    <input
+                                      type="checkbox"
+                                      checked={s.strictModel === true}
+                                      onChange={(e) =>
+                                        updateDraftStep(s.id, (step) => ({ ...step, strictModel: e.target.checked || undefined }))
+                                      }
+                                      className="accent-[var(--accent-primary)]"
+                                    />
+                                    严格锁定指定模型
+                                  </label>
+                                </div>
                               </div>
                             )}
                           </div>
@@ -1187,6 +1392,169 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               </div>
             )}
 
+            {/* 发车前预检（仅读配置与已有探测，不触发真实模型调用） */}
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)]/70 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[var(--text-primary)]">发车前预检（Preflight）</span>
+                  {preflight && (
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        preflight.canLaunch
+                          ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                          : 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                      }`}
+                    >
+                      {preflight.canLaunch ? '可以发车' : `存在 ${preflight.blockingReasons.length} 项阻塞`}
+                    </span>
+                  )}
+                  <span className="text-[10px] text-[var(--text-muted)]">
+                    仅读取配置与已有探测结果，不消耗模型额度
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={preflightLoading}
+                  onClick={() => setPreflightRefreshTick((t) => t + 1)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <RotateCcw className={`h-3 w-3 ${preflightLoading ? 'animate-spin' : ''}`} />
+                  {preflightLoading ? '预检中…' : '刷新预检'}
+                </button>
+              </div>
+
+              {preflightError && (
+                <div className="mt-2 text-[11px] text-[var(--status-danger)]">{preflightError}</div>
+              )}
+
+              {preflight?.dynamicNote && (
+                <div className="mt-2 rounded bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                  {preflight.dynamicNote}
+                </div>
+              )}
+
+              {preflight && preflight.steps.length > 0 && (
+                <div className="mt-2 space-y-1.5">
+                  {preflight.steps.map((sc) => {
+                    const currentRes = preflightResolutions[sc.stepId];
+                    const isSkipped = currentRes?.action === 'skip' || sc.status === 'skipped';
+                    return (
+                      <div
+                        key={sc.stepId}
+                        className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[var(--text-primary)]">{sc.stepName}</span>
+                            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                              {sc.effectiveAgentName}
+                              {sc.effectiveAgentId !== sc.originalAgentId ? `（替换自 ${sc.originalAgentId}）` : ''}
+                            </span>
+                            {sc.requestedModel && (
+                              <span className="rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
+                                {sc.requestedModel}
+                                {sc.strictModel ? ' · 严格' : ''}
+                              </span>
+                            )}
+                            {sc.readiness && !isSkipped && !simulationMode && (
+                              <span className="text-[10px] text-[var(--text-muted)]">
+                                账户：{sc.readiness.accountExecution.status === 'verified' ? '已验证' : sc.readiness.accountExecution.status === 'failed' ? '验证失败' : '未验证'}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {sc.optional && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreflightResolutions((prev) => {
+                                    const next = { ...prev };
+                                    if (isSkipped) {
+                                      delete next[sc.stepId];
+                                    } else {
+                                      next[sc.stepId] = { stepId: sc.stepId, action: 'skip' };
+                                    }
+                                    return next;
+                                  })
+                                }
+                                className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              >
+                                {isSkipped ? '恢复执行' : '跳过可选步骤'}
+                              </button>
+                            )}
+                            {!isSkipped && sc.allowAgentSubstitution && sc.suggestedSubstituteAgentIds.length > 0 && (sc.status === 'blocked' || currentRes?.action === 'substitute') && (
+                              <select
+                                aria-label={`替换 ${sc.stepName} 的 Agent`}
+                                value={currentRes?.action === 'substitute' ? currentRes.agentId ?? '' : ''}
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  setPreflightResolutions((prev) => {
+                                    const next = { ...prev };
+                                    if (!nextId) {
+                                      delete next[sc.stepId];
+                                    } else {
+                                      next[sc.stepId] = { stepId: sc.stepId, action: 'substitute', agentId: nextId };
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10px] text-[var(--text-primary)]"
+                              >
+                                <option value="">选择备选 Agent…</option>
+                                {sc.suggestedSubstituteAgentIds.map((aid) => {
+                                  const ag = agents.find((a) => a.id === aid);
+                                  return (
+                                    <option key={aid} value={aid}>
+                                      替换为 {ag?.name ?? aid}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            )}
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                sc.status === 'ready'
+                                  ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                                  : sc.status === 'skipped'
+                                    ? 'bg-[var(--bg-active)] text-[var(--text-secondary)]'
+                                    : sc.status === 'warning'
+                                      ? 'bg-[var(--status-warning-soft)] text-[var(--status-warning)]'
+                                      : 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                              }`}
+                            >
+                              {sc.status === 'ready'
+                                ? '就绪'
+                                : sc.status === 'skipped'
+                                  ? '已跳过'
+                                  : sc.status === 'warning'
+                                    ? '可运行（有提示）'
+                                    : '阻塞'}
+                            </span>
+                          </div>
+                        </div>
+
+                        {sc.blockingReasons.length > 0 && (
+                          <div className="mt-1 space-y-0.5 text-[10px] text-[var(--status-danger)]">
+                            {sc.blockingReasons.map((r, i) => (
+                              <div key={i}>• {r}</div>
+                            ))}
+                          </div>
+                        )}
+                        {sc.blockingReasons.length === 0 && sc.warnings.length > 0 && (
+                          <div className="mt-1 space-y-0.5 text-[10px] text-[var(--status-warning)]">
+                            {sc.warnings.map((w, i) => (
+                              <div key={i}>• {w}</div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* 任务 Prompt 输入框 */}
             <div className="flex flex-col gap-2 md:flex-row">
               <textarea
@@ -1198,7 +1566,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               />
               <button
                 type="submit"
-                disabled={launching}
+                disabled={launching || Boolean(preflight && !preflight.canLaunch)}
                 className="inline-flex shrink-0 items-center justify-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent-primary)] px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -1207,8 +1575,20 @@ export const MissionControl: React.FC<MissionControlProps> = ({
             </div>
 
             {launchError && (
-              <div className="rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger)]">
-                {launchError}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger)]">
+                <span>{launchError}</span>
+                {launchError.includes('刷新发车预检') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLaunchError(null);
+                      setPreflightRefreshTick((t) => t + 1);
+                    }}
+                    className="rounded border border-[var(--status-danger)]/40 bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
+                  >
+                    立即刷新预检
+                  </button>
+                )}
               </div>
             )}
           </form>
@@ -1220,8 +1600,9 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         <div className="flex items-center gap-1.5 overflow-x-auto text-xs">
           {(
             [
-              ['all', '全部事件'],
+              ['all', '全部日志'],
               ['activity', '行动简报'],
+              ['reconnect', `重连 (${runTelemetry?.reconnectCount ?? reconnectEvents.length})`],
               ['message', '对话消息'],
               ['tool_call', '工具调用'],
               ['file_changed', '文件变更'],
@@ -1231,7 +1612,10 @@ export const MissionControl: React.FC<MissionControlProps> = ({
             <button
               key={key}
               type="button"
-              onClick={() => setEventFilter(key)}
+              onClick={() => {
+                setEventFilter(key);
+                setRawLogsExpanded(true);
+              }}
               className={`rounded-full px-2.5 py-1 text-[11px] transition ${
                 eventFilter === key
                   ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
@@ -1244,8 +1628,18 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         </div>
 
         {activeRun && (
-          <div className="font-mono text-[11px] text-[var(--text-muted)]">
-            事件数：{filteredEvents.length} / {logEvents.length}
+          <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+            <button
+              type="button"
+              onClick={() => setRawLogsExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              {rawLogsExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+              {rawLogsExpanded ? '收起原始日志' : `展开原始日志 (${Math.max(runTelemetry?.logEventCount ?? 0, logEvents.length)})`}
+            </button>
+            <span>
+              已加载：{filteredEvents.length} / {logEvents.length}
+            </span>
           </div>
         )}
       </div>
@@ -1266,10 +1660,30 @@ export const MissionControl: React.FC<MissionControlProps> = ({
           </div>
         ) : (
           <>
-            {/* 任务指令头卡片 */}
+            {/* 任务指令头卡片 + 任务级调用与用量统计 */}
             <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
-              <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                <span className="font-mono">RUN #{activeRun.id}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono">RUN #{activeRun.id}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      runTelemetry?.usage.coverage === 'historical'
+                        ? 'bg-[var(--bg-active)] text-[var(--text-secondary)]'
+                        : activeRun.simulationMode
+                          ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                          : 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                    }`}
+                  >
+                    {runTelemetry?.usage.coverage === 'historical'
+                      ? '历史记录（缺统计）'
+                      : activeRun.simulationMode
+                        ? '演练运行'
+                        : '真实运行'}
+                  </span>
+                  <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                    任务级统计（套餐余额见账户面板）
+                  </span>
+                </div>
                 <span>{formatTime(activeRun.createdAt)}</span>
               </div>
               <div className="mt-1.5 text-xs leading-relaxed text-[var(--text-primary)]">
@@ -1278,9 +1692,71 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                 </span>
                 {activeRun.prompt}
               </div>
+
+              {runTelemetry && (() => {
+                const usageView = formatUsageLabel(runTelemetry.usage);
+                const totalLogs = Math.max(runTelemetry.logEventCount, logEvents.length);
+                return (
+                  <div className="mt-3 grid grid-cols-2 gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-[11px] lg:grid-cols-4">
+                    <div className="rounded bg-[var(--bg-elevated)]/70 px-2.5 py-1.5">
+                      <div className="text-[10px] text-[var(--text-muted)]">真实 Agent 回合</div>
+                      <div className="mt-0.5 font-mono text-xs font-semibold text-[var(--text-primary)]">
+                        {runTelemetry.usage.coverage === 'historical'
+                          ? '未知（历史记录）'
+                          : activeRun.simulationMode
+                            ? `0 真实 / ${runTelemetry.simulatedTurnCount} 演练`
+                            : `${runTelemetry.realTurnCount} 个回合`}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEventFilter('reconnect');
+                        setRawLogsExpanded(true);
+                      }}
+                      className="rounded bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="text-[10px] text-[var(--text-muted)]">底层重连 / 原始日志</div>
+                      <div className="mt-0.5 font-mono text-xs font-semibold text-[var(--text-primary)]">
+                        {runTelemetry.reconnectCount} 次重连 · {totalLogs} 条日志
+                      </div>
+                    </button>
+
+                    <div className="rounded bg-[var(--bg-elevated)]/70 px-2.5 py-1.5">
+                      <div className="text-[10px] text-[var(--text-muted)]">累计执行耗时</div>
+                      <div className="mt-0.5 font-mono text-xs font-semibold text-[var(--text-primary)]">
+                        {formatDuration(runTelemetry.totalDurationMs)}
+                      </div>
+                    </div>
+
+                    <div className="rounded bg-[var(--bg-elevated)]/70 px-2.5 py-1.5">
+                      <div className="flex items-center justify-between gap-1 text-[10px] text-[var(--text-muted)]">
+                        <span>任务级用量</span>
+                        <span
+                          className={`rounded px-1 py-0.2 text-[9px] font-medium ${
+                            usageView.tone === 'success'
+                              ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                              : usageView.tone === 'warning'
+                                ? 'bg-[var(--status-warning-soft)] text-[var(--status-warning)]'
+                                : usageView.tone === 'info'
+                                  ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                                  : 'bg-[var(--bg-active)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {usageView.badge}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-primary)]" title={usageView.detail}>
+                        {usageView.detail}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
-            {/* 步骤执行与帽子/行动简报概览卡片 */}
+            {/* 步骤执行与帽子/行动简报概览卡片（默认主视图） */}
             {activeRun.steps.length > 0 && (
               <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
                 {activeRun.steps.map((step) => (
@@ -1289,8 +1765,35 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     step={step}
                     agents={agents}
                     roles={roles}
+                    onOpenHubFile={(relPath) => void openHubFilePreview(relPath)}
                   />
                 ))}
+              </div>
+            )}
+
+            {viewerFile && (
+              <div className="rounded-[var(--radius-md)] border border-[var(--accent-primary)]/45 bg-[var(--bg-surface)] p-3.5 text-xs">
+                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+                  <span className="truncate font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
+                    .agent-hub/{viewerFile.relPath}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setViewerFile(null)}
+                    className="rounded border border-[var(--border-default)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    关闭原文
+                  </button>
+                </div>
+                {viewerFile.loading ? (
+                  <div className="py-4 text-center text-[var(--text-muted)]">正在加载完整交接原文…</div>
+                ) : viewerFile.error ? (
+                  <div className="py-3 text-[var(--status-danger)]">{viewerFile.error}</div>
+                ) : (
+                  <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+                    {viewerFile.content}
+                  </pre>
+                )}
               </div>
             )}
 
@@ -1299,31 +1802,74 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                 {activeRun.humanPrompt}
               </p>
             )}
-            {canLoadEarlier && (
-              <button type="button" onClick={() => void loadEarlier()} disabled={logLoading}
-                className="rounded border border-[var(--border-default)] px-3 py-1 text-xs disabled:opacity-50">
-                {logLoading ? '加载中' : '加载更早的日志'}
-              </button>
-            )}
-            {logError && <p role="alert" className="text-xs text-[var(--status-danger)]">{logError}</p>}
-            {filteredEvents.length === 0 ? (
-              <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] py-10 text-center text-xs text-[var(--text-muted)]">
-                暂无匹配的实时事件，等待 Agent 输出中...
+
+            {/* 可折叠原始日志与重连明细区 */}
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/50">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setRawLogsExpanded((v) => !v)}
+                  className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]"
+                >
+                  {rawLogsExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                  <span>
+                    原始日志与事件流（{eventFilter === 'reconnect' ? `重连 ${filteredEvents.length} 条` : `${Math.max(runTelemetry?.logEventCount ?? 0, logEvents.length)} 条`}）
+                  </span>
+                </button>
+                <div className="flex items-center gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEventFilter('reconnect');
+                      setRawLogsExpanded(true);
+                    }}
+                    className="rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    仅看重连 ({runTelemetry?.reconnectCount ?? reconnectEvents.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEventFilter('all');
+                      setRawLogsExpanded((v) => !v);
+                    }}
+                    className="rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    {rawLogsExpanded ? '收起日志' : '展开全部日志'}
+                  </button>
+                </div>
               </div>
-            ) : (
-              filteredEvents.map((ev) => {
-                const matchedStep = activeRun.steps.find((s) => s.id === ev.stepId);
-                return (
-                  <EventRow
-                    key={ev.id}
-                    event={ev}
-                    agents={agents}
-                    roles={roles}
-                    step={matchedStep}
-                  />
-                );
-              })
-            )}
+
+              {rawLogsExpanded && (
+                <div className="space-y-2 border-t border-[var(--border-subtle)] p-3">
+                  {canLoadEarlier && (
+                    <button type="button" onClick={() => void loadEarlier()} disabled={logLoading}
+                      className="rounded border border-[var(--border-default)] px-3 py-1 text-xs disabled:opacity-50">
+                      {logLoading ? '加载中' : '加载更早的日志'}
+                    </button>
+                  )}
+                  {logError && <p role="alert" className="text-xs text-[var(--status-danger)]">{logError}</p>}
+                  {filteredEvents.length === 0 ? (
+                    <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] py-6 text-center text-xs text-[var(--text-muted)]">
+                      暂无匹配的日志事件
+                    </div>
+                  ) : (
+                    filteredEvents.map((ev) => {
+                      const matchedStep = activeRun.steps.find((s) => s.id === ev.stepId);
+                      return (
+                        <EventRow
+                          key={ev.id}
+                          event={ev}
+                          agents={agents}
+                          roles={roles}
+                          step={matchedStep}
+                        />
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
 
             {/* 人工介入审批卡片（waiting_human） */}
             {activeRun.status === 'waiting_human' && (
@@ -1517,13 +2063,39 @@ const StepRoleBadge: React.FC<{
   );
 };
 
+const EVIDENCE_VERDICT_META: Record<
+  AcceptanceEvidence['verdict'],
+  { label: string; className: string }
+> = {
+  passed: { label: '通过', className: 'bg-[var(--status-success-soft)] text-[var(--status-success)]' },
+  approved: { label: '人工放行', className: 'bg-[var(--status-success-soft)] text-[var(--status-success)]' },
+  failed: { label: '失败', className: 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]' },
+  rejected: { label: '打回/拒绝', className: 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]' },
+  timeout: { label: '超时', className: 'bg-[var(--status-warning-soft)] text-[var(--status-warning)]' },
+  not_run: { label: '未运行', className: 'bg-[var(--bg-active)] text-[var(--text-secondary)]' },
+  claimed: { label: '模型自述', className: 'bg-[var(--status-info-soft)] text-[var(--status-info)]' },
+};
+
+const EVIDENCE_SOURCE_LABEL: Record<AcceptanceEvidence['source'], string> = {
+  gate_command: '实测门禁',
+  review_agent: '代码审查',
+  model_self_report: '模型自述',
+  human_approval: '人工审批',
+  output_protocol: '输出验收',
+};
+
 const StepBriefCard: React.FC<{
   step: StepExecution;
   agents: AgentConfig[];
   roles: RolePreset[];
-}> = ({ step, agents, roles }) => {
+  onOpenHubFile?: (relPath: string) => void;
+}> = ({ step, agents, roles, onOpenHubFile }) => {
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
   const visual = getAgentVisual(step.agentId, agents);
   const statusMeta = STEP_STATUS_META[step.status];
+  const evidences = step.evidences ?? [];
+  const hasSelfReport = evidences.some((e) => e.source === 'model_self_report');
+  const handoffLinkPath = step.outputHandoffFilePath || step.handoffFilePath;
 
   return (
     <div
@@ -1536,6 +2108,11 @@ const StepBriefCard: React.FC<{
           <span className="text-[11px] font-medium" style={{ color: visual.color }}>
             {visual.label}
           </span>
+          {step.substitutedFromAgentId && (
+            <span className="rounded bg-[var(--status-warning-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-warning)]">
+              替换自 {step.substitutedFromAgentId}
+            </span>
+          )}
           <StepRoleBadge step={step} roles={roles} />
         </div>
         <span
@@ -1549,6 +2126,9 @@ const StepBriefCard: React.FC<{
         </span>
       </div>
 
+      {step.skippedReason && (
+        <div className="mt-1.5 text-[11px] text-[var(--text-muted)]">{step.skippedReason}</div>
+      )}
       {(step.requestedModel || step.actualModel || step.partnerModel || step.partnerActualModel) && (
         <div className="mt-2 text-[11px] text-[var(--text-secondary)]">
           {(step.requestedModel || step.actualModel) && (
@@ -1559,6 +2139,38 @@ const StepBriefCard: React.FC<{
           )}
         </div>
       )}
+      {(step.turnCount !== undefined || step.durationMs !== undefined || step.usage || step.outcomeUnknown) && (() => {
+        const stepUsage = formatUsageLabel(step.usage);
+        return (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--text-secondary)]">
+            {step.outcomeUnknown && (
+              <span className="rounded bg-[var(--status-warning-soft)] px-1.5 py-0.5 font-semibold text-[var(--status-warning)]">
+                结果未知（缺少终态回执）
+              </span>
+            )}
+            {step.turnCount !== undefined && (
+              <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono">
+                {step.turnCount} 回合
+              </span>
+            )}
+            {(step.reconnectCount ?? 0) > 0 && (
+              <span className="rounded bg-[var(--status-warning-soft)] px-1.5 py-0.5 font-mono text-[var(--status-warning)]">
+                重连 {step.reconnectCount} 次
+              </span>
+            )}
+            {step.durationMs !== undefined && (
+              <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono">
+                耗时 {formatDuration(step.durationMs)}
+              </span>
+            )}
+            {step.usage && (
+              <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono" title={stepUsage.detail}>
+                用量：{stepUsage.badge} · {stepUsage.detail}
+              </span>
+            )}
+          </div>
+        );
+      })()}
       {(step.intent || step.didWhat) && (
         <div className="mt-2 space-y-1.5">
           {step.intent && (
@@ -1575,6 +2187,136 @@ const StepBriefCard: React.FC<{
                 实际干了什么
               </span>
               <span className="text-[var(--text-primary)]">{step.didWhat}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {(evidences.length > 0 || step.latestGateStatus || handoffLinkPath) && (
+        <div className="mt-2 space-y-1.5 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {step.latestGateStatus && (
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                    step.latestGateStatus === 'passed'
+                      ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                      : step.latestGateStatus === 'timeout'
+                        ? 'bg-[var(--status-warning-soft)] text-[var(--status-warning)]'
+                        : step.latestGateStatus === 'not_run'
+                          ? 'bg-[var(--bg-active)] text-[var(--text-secondary)]'
+                          : 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                  }`}
+                >
+                  {step.latestGateStatus === 'passed'
+                    ? `门禁通过 (exit=${step.latestGateExitCode ?? 0})`
+                    : step.latestGateStatus === 'timeout'
+                      ? '门禁超时'
+                      : step.latestGateStatus === 'not_run'
+                        ? '测试未运行'
+                        : `门禁失败 (exit=${step.latestGateExitCode ?? 'err'})`}
+                </span>
+              )}
+              {hasSelfReport && (
+                <span className="rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-info)]">
+                  含模型自述（不可替代实测）
+                </span>
+              )}
+              {step.acceptanceStatus === 'unsatisfied' && (
+                <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
+                  验收未满足
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {handoffLinkPath && onOpenHubFile && (
+                <button
+                  type="button"
+                  onClick={() => onOpenHubFile(handoffLinkPath)}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)] hover:border-[var(--accent-primary)]"
+                >
+                  <FileText className="h-2.5 w-2.5" />
+                  交接原文
+                </button>
+              )}
+              {evidences.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setEvidenceOpen((v) => !v)}
+                  className="inline-flex items-center gap-0.5 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  {evidenceOpen ? <ChevronDown className="h-2.5 w-2.5" /> : <ChevronRight className="h-2.5 w-2.5" />}
+                  证据 ({evidences.length})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {step.acceptanceReason && (
+            <div className="text-[10px] text-[var(--status-danger)]">{step.acceptanceReason}</div>
+          )}
+
+          {evidenceOpen && evidences.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              {evidences.map((ev) => {
+                const vMeta = EVIDENCE_VERDICT_META[ev.verdict];
+                return (
+                  <div
+                    key={ev.id}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-2 py-1.5 text-[10px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="rounded bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[9px] text-[var(--text-muted)]">
+                          R{ev.round}
+                        </span>
+                        <span className={`rounded px-1.5 py-0.2 font-semibold ${vMeta.className}`}>
+                          {vMeta.label}
+                        </span>
+                        <span className="rounded bg-[var(--bg-surface)] px-1 py-0.2 text-[var(--text-secondary)]">
+                          {EVIDENCE_SOURCE_LABEL[ev.source]}
+                        </span>
+                        {ev.exitCode !== undefined && ev.exitCode !== null && (
+                          <span className="font-mono text-[var(--text-muted)]">exit={ev.exitCode}</span>
+                        )}
+                      </div>
+                      {ev.handoffFilePath && onOpenHubFile && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenHubFile(ev.handoffFilePath!)}
+                          className="font-mono text-[10px] text-[var(--accent-primary)] underline"
+                        >
+                          查看本轮原文
+                        </button>
+                      )}
+                    </div>
+                    <div className="mt-1 text-[var(--text-primary)]">{ev.summary}</div>
+                    {ev.command && (
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
+                        $ {ev.command}
+                      </div>
+                    )}
+                    {ev.changedFiles && ev.changedFiles.length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {ev.changedFiles.slice(0, 6).map((f) => (
+                          <span
+                            key={f}
+                            className="rounded bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[9px] text-[var(--text-secondary)]"
+                          >
+                            {f}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {ev.outputExcerpt && (
+                      <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap rounded bg-[var(--bg-code)] p-1.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        {ev.outputExcerpt}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -1734,6 +2476,26 @@ const EventRow: React.FC<{
             {event.content}
           </pre>
         </div>
+      </div>
+    );
+  }
+
+  if (event.type === 'reconnect') {
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)]/50 px-3 py-1.5 text-[11px] text-[var(--status-warning)]">
+        <span className="flex min-w-0 items-center gap-2">
+          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+          <span className="font-semibold">底层重连</span>
+          {event.turnId && (
+            <span className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+              {event.turnId}
+            </span>
+          )}
+          <span className="truncate text-[var(--text-primary)]">{event.content}</span>
+        </span>
+        <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+          {formatTime(event.timestamp)}
+        </span>
       </div>
     );
   }

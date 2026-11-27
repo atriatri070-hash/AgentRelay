@@ -88,12 +88,15 @@ export type AgentEventType =
   | 'need_human'
   | 'done'
   | 'error'
-  | 'status';
+  | 'status'
+  | 'reconnect';
 
 export interface AgentEvent {
   id: string;
   runId: string;
   stepId: string;
+  /** Parent Agent turn ID so stderr/reconnect/log events belong to their original turn */
+  turnId?: string;
   agentId: AgentId;
   type: AgentEventType;
   content: string;
@@ -101,7 +104,266 @@ export interface AgentEvent {
   meta?: Record<string, unknown>;
 }
 
+/**
+ * Task-level token usage normalized across CLI/API adapters.
+ * Semantic contract: `cachedInputTokens` is ALWAYS a subset of `inputTokens`,
+ * so `totalTokens === inputTokens + outputTokens` and cached input is never double-counted.
+ */
+export interface TokenUsage {
+  inputTokens: number;
+  cachedInputTokens?: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedInputSemantics: 'included_in_input';
+  source?: string;
+}
+
+export type UsageCoverage = 'complete' | 'partial' | 'unknown' | 'simulated' | 'historical';
+
+export interface UsageSummary {
+  scope: 'run' | 'step';
+  coverage: UsageCoverage;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  turnsWithUsage: number;
+  totalTurns: number;
+  note?: string;
+}
+
+export type TurnOutcomeStatus = 'running' | 'completed' | 'failed' | 'unknown' | 'aborted';
+
+export interface TurnExecutionRecord {
+  id: string;
+  runId: string;
+  stepId: string;
+  stepDefId: string;
+  round: number;
+  agentId: AgentId;
+  role: 'primary' | 'partner' | 'diplomat' | 'counterpart';
+  driver: AdapterDriverType | 'simulator';
+  requestedModel?: string;
+  actualModel?: string;
+  cliSessionId?: string;
+  resumedSession?: boolean;
+  status: TurnOutcomeStatus;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  reconnectCount: number;
+  logEventCount: number;
+  missingTerminalReceipt?: boolean;
+  usage?: TokenUsage;
+  error?: string;
+}
+
+export interface RunTelemetrySummary {
+  realTurnCount: number;
+  simulatedTurnCount: number;
+  reconnectCount: number;
+  logEventCount: number;
+  totalDurationMs?: number;
+  usage: UsageSummary;
+  metricsScope: 'task';
+}
+
+export function normalizeTokenUsage(raw: {
+  inputTokens?: unknown;
+  cachedInputTokens?: unknown;
+  outputTokens?: unknown;
+  /** Set true only when upstream reports non-cached input separately from cached input (e.g. Anthropic cache_read_input_tokens) */
+  cachedInputSeparate?: boolean;
+  cacheCreationInputTokens?: unknown;
+  source?: string;
+}): TokenUsage | undefined {
+  const toNonNegInt = (v: unknown): number | undefined => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return undefined;
+    return Math.round(v);
+  };
+  const rawInput = toNonNegInt(raw.inputTokens);
+  const rawOutput = toNonNegInt(raw.outputTokens);
+  if (rawInput === undefined && rawOutput === undefined) return undefined;
+
+  const baseInput = rawInput ?? 0;
+  const outputTokens = rawOutput ?? 0;
+  const rawCached = toNonNegInt(raw.cachedInputTokens);
+  const rawCacheCreate = toNonNegInt(raw.cacheCreationInputTokens) ?? 0;
+
+  let inputTokens: number;
+  let cachedInputTokens: number | undefined;
+  if (raw.cachedInputSeparate) {
+    cachedInputTokens = rawCached;
+    inputTokens = baseInput + (rawCached ?? 0) + rawCacheCreate;
+  } else {
+    inputTokens = baseInput;
+    cachedInputTokens = rawCached !== undefined ? Math.min(rawCached, inputTokens) : undefined;
+  }
+
+  return {
+    inputTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    cachedInputSemantics: 'included_in_input',
+    ...(raw.source ? { source: raw.source } : {}),
+  };
+}
+
+export function summarizeTurnsUsage(
+  turns: TurnExecutionRecord[],
+  scope: 'run' | 'step',
+  options?: { simulationMode?: boolean; historical?: boolean },
+): UsageSummary {
+  if (options?.historical) {
+    return {
+      scope,
+      coverage: 'historical',
+      turnsWithUsage: 0,
+      totalTurns: 0,
+      note: '历史记录未采集任务级调用与用量统计',
+    };
+  }
+  const realTurns = turns.filter((t) => t.driver !== 'simulator');
+  if (options?.simulationMode || (turns.length > 0 && realTurns.length === 0)) {
+    return {
+      scope,
+      coverage: 'simulated',
+      turnsWithUsage: 0,
+      totalTurns: turns.length,
+      note: '演练模式未调用真实模型，不产生真实用量',
+    };
+  }
+  if (realTurns.length === 0) {
+    return {
+      scope,
+      coverage: 'unknown',
+      turnsWithUsage: 0,
+      totalTurns: 0,
+      note: '暂无真实模型调用',
+    };
+  }
+
+  const withUsage = realTurns.filter((t): t is TurnExecutionRecord & { usage: TokenUsage } => Boolean(t.usage));
+  if (withUsage.length === 0) {
+    return {
+      scope,
+      coverage: 'unknown',
+      turnsWithUsage: 0,
+      totalTurns: realTurns.length,
+      note: '当前适配器未上报用量数据',
+    };
+  }
+
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cachedSum = 0;
+  let hasCached = false;
+  for (const turn of withUsage) {
+    inputTokens += turn.usage.inputTokens;
+    outputTokens += turn.usage.outputTokens;
+    if (turn.usage.cachedInputTokens !== undefined) {
+      hasCached = true;
+      cachedSum += turn.usage.cachedInputTokens;
+    }
+  }
+  const coverage: UsageCoverage = withUsage.length === realTurns.length ? 'complete' : 'partial';
+  return {
+    scope,
+    coverage,
+    inputTokens,
+    ...(hasCached ? { cachedInputTokens: Math.min(cachedSum, inputTokens) } : {}),
+    outputTokens,
+    totalTokens: inputTokens + outputTokens,
+    turnsWithUsage: withUsage.length,
+    totalTurns: realTurns.length,
+    note:
+      coverage === 'partial'
+        ? `部分统计：${withUsage.length}/${realTurns.length} 个真实回合上报了用量，其余回合缺少数据`
+        : undefined,
+  };
+}
+
+export function computeRunTelemetrySummary(run: Pick<RunRecord, 'turns' | 'simulationMode' | 'events' | 'createdAt' | 'updatedAt' | 'status'>): RunTelemetrySummary {
+  if (!Array.isArray(run.turns)) {
+    return {
+      realTurnCount: 0,
+      simulatedTurnCount: 0,
+      reconnectCount: 0,
+      logEventCount: run.events?.length ?? 0,
+      usage: summarizeTurnsUsage([], 'run', {
+        simulationMode: run.simulationMode,
+        historical: !run.simulationMode,
+      }),
+      metricsScope: 'task',
+    };
+  }
+
+  const realTurns = run.turns.filter((t) => t.driver !== 'simulator');
+  const simulatedTurns = run.turns.filter((t) => t.driver === 'simulator');
+  const reconnectCount = run.turns.reduce((acc, t) => acc + (t.reconnectCount || 0), 0);
+  const logEventCount = run.turns.reduce((acc, t) => acc + (t.logEventCount || 0), 0);
+  const durations = run.turns
+    .map((t) => t.durationMs)
+    .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d >= 0);
+  const totalDurationMs = durations.length > 0 ? durations.reduce((a, b) => a + b, 0) : undefined;
+
+  return {
+    realTurnCount: realTurns.length,
+    simulatedTurnCount: simulatedTurns.length,
+    reconnectCount,
+    logEventCount,
+    totalDurationMs,
+    usage: summarizeTurnsUsage(run.turns, 'run', { simulationMode: run.simulationMode }),
+    metricsScope: 'task',
+  };
+}
+
 export type PipelineStepKind = 'handoff' | 'review' | 'negotiate';
+
+export type EvidenceVerdict =
+  | 'passed'
+  | 'failed'
+  | 'timeout'
+  | 'not_run'
+  | 'claimed'
+  | 'rejected'
+  | 'approved';
+
+export type EvidenceSource =
+  | 'gate_command'
+  | 'review_agent'
+  | 'model_self_report'
+  | 'human_approval'
+  | 'output_protocol';
+
+export interface StepAcceptanceRequirement {
+  /** Require passing gateCommand in current round before auto-handoff */
+  requireGatePass?: boolean;
+  /** Require explicit [LGTM] review in current round */
+  requireReviewLgtm?: boolean;
+  /** Optional human-readable acceptance criteria descriptions */
+  criteria?: string[];
+}
+
+export interface AcceptanceEvidence {
+  id: string;
+  stepId: string;
+  stepDefId: string;
+  round: number;
+  criterion: string;
+  verdict: EvidenceVerdict;
+  source: EvidenceSource;
+  summary: string;
+  command?: string;
+  exitCode?: number | null;
+  durationMs?: number;
+  required: boolean;
+  changedFiles?: string[];
+  handoffFilePath?: string;
+  outputExcerpt?: string;
+  createdAt: string;
+}
 
 export interface PipelineStepDef {
   id: string;
@@ -122,6 +384,18 @@ export interface PipelineStepDef {
   maxRounds?: number;
   /** Optional shell command gate after step succeeds (e.g. npm test) */
   gateCommand?: string;
+  /** Optional gate command timeout in ms (defaults to 60000) */
+  gateTimeoutMs?: number;
+  /** Optional structured acceptance requirements for this step */
+  acceptance?: StepAcceptanceRequirement;
+  /** Optional flag: when true, preflight allows explicitly skipping this step */
+  optional?: boolean;
+  /** Optional flag: when true (or non-empty fallbackAgentIds), preflight allows substituting another Agent (defaults to false) */
+  allowAgentSubstitution?: boolean;
+  /** Optional preferred fallback agent IDs when substituting */
+  fallbackAgentIds?: AgentId[];
+  /** Optional flag: strictly require the specified model even if other models are online */
+  strictModel?: boolean;
   /** Target stepId to loop back to on CHANGES_REQUESTED */
   rejectTargetStepId?: string;
   /** Artifact file relative to .agent-hub/public/ to write/highlight */
@@ -192,13 +466,63 @@ export interface StepExecution {
   maxRounds: number;
   startedAt?: string;
   finishedAt?: string;
+  /** Accumulated execution duration of this step in ms */
+  durationMs?: number;
+  /** Number of real/simulated Agent turns executed for this step */
+  turnCount?: number;
+  /** Underlying transport/CLI reconnect attempts belonging to this step */
+  reconnectCount?: number;
+  /** Raw log events recorded for this step */
+  logEventCount?: number;
+  /** Task-level token usage summary for this step */
+  usage?: UsageSummary;
+  /** True when the latest turn disconnected without a terminal receipt */
+  outcomeUnknown?: boolean;
   summary?: string;
   handoffNote?: string;
   /** Relative path under .agent-hub/ to the full verbatim handoff document for this step */
   handoffFilePath?: string;
+  /** Relative path under .agent-hub/ to the full verbatim output produced by this step */
+  outputHandoffFilePath?: string;
   channelId?: string;
   gateOutput?: string;
+  /** Latest gate execution status for this step */
+  latestGateStatus?: 'not_run' | 'passed' | 'failed' | 'timeout';
+  /** Latest gate command exit code (null when timed out or killed) */
+  latestGateExitCode?: number | null;
+  /** Overall acceptance status for required step criteria */
+  acceptanceStatus?: 'not_configured' | 'satisfied' | 'unsatisfied';
+  /** Concise reason when acceptance is unsatisfied */
+  acceptanceReason?: string;
+  /** Original Agent ID if substituted during preflight */
+  substitutedFromAgentId?: AgentId;
+  /** Explicit skip reason when step.status === 'skipped' */
+  skippedReason?: string;
+  /** Structured per-round acceptance/gate/review/human evidence trail */
+  evidences?: AcceptanceEvidence[];
   error?: string;
+}
+
+export interface PreflightStepResolution {
+  stepId: string;
+  action: 'run' | 'skip' | 'substitute';
+  agentId?: AgentId;
+  model?: string;
+  partnerAgentId?: AgentId;
+  partnerModel?: string;
+}
+
+export interface RunPreflightSnapshot {
+  configFingerprint: string;
+  checkedAt: string;
+  stepDecisions: Array<{
+    stepId: string;
+    stepName: string;
+    action: 'run' | 'skip' | 'substitute';
+    originalAgentId: AgentId;
+    effectiveAgentId: AgentId;
+    requestedModel?: string;
+  }>;
 }
 
 export interface RunRecord {
@@ -209,6 +533,8 @@ export interface RunRecord {
   pipelineName: string;
   /** Snapshot of custom step definitions when launched with customSteps (for restart recovery) */
   customSteps?: PipelineStepDef[];
+  /** Confirmed preflight preview snapshot saved with the run */
+  preflightSnapshot?: RunPreflightSnapshot;
   entryAgentId?: AgentId;
   codexModel?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
@@ -222,6 +548,10 @@ export interface RunRecord {
   maxHops: number;
   hopsUsed: number;
   humanPrompt?: string;
+  /** Individual Agent turn execution records (separated from reconnects and raw log events) */
+  turns?: TurnExecutionRecord[];
+  /** Task-level execution & usage summary (distinct from account quota) */
+  telemetrySummary?: RunTelemetrySummary;
   steps: StepExecution[];
   events: AgentEvent[];
   hasEarlierEvents?: boolean;
@@ -386,6 +716,35 @@ export interface GitDiffResponse {
 
 export type DoctorCheckStatus = 'ready' | 'desktop_only' | 'missing' | 'error';
 
+export type CliInstallStatus = 'installed' | 'desktop_only' | 'missing' | 'not_applicable' | 'error';
+export type ModelDiscoveryStatus = 'discovered' | 'configured_only' | 'failed' | 'not_checked' | 'not_applicable';
+export type AccountExecutionStatus = 'verified' | 'unverified' | 'failed';
+
+export interface AgentReadinessDetail {
+  cliInstall: {
+    status: CliInstallStatus;
+    version?: string;
+    resolvedPath?: string;
+    message: string;
+  };
+  modelDiscovery: {
+    status: ModelDiscoveryStatus;
+    source?: AgentModelDiscoveryResponse['source'];
+    models: string[];
+    defaultModel?: string;
+    error?: string;
+    message: string;
+    checkedAt?: string;
+  };
+  accountExecution: {
+    status: AccountExecutionStatus;
+    verifiedModel?: string;
+    verifiedAt?: string;
+    error?: string;
+    message: string;
+  };
+}
+
 export interface DoctorAgentCheck {
   agentId: AgentId;
   name: string;
@@ -397,6 +756,8 @@ export interface DoctorAgentCheck {
   version?: string;
   installHint: string;
   message: string;
+  /** Three-dimensional readiness breakdown: CLI install, model discovery, and account execution */
+  readiness?: AgentReadinessDetail;
 }
 
 export interface DoctorReport {
@@ -404,6 +765,7 @@ export interface DoctorReport {
   nodeVersion: string;
   gitAvailable: boolean;
   gitVersion?: string;
+  configFingerprint?: string;
   checks: DoctorAgentCheck[];
 }
 
@@ -423,6 +785,51 @@ export interface AgentModelDiscoveryResponse {
   defaultModel?: string;
   models: DiscoveredModel[];
   message: string;
+  error?: string;
+  readiness?: AgentReadinessDetail;
+}
+
+export interface AgentExecutionVerifyResponse {
+  agentId: AgentId;
+  ok: boolean;
+  status: AccountExecutionStatus;
+  verifiedModel?: string;
+  latencyMs: number;
+  message: string;
+  error?: string;
+  readiness: AgentReadinessDetail;
+}
+
+export interface PreflightStepCheck {
+  stepId: string;
+  stepName: string;
+  kind: PipelineStepKind;
+  optional: boolean;
+  allowAgentSubstitution: boolean;
+  originalAgentId: AgentId;
+  effectiveAgentId: AgentId;
+  effectiveAgentName: string;
+  requestedModel?: string;
+  strictModel: boolean;
+  partnerAgentId?: AgentId;
+  partnerModel?: string;
+  status: 'ready' | 'warning' | 'blocked' | 'skipped';
+  blockingReasons: string[];
+  warnings: string[];
+  readiness?: AgentReadinessDetail;
+  suggestedSubstituteAgentIds: AgentId[];
+}
+
+export interface RunPreflightResponse {
+  canLaunch: boolean;
+  mode: RunMode;
+  simulationMode: boolean;
+  configFingerprint: string;
+  checkedAt: string;
+  steps: PreflightStepCheck[];
+  blockingReasons: string[];
+  warnings: string[];
+  dynamicNote?: string;
 }
 
 export interface CreateRunRequest {
@@ -430,6 +837,12 @@ export interface CreateRunRequest {
   pipelineId?: string;
   /** Custom step definitions submitted directly from the visual pipeline editor */
   customSteps?: PipelineStepDef[];
+  /** Confirmed per-step preflight actions (skip optional / substitute agent) */
+  preflightResolutions?: PreflightStepResolution[];
+  /** Config fingerprint from preflight preview; rejected with 409 if agent config changed */
+  preflightFingerprint?: string;
+  /** When true, strictly enforce CLI availability during launch in real mode */
+  enforcePreflight?: boolean;
   entryAgentId?: AgentId;
   /** Model override for Codex CLI turns in this run. */
   codexModel?: string;

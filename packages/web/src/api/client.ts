@@ -1,5 +1,6 @@
 import type {
   AgentConfig,
+  AgentExecutionVerifyResponse,
   AgentModelDiscoveryResponse,
   AntigravityStandbyResult,
   CreateRunRequest,
@@ -11,6 +12,7 @@ import type {
   PublicMessage,
   ResumeRunRequest,
   RolePreset,
+  RunPreflightResponse,
   RunRecord,
   RunEventPage,
   StandbyWorkerInfo,
@@ -201,6 +203,16 @@ export const apiClient = {
   testDoctorAgent: (id: string) =>
     request<DoctorTestResult>(`/api/doctor/test/${encodeURIComponent(id)}`, {
       method: 'POST',
+    }),
+  verifyDoctorAgentExecution: (id: string, model?: string) =>
+    request<AgentExecutionVerifyResponse>(`/api/doctor/verify-execution/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify(model ? { model } : {}),
+    }),
+  preflightRun: (payload: CreateRunRequest) =>
+    request<RunPreflightResponse>('/api/runs/preflight', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   getMcpConfig: () => request<McpBridgeConfig>('/api/mcp/config'),
   getStandbyWorkers: () => request<StandbyWorkerInfo[]>('/api/standby/status'),

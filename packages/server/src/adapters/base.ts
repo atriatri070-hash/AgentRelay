@@ -12,6 +12,7 @@ import type {
   HandoffTask,
   ModelFallbackPolicy,
   PipelineStepKind,
+  TokenUsage,
 } from '@agent-relay/shared';
 
 const execFileAsync = promisify(execFile);
@@ -19,6 +20,8 @@ const execFileAsync = promisify(execFile);
 export interface AdapterRunContext {
   runId: string;
   stepId: string;
+  /** Parent Agent turn ID for attributing stderr, reconnects, and logs */
+  turnId?: string;
   workspacePath: string;
   prompt: string;
   agent: AgentConfig;
@@ -52,6 +55,16 @@ export interface AdapterRunResult {
   actualModel?: string;
   sessionId?: string;
   resumeFailed?: boolean;
+  /** Normalized task-level token usage (cachedInputTokens is a subset of inputTokens) */
+  usage?: TokenUsage;
+  /** Underlying transport/CLI reconnect count within this single turn */
+  reconnectCount?: number;
+  /** Raw log event count within this single turn */
+  logEventCount?: number;
+  /** Wall-clock execution duration of this turn in ms */
+  durationMs?: number;
+  /** True when stream/process disconnected without a terminal completion receipt */
+  missingTerminalReceipt?: boolean;
   error?: string;
   exitCode?: number;
 }
@@ -257,11 +270,50 @@ export interface CliParsedLine {
   text: string;
   isFinalChunk?: boolean;
   actualModel?: string;
+  /** Normalized token usage reported by this line */
+  usage?: TokenUsage;
+  /** Stable deduplication key so duplicate terminal events are counted only once */
+  usageEventKey?: string;
+  /** True when this line represents a terminal completion receipt (e.g. turn.completed / result) */
+  isTerminalReceipt?: boolean;
+  /** True when this line represents an underlying reconnect/retry attempt */
+  isReconnect?: boolean;
 }
 
 export interface CliSpawnOptions {
   ctx: AdapterRunContext;
   parseStdoutLine?: (line: string) => CliParsedLine | null;
+}
+
+const RECONNECT_LINE_PATTERN =
+  /\b(?:re-?connect(?:ing|ed|ion)?|retry(?:ing)?\s+(?:connection|stream|request|transport)|stream\s+(?:disconnected|interrupted|dropped)|connection\s+(?:lost|reset|dropped|closed\s+unexpectedly)|econnreset|etimedout|socket\s+hang\s+up)\b|重连|断开重试|重新连接/i;
+
+const DISCONNECT_ERROR_PATTERN =
+  /\b(?:stream\s+(?:disconnected|interrupted|closed|ended\s+unexpectedly)|connection\s+(?:lost|reset|dropped|closed)|econnreset|socket\s+hang\s+up|unexpected\s+eof|network\s+error|re-?connect(?:ing|ion)?\s+failed)\b|断线|连接中断|网络中断|重连失败/i;
+
+export function isReconnectLogLine(line: string): boolean {
+  return RECONNECT_LINE_PATTERN.test(line);
+}
+
+export function isDisconnectErrorText(text: string): boolean {
+  return DISCONNECT_ERROR_PATTERN.test(text);
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI_ESCAPE_RE = /\x1B\[[0-9;]*[a-zA-Z]/g;
+
+function normalizeReconnectSignature(line: string): { sig: string; attemptKey?: string } {
+  const cleaned = line
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/^\[(?:stderr|stdout|warn|warning|error|info|debug|重连\s*#\d+)\]\s*/gi, '')
+    .replace(/^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s*/i, '')
+    .replace(/^(?:warn|warning|error|info|debug)\s*[:\-|]?\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const attemptMatch = cleaned.match(/\b(\d+\s*\/\s*\d+)\b/) || cleaned.match(/\b(?:attempt|retry)\s*#?\s*(\d+)\b/);
+  const attemptKey = attemptMatch ? attemptMatch[1].replace(/\s+/g, '') : undefined;
+  return { sig: cleaned, attemptKey };
 }
 
 const THINKING_JSON_TYPES = new Set([
@@ -392,20 +444,22 @@ export function isSessionResumeError(errText: string): boolean {
 
 export async function spawnCliProcess(options: CliSpawnOptions): Promise<AdapterRunResult> {
   const { ctx, parseStdoutLine } = options;
-  const { agent, workspacePath, prompt, signal, runId, stepId, onEvent } = ctx;
+  const { agent, workspacePath, prompt, signal, runId, stepId, turnId, onEvent } = ctx;
+  const startedAtMs = Date.now();
 
   const resolved = await resolveCommandPath(agent.command);
-  if (signal?.aborted) return { output: '', error: '任务已取消', exitCode: -1 };
+  if (signal?.aborted) return { output: '', error: '任务已取消', exitCode: -1, durationMs: Date.now() - startedAtMs };
   if (!resolved) {
     const msg = `未找到 CLI 可执行文件 "${agent.command}"，请在 Doctor 中检查安装或切换为演练模式 (simulate)。`;
     onEvent({
       runId,
       stepId,
+      turnId,
       agentId: agent.id,
       type: 'error',
       content: msg,
     });
-    return { output: '', error: msg, exitCode: -1 };
+    return { output: '', error: msg, exitCode: -1, durationMs: Date.now() - startedAtMs };
   }
 
   const { args, passPromptViaStdin } = buildCliArgs(
@@ -427,12 +481,13 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
   onEvent({
     runId,
     stepId,
+    turnId,
     agentId: agent.id,
     type: 'tool_call',
     content: ctx.resumeSessionId
       ? `续接 CLI 会话 (${ctx.resumeSessionId.slice(0, 12)}…): ${path.basename(resolved)}`
       : `启动 CLI: ${path.basename(resolved)} (${agent.driver})`,
-    meta: { command: resolved, resumed: Boolean(ctx.resumeSessionId) },
+    meta: { command: resolved, resumed: Boolean(ctx.resumeSessionId), turnId },
   });
 
   return new Promise<AdapterRunResult>((resolve) => {
@@ -447,9 +502,23 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
 
     const stdoutLines: string[] = [];
     const stderrLines: string[] = [];
+    const stdoutErrorLines: string[] = [];
     const textOutputParts: string[] = [];
+    const seenUsageKeys = new Set<string>();
+    const recentReconnects: Array<{
+      stream: 'stdout' | 'stderr';
+      sig: string;
+      attemptKey?: string;
+      ts: number;
+    }> = [];
     let capturedSessionId: string | undefined = ctx.resumeSessionId;
     let capturedActualModel: string | undefined;
+    let capturedUsage: TokenUsage | undefined;
+    let reconnectCount = 0;
+    let logEventCount = 1; // includes initial tool_call launch event
+    let sawStructuredStream = false;
+    let sawTerminalReceipt = false;
+    let sawDisconnectSignal = false;
     let hasSideEffectOrOutput = false;
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -458,12 +527,74 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     let aborted = false;
     let termination: Promise<void> | undefined;
 
+    const registerReconnect = (stream: 'stdout' | 'stderr', rawText: string): boolean => {
+      const now = Date.now();
+      const { sig, attemptKey } = normalizeReconnectSignature(rawText);
+      const DEDUPE_WINDOW_MS = 1500;
+      // Prune stale entries
+      while (recentReconnects.length > 0 && now - recentReconnects[0].ts > DEDUPE_WINDOW_MS) {
+        recentReconnects.shift();
+      }
+      // Deduplicate mirrored reconnect emitted on both stdout and stderr within short window
+      const isCrossStreamMirror = recentReconnects.some((entry) => {
+        if (entry.stream === stream) return false;
+        if (attemptKey && entry.attemptKey && attemptKey === entry.attemptKey) return true;
+        if (sig && entry.sig) {
+          if (sig === entry.sig) return true;
+          const minLen = Math.min(sig.length, entry.sig.length);
+          if (minLen >= 12 && (sig.includes(entry.sig) || entry.sig.includes(sig))) return true;
+        }
+        return false;
+      });
+      recentReconnects.push({ stream, sig, attemptKey, ts: now });
+      if (isCrossStreamMirror) {
+        return false;
+      }
+      reconnectCount += 1;
+      return true;
+    };
+
+    const recordUsage = (usage: TokenUsage, key?: string, isTerminal?: boolean) => {
+      const dedupeKey = key || (isTerminal ? '__terminal_usage__' : undefined);
+      if (dedupeKey && seenUsageKeys.has(dedupeKey)) {
+        return;
+      }
+      if (dedupeKey) {
+        seenUsageKeys.add(dedupeKey);
+      }
+      if (!capturedUsage) {
+        capturedUsage = { ...usage };
+        return;
+      }
+      const nextInput = capturedUsage.inputTokens + usage.inputTokens;
+      const nextOutput = capturedUsage.outputTokens + usage.outputTokens;
+      const hasCached =
+        capturedUsage.cachedInputTokens !== undefined || usage.cachedInputTokens !== undefined;
+      const nextCached = hasCached
+        ? Math.min((capturedUsage.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0), nextInput)
+        : undefined;
+      capturedUsage = {
+        inputTokens: nextInput,
+        ...(nextCached !== undefined ? { cachedInputTokens: nextCached } : {}),
+        outputTokens: nextOutput,
+        totalTokens: nextInput + nextOutput,
+        cachedInputSemantics: 'included_in_input',
+        source: capturedUsage.source || usage.source,
+      };
+    };
+
     const finish = (result: AdapterRunResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutHandle);
       signal?.removeEventListener('abort', onAbort);
-      resolve(result);
+      resolve({
+        ...result,
+        durationMs: result.durationMs ?? Date.now() - startedAtMs,
+        reconnectCount,
+        logEventCount,
+        usage: result.usage ?? capturedUsage,
+      });
     };
 
     const onAbort = () => {
@@ -483,6 +614,9 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       const trimmed = line.trim();
       if (!trimmed) return;
       stdoutLines.push(trimmed);
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        sawStructuredStream = true;
+      }
       const foundSession = extractSessionIdFromLine(trimmed);
       if (foundSession && foundSession !== capturedSessionId) {
         capturedSessionId = foundSession;
@@ -495,9 +629,28 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
           if (parsed.actualModel && !capturedActualModel) {
             capturedActualModel = parsed.actualModel;
           }
+          if (parsed.isTerminalReceipt) {
+            sawTerminalReceipt = true;
+          }
+          if (parsed.usage) {
+            recordUsage(parsed.usage, parsed.usageEventKey, parsed.isTerminalReceipt);
+          }
           // Hard guard: never emit raw thinking events
           if (parsed.type === 'thinking') {
             return;
+          }
+          const isReconnect = parsed.isReconnect || parsed.type === 'reconnect';
+          if (parsed.type === 'error' || isReconnect) {
+            if (isDisconnectErrorText(parsed.text)) {
+              sawDisconnectSignal = true;
+            }
+            if (parsed.type === 'error') {
+              stdoutErrorLines.push(parsed.text);
+            }
+          }
+          let countedAsReconnect = false;
+          if (isReconnect) {
+            countedAsReconnect = registerReconnect('stdout', parsed.text);
           }
           if (
             parsed.type === 'message' ||
@@ -510,12 +663,19 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
           if (parsed.type === 'message' || parsed.isFinalChunk) {
             textOutputParts.push(parsed.text);
           }
+          logEventCount += 1;
           onEvent({
             runId,
             stepId,
+            turnId,
             agentId: agent.id,
-            type: parsed.type ?? 'message',
+            type: countedAsReconnect ? 'reconnect' : isReconnect ? 'status' : parsed.type ?? 'message',
             content: parsed.text,
+            meta: countedAsReconnect
+              ? { stream: 'stdout', attempt: reconnectCount, turnId }
+              : isReconnect
+                ? { stream: 'stdout', turnId, duplicateOfReconnect: true }
+                : { turnId },
           });
           return;
         }
@@ -524,12 +684,15 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
 
       hasSideEffectOrOutput = true;
       textOutputParts.push(trimmed);
+      logEventCount += 1;
       onEvent({
         runId,
         stepId,
+        turnId,
         agentId: agent.id,
         type: 'message',
         content: trimmed,
+        meta: { turnId },
       });
     };
 
@@ -542,34 +705,51 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       }
     });
 
+    const handleStderrLine = (rawLine: string) => {
+      const t = rawLine.trim();
+      if (!t) return;
+      stderrLines.push(t);
+      if (isDisconnectErrorText(t)) {
+        sawDisconnectSignal = true;
+      }
+      const isReconnect = isReconnectLogLine(t);
+      const countedAsReconnect = isReconnect ? registerReconnect('stderr', t) : false;
+      logEventCount += 1;
+      onEvent({
+        runId,
+        stepId,
+        turnId,
+        agentId: agent.id,
+        type: countedAsReconnect ? 'reconnect' : 'status',
+        content: countedAsReconnect ? `[重连 #${reconnectCount}] ${t}` : `[stderr] ${t}`,
+        meta: countedAsReconnect
+          ? { stream: 'stderr', attempt: reconnectCount, turnId }
+          : isReconnect
+            ? { stream: 'stderr', turnId, duplicateOfReconnect: true }
+            : { stream: 'stderr', turnId },
+      });
+    };
+
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrBuf += chunk.toString('utf8');
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() ?? '';
       for (const line of lines) {
-        const t = line.trim();
-        if (!t) continue;
-        stderrLines.push(t);
-        onEvent({
-          runId,
-          stepId,
-          agentId: agent.id,
-          type: 'status',
-          content: `[stderr] ${t}`,
-        });
+        handleStderrLine(line);
       }
     });
 
     child.on('error', (err) => {
       const msg = `CLI 进程启动失败: ${err.message}`;
-      onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
+      logEventCount += 1;
+      onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId } });
       finish({ output: textOutputParts.join('\n'), error: msg, exitCode: -1 });
     });
 
     child.on('close', async (code) => {
       if (termination) await termination;
       if (stdoutBuf.trim()) handleStdoutLine(stdoutBuf);
-      if (stderrBuf.trim()) stderrLines.push(stderrBuf.trim());
+      if (stderrBuf.trim()) handleStderrLine(stderrBuf);
 
       // When a structured parser is configured, never fall back to raw unfiltered stdoutLines
       // so filtered thinking/reasoning JSON lines can never leak into output.
@@ -585,24 +765,66 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       }
       if (timedOut) {
         const msg = `CLI 执行超时 (${timeoutMs}ms)`;
-        onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
-        finish({ output, actualModel: capturedActualModel, sessionId: capturedSessionId, error: msg, exitCode: code ?? -1 });
-        return;
-      }
-      if (code !== 0) {
-        const stderrDetail = stderrLines.slice(-5).join('\n');
-        const fallbackStdout = !hasSideEffectOrOutput ? stdoutLines.slice(-5).join('\n') : '';
-        const errDetail = stderrDetail || fallbackStdout || `进程退出码 ${code}`;
-        const msg = `CLI 执行失败 (exit=${code}): ${errDetail}`;
-        onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
+        logEventCount += 1;
+        onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId } });
         finish({
           output,
           actualModel: capturedActualModel,
           sessionId: capturedSessionId,
+          missingTerminalReceipt: sawStructuredStream && !sawTerminalReceipt,
+          error: msg,
+          exitCode: code ?? -1,
+        });
+        return;
+      }
+      if (code !== 0) {
+        const stderrDetail = stderrLines.slice(-5).join('\n');
+        const stdoutErrDetail = stdoutErrorLines.slice(-5).join('\n');
+        const fallbackStdout = !hasSideEffectOrOutput ? stdoutLines.slice(-5).join('\n') : '';
+        const errDetail = stderrDetail || stdoutErrDetail || fallbackStdout || `进程退出码 ${code}`;
+        const missingTerminalReceipt =
+          !sawTerminalReceipt &&
+          (sawDisconnectSignal ||
+            reconnectCount > 0 ||
+            isDisconnectErrorText(errDetail) ||
+            (sawStructuredStream && hasSideEffectOrOutput));
+        const msg = missingTerminalReceipt
+          ? `CLI 断线且缺少终态回执 (exit=${code})，结果未知: ${errDetail}`
+          : `CLI 执行失败 (exit=${code}): ${errDetail}`;
+        logEventCount += 1;
+        onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId, missingTerminalReceipt } });
+        finish({
+          output,
+          actualModel: capturedActualModel,
+          sessionId: capturedSessionId,
+          missingTerminalReceipt,
           // Only treat as resume failure when no progress occurred and the error explicitly indicates session/thread invalidity
           resumeFailed: Boolean(ctx.resumeSessionId) && !hasSideEffectOrOutput && isSessionResumeError(errDetail),
           error: msg,
           exitCode: code ?? 1,
+        });
+        return;
+      }
+
+      const combinedErrDetail = [...stderrLines.slice(-5), ...stdoutErrorLines.slice(-5)].join('\n');
+      const missingTerminalOnZero =
+        !sawTerminalReceipt &&
+        (sawDisconnectSignal ||
+          isDisconnectErrorText(combinedErrDetail) ||
+          (reconnectCount > 0 && (sawStructuredStream || !hasSideEffectOrOutput)));
+      if (missingTerminalOnZero) {
+        const msg = combinedErrDetail
+          ? `CLI 断线且缺少终态回执 (exit=0)，结果未知: ${combinedErrDetail}`
+          : 'CLI 断线且缺少终态回执 (exit=0)，结果未知';
+        logEventCount += 1;
+        onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId, missingTerminalReceipt: true } });
+        finish({
+          output,
+          actualModel: capturedActualModel,
+          sessionId: capturedSessionId,
+          missingTerminalReceipt: true,
+          error: msg,
+          exitCode: 0,
         });
         return;
       }

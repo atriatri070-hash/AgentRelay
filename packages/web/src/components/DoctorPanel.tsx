@@ -14,6 +14,9 @@ import {
 } from 'lucide-react';
 import type {
   AgentConfig,
+  AgentExecutionVerifyResponse,
+  AgentModelDiscoveryResponse,
+  AgentReadinessDetail,
   DoctorAgentCheck,
   DoctorCheckStatus,
   DoctorReport,
@@ -61,7 +64,10 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, DoctorTestResult>>({});
+  const [discoveryResults, setDiscoveryResults] = useState<Record<string, AgentModelDiscoveryResponse>>({});
+  const [verifyResults, setVerifyResults] = useState<Record<string, AgentExecutionVerifyResponse>>({});
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -81,8 +87,15 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
   const handleTest = async (id: string) => {
     setTestingId(id);
     try {
-      const res = await apiClient.testDoctorAgent(id);
+      const [res, disc] = await Promise.all([
+        apiClient.testDoctorAgent(id),
+        apiClient.discoverAgentModels(id).catch(() => null),
+      ]);
       setTestResults((prev) => ({ ...prev, [id]: res }));
+      if (disc) {
+        setDiscoveryResults((prev) => ({ ...prev, [id]: disc }));
+      }
+      await onRefreshDoctor().catch(() => undefined);
     } catch (err) {
       setTestResults((prev) => ({
         ...prev,
@@ -93,6 +106,34 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
       }));
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const handleVerifyExecution = async (id: string) => {
+    setVerifyingId(id);
+    try {
+      const res = await apiClient.verifyDoctorAgentExecution(id);
+      setVerifyResults((prev) => ({ ...prev, [id]: res }));
+      await onRefreshDoctor().catch(() => undefined);
+    } catch (err) {
+      setVerifyResults((prev) => ({
+        ...prev,
+        [id]: {
+          agentId: id,
+          ok: false,
+          status: 'failed',
+          latencyMs: 0,
+          message: err instanceof Error ? err.message : '账户执行验证失败',
+          error: err instanceof Error ? err.message : '账户执行验证失败',
+          readiness: {
+            cliInstall: { status: 'error', message: '验证请求异常' },
+            modelDiscovery: { status: 'not_checked', models: [], message: '未检查' },
+            accountExecution: { status: 'failed', message: err instanceof Error ? err.message : '验证失败' },
+          },
+        },
+      }));
+    } finally {
+      setVerifyingId(null);
     }
   };
 
@@ -178,9 +219,13 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
               agents={agents}
               copied={copiedId === check.agentId}
               testing={testingId === check.agentId}
+              verifying={verifyingId === check.agentId}
               testResult={testResults[check.agentId]}
+              discoveryResult={discoveryResults[check.agentId]}
+              verifyResult={verifyResults[check.agentId]}
               onCopy={() => void handleCopy(check.agentId, check.installHint)}
               onTest={() => void handleTest(check.agentId)}
+              onVerifyExecution={() => void handleVerifyExecution(check.agentId)}
             />
           ))}
         </div>
@@ -189,17 +234,70 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
   );
 };
 
+function readinessPillClass(tone: 'success' | 'warning' | 'danger' | 'neutral'): string {
+  if (tone === 'success') return 'bg-[var(--status-success-soft)] text-[var(--status-success)]';
+  if (tone === 'warning') return 'bg-[var(--status-warning-soft)] text-[var(--status-warning)]';
+  if (tone === 'danger') return 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]';
+  return 'bg-[var(--bg-active)] text-[var(--text-secondary)]';
+}
+
 const DoctorCheckCard: React.FC<{
   check: DoctorAgentCheck;
   agents: AgentConfig[];
   copied: boolean;
   testing: boolean;
+  verifying: boolean;
   testResult?: DoctorTestResult;
+  discoveryResult?: AgentModelDiscoveryResponse;
+  verifyResult?: AgentExecutionVerifyResponse;
   onCopy: () => void;
   onTest: () => void;
-}> = ({ check, agents, copied, testing, testResult, onCopy, onTest }) => {
+  onVerifyExecution: () => void;
+}> = ({
+  check,
+  agents,
+  copied,
+  testing,
+  verifying,
+  testResult,
+  discoveryResult,
+  verifyResult,
+  onCopy,
+  onTest,
+  onVerifyExecution,
+}) => {
   const visual = getAgentVisual(check.agentId, agents);
   const meta = STATUS_META[check.status];
+  const readiness: AgentReadinessDetail | undefined =
+    verifyResult?.readiness ?? discoveryResult?.readiness ?? check.readiness;
+
+  const cliBadge = readiness
+    ? readiness.cliInstall.status === 'installed'
+      ? { label: `CLI 已安装${readiness.cliInstall.version ? ` (${readiness.cliInstall.version})` : ''}`, tone: 'success' as const }
+      : readiness.cliInstall.status === 'not_applicable'
+        ? { label: '无需 CLI（API/待命）', tone: 'neutral' as const }
+        : readiness.cliInstall.status === 'desktop_only'
+          ? { label: '仅桌面端', tone: 'warning' as const }
+          : { label: 'CLI 未就绪', tone: 'danger' as const }
+    : null;
+
+  const modelBadge = readiness
+    ? readiness.modelDiscovery.status === 'discovered'
+      ? { label: `模型已发现 (${readiness.modelDiscovery.models.length})`, tone: 'success' as const }
+      : readiness.modelDiscovery.status === 'configured_only'
+        ? { label: `仅手动配置 (${readiness.modelDiscovery.models.length})`, tone: 'warning' as const }
+        : readiness.modelDiscovery.status === 'failed'
+          ? { label: '模型发现失败', tone: 'danger' as const }
+          : { label: '模型未探测', tone: 'neutral' as const }
+    : null;
+
+  const execBadge = readiness
+    ? readiness.accountExecution.status === 'verified'
+      ? { label: '账户已验证可执行', tone: 'success' as const }
+      : readiness.accountExecution.status === 'failed'
+        ? { label: '账户执行验证失败', tone: 'danger' as const }
+        : { label: '账户执行未验证', tone: 'warning' as const }
+    : null;
 
   return (
     <div className="flex flex-col justify-between rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-4">
@@ -243,6 +341,40 @@ const DoctorCheckCard: React.FC<{
         <p className="mt-3 text-xs leading-relaxed text-[var(--text-secondary)]">
           {check.message}
         </p>
+
+        {readiness && (
+          <div className="mt-2.5 space-y-1.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {cliBadge && (
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${readinessPillClass(cliBadge.tone)}`}>
+                  {cliBadge.label}
+                </span>
+              )}
+              {modelBadge && (
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${readinessPillClass(modelBadge.tone)}`}>
+                  {modelBadge.label}
+                </span>
+              )}
+              {execBadge && (
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${readinessPillClass(execBadge.tone)}`}>
+                  {execBadge.label}
+                </span>
+              )}
+            </div>
+            <div className="text-[10px] text-[var(--text-secondary)]">
+              模型探测：{readiness.modelDiscovery.message}
+              {readiness.modelDiscovery.source ? `（来源：${readiness.modelDiscovery.source}）` : ''}
+            </div>
+            {readiness.modelDiscovery.error && (
+              <div className="text-[10px] text-[var(--status-danger)]">
+                发现错误：{readiness.modelDiscovery.error}
+              </div>
+            )}
+            <div className="text-[10px] text-[var(--text-muted)]">
+              账户能力：{readiness.accountExecution.message}
+            </div>
+          </div>
+        )}
 
         {check.resolvedPath && (
           <div className="mt-2 truncate rounded bg-[var(--bg-code)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
@@ -309,20 +441,39 @@ const DoctorCheckCard: React.FC<{
         )}
       </div>
 
-      <div className="mt-3 flex justify-end border-t border-[var(--border-subtle)] pt-3">
-        <button
-          type="button"
-          disabled={testing}
-          onClick={onTest}
-          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-        >
-          {testing ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
-          ) : (
-            <Zap className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          )}
-          {testing ? '测试中...' : '单点连通性测试'}
-        </button>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
+        <span className="text-[10px] text-[var(--text-muted)]">
+          版本与模型检查不消耗额度；真实执行验证会发一次极短测试并可能消耗少量额度
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={testing || verifying}
+            onClick={onTest}
+            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            {testing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
+            ) : (
+              <Zap className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            )}
+            {testing ? '检测中...' : '检测安装与模型'}
+          </button>
+          <button
+            type="button"
+            disabled={verifying || testing}
+            onClick={onVerifyExecution}
+            title="发送一次极短真实模型调用以验证当前账户可执行，可能消耗少量账户额度"
+            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/50 bg-[var(--accent-primary-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent-primary)] transition hover:brightness-110 disabled:opacity-50"
+          >
+            {verifying ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            )}
+            {verifying ? '验证中...' : '验证真实执行（耗少量额度）'}
+          </button>
+        </div>
       </div>
     </div>
   );

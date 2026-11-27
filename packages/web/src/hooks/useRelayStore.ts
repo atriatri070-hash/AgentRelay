@@ -405,15 +405,18 @@ export function useRelayStore() {
   }, []);
 
   useEffect(() => {
+    const restoreFromCache = (event: PageTransitionEvent) => {
+      if (event.persisted) void connectWs();
+    };
+    window.addEventListener('pagehide', disconnectWs);
+    window.addEventListener('pageshow', restoreFromCache);
     void connectWs();
     return () => {
-      connectionGenerationRef.current += 1;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-      }
-      wsRef.current?.close();
+      window.removeEventListener('pagehide', disconnectWs);
+      window.removeEventListener('pageshow', restoreFromCache);
+      disconnectWs();
     };
-  }, [connectWs]);
+  }, [connectWs, disconnectWs]);
 
   useEffect(() => {
     if (activeDirectChannelId) {

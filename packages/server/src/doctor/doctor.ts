@@ -20,7 +20,7 @@ const execFileAsync = promisify(execFile);
 
 const INSTALL_HINTS: Record<string, string> = {
   antigravity:
-    '请安装 Antigravity CLI 并加入 PATH；若仅安装了桌面端，可在 Agent 配置中指定 CLI 路径或暂时开启「演练模式 (simulate)」。',
+    '请运行 `irm https://antigravity.google/cli/install.ps1 | iex`（Windows）或 `curl -fsSL https://antigravity.google/cli/install.sh | sh` 安装 Antigravity CLI (`agy`)，安装后运行一次 `agy` 完成登录。',
   claude:
     '请运行 `npm install -g @anthropic-ai/claude-code` 安装 Claude Code CLI，并执行 `claude login` 完成登录。',
   codex:
@@ -234,7 +234,35 @@ export class EnvironmentDoctor {
       };
     }
 
-    // 5. Generic CLI (antigravity-cli / deepseek-cli / custom-cli)
+    // 5. Antigravity CLI (agy): verify binary + live `agy models` + ~/.gemini/antigravity-cli/settings.json
+    if (agent.driver === 'antigravity-cli') {
+      const versionPart = check.version ? ` (${check.version})` : '';
+      const discovered =
+        connected && check.resolvedPath
+          ? await this.readAntigravityCliModels(check.resolvedPath)
+          : { models: [] as DiscoveredModel[], defaultModel: undefined as string | undefined };
+      const models =
+        discovered.models.length > 0
+          ? discovered.models
+          : (agent.availableModels ?? []).filter((id) => isModelId(id)).map((id) => ({ id, name: id }));
+      return {
+        agentId: agent.id,
+        connected,
+        status: check.status,
+        version: check.version,
+        resolvedPath: check.resolvedPath,
+        source: discovered.models.length > 0 ? 'cli_probe' : 'configured',
+        defaultModel: discovered.defaultModel || agent.model,
+        models,
+        message: connected
+          ? discovered.models.length > 0
+            ? `Antigravity CLI (agy) 已连通${versionPart}，已实时拉取到 ${discovered.models.length} 个可用模型`
+            : `Antigravity CLI (agy) 已连通${versionPart}，但未能拉取在线模型列表（可检查网络或先运行一次 agy 登录）`
+          : check.message,
+      };
+    }
+
+    // 6. Generic CLI (deepseek-cli / custom-cli)
     const fallbackModels: DiscoveredModel[] = (agent.availableModels ?? [])
       .filter((id) => isModelId(id))
       .map((id) => ({ id, name: id }));
@@ -320,6 +348,59 @@ export class EnvironmentDoctor {
       // ignore
     }
     return undefined;
+  }
+
+  private async readAntigravityCliModels(
+    resolvedPath: string,
+  ): Promise<{ models: DiscoveredModel[]; defaultModel?: string }> {
+    const models: DiscoveredModel[] = [];
+    const seen = new Set<string>();
+    try {
+      const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedPath);
+      const { stdout } = await execFileAsync(resolvedPath, ['models'], {
+        timeout: 12_000,
+        windowsHide: true,
+        shell: isBatch,
+      });
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const tabParts = line.split('\t');
+        const slug = (tabParts.length >= 2 ? tabParts[0] : line.split(/\s{2,}/)[0] ?? '').trim();
+        const displayName = (tabParts.length >= 2 ? tabParts.slice(1).join(' ') : line.split(/\s{2,}/).slice(1).join(' ')).trim();
+        if (!slug || !isModelId(slug) || seen.has(slug)) continue;
+        seen.add(slug);
+        models.push({
+          id: slug,
+          name: displayName || slug,
+        });
+      }
+    } catch {
+      // Fall back gracefully when offline or not authenticated yet
+    }
+
+    let defaultModel: string | undefined;
+    try {
+      const settingsPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
+      if (fs.existsSync(settingsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { model?: unknown };
+        if (typeof parsed.model === 'string' && parsed.model.trim()) {
+          const rawSetting = parsed.model.trim();
+          const byLabel = models.find(
+            (m) => m.id === rawSetting || (m.name && m.name.toLowerCase() === rawSetting.toLowerCase()),
+          );
+          if (byLabel) {
+            defaultModel = byLabel.id;
+          } else if (isModelId(rawSetting)) {
+            defaultModel = rawSetting;
+          }
+        }
+      }
+    } catch {
+      // ignore settings parse errors
+    }
+
+    return { models, defaultModel };
   }
 
   private async checkGit(): Promise<{ available: boolean; version?: string }> {

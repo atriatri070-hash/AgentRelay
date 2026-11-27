@@ -5,8 +5,9 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
-import type { RolePreset, WsEnvelope } from '@agent-relay/shared';
-import { buildCliArgs, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
+import { supportsModelSelection, type RolePreset, type WsEnvelope } from '@agent-relay/shared';
+import { parseAntigravityCliLine } from '../adapters/antigravity.js';
+import { buildCliArgs, extractSessionIdFromLine, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
 import { Orchestrator } from '../engine/orchestrator.js';
@@ -2168,5 +2169,141 @@ describe('智能随窗关机与一键关闭服务', () => {
 
     await shutdownPromise;
     assert.equal(shutdownCalls, 1);
+  });
+});
+
+describe('Antigravity CLI (agy) 适配器与参数构建', () => {
+  it('supportsModelSelection 支持 antigravity-cli，且 buildCliArgs 正确注入 --model 与 --conversation', () => {
+    const baseAgent = {
+      id: 'antigravity',
+      name: 'Antigravity',
+      role: '架构师',
+      description: '',
+      driver: 'antigravity-cli' as const,
+      builtin: true,
+      enabled: true,
+      color: '#38bdf8',
+      badge: 'AGY',
+      command: 'agy',
+      argsTemplate: ['-p', '{{prompt}}', '--output-format', 'stream-json', '--model', 'old-model', '--continue'],
+      cooldownMs: 1000,
+      timeoutMs: 60000,
+      systemPrompt: '',
+      mode: 'real' as const,
+    };
+
+    assert.equal(supportsModelSelection(baseAgent), true);
+
+    const fresh = buildCliArgs(baseAgent, 'hello prompt', 'E:\\ws', 'gemini-4-hydrogen-high');
+    assert.equal(fresh.passPromptViaStdin, false);
+    assert.deepEqual(fresh.args, [
+      '-p',
+      'hello prompt',
+      '--output-format',
+      'stream-json',
+      '--continue',
+      '--model',
+      'gemini-4-hydrogen-high',
+    ]);
+
+    const resumed = buildCliArgs(baseAgent, 'follow up', 'E:\\ws', 'gemini-4-neon-high', 'conv-uuid-123');
+    assert.equal(resumed.passPromptViaStdin, false);
+    assert.deepEqual(resumed.args, [
+      '--conversation',
+      'conv-uuid-123',
+      '-p',
+      'follow up',
+      '--output-format',
+      'stream-json',
+      '--model',
+      'gemini-4-neon-high',
+    ]);
+  });
+
+  it('parseAntigravityCliLine 精准解析 stream-json / json，丢弃 thinking 且不重复输出 text_delta', () => {
+    const initLine = JSON.stringify({
+      event: 'init',
+      conversation_id: '781fbf56-1038-429b-91e9-9f6923284d05',
+      init: { cwd: 'E:\\ws', model: 'gemini-4-hydrogen-high', permission_mode: 'request-review' },
+    });
+    assert.equal(extractSessionIdFromLine(initLine), '781fbf56-1038-429b-91e9-9f6923284d05');
+    assert.deepEqual(parseAntigravityCliLine(initLine), {
+      type: 'status',
+      text: 'Antigravity 会话已建立 (781fbf56-103…)',
+      isFinalChunk: false,
+      actualModel: 'gemini-4-hydrogen-high',
+    });
+
+    // Drop thinking / reasoning steps and incremental text_delta
+    assert.equal(
+      parseAntigravityCliLine(
+        JSON.stringify({ event: 'step_update', step_update: { step_type: 'thinking', text_delta: 'secret' } }),
+      ),
+      null,
+    );
+    assert.equal(
+      parseAntigravityCliLine(
+        JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: 'HELLO' } }),
+      ),
+      null,
+    );
+
+    // Tool & file edit events
+    assert.deepEqual(
+      parseAntigravityCliLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            state: 'DONE',
+            step_type: 'tool',
+            tool_name: 'write_to_file',
+            tool_info: { parameters: { TargetFile: 'src/app.ts' } },
+          },
+        }),
+      ),
+      { type: 'file_changed', text: '修改文件: src/app.ts', isFinalChunk: false },
+    );
+    assert.deepEqual(
+      parseAntigravityCliLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            state: 'DONE',
+            step_type: 'tool',
+            tool_name: 'run_command',
+            tool_info: { parameters: { CommandLine: 'npm test' } },
+          },
+        }),
+      ),
+      { type: 'tool_call', text: '执行命令: npm test', isFinalChunk: false },
+    );
+
+    // Terminal result (stream-json & json)
+    const resultLine = JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: '781fbf56-1038-429b-91e9-9f6923284d05',
+        status: 'SUCCESS',
+        response: '[DID: 完成验证]\n[DONE]\n',
+      },
+    });
+    assert.equal(extractSessionIdFromLine(resultLine), '781fbf56-1038-429b-91e9-9f6923284d05');
+    assert.deepEqual(parseAntigravityCliLine(resultLine), {
+      type: 'message',
+      text: '[DID: 完成验证]\n[DONE]',
+      isFinalChunk: true,
+    });
+
+    const errorEnvelope = JSON.stringify({
+      conversation_id: '',
+      status: 'ERROR',
+      response: '',
+      error: 'invalid model selection',
+    });
+    assert.deepEqual(parseAntigravityCliLine(errorEnvelope), {
+      type: 'error',
+      text: 'invalid model selection',
+      isFinalChunk: false,
+    });
   });
 });

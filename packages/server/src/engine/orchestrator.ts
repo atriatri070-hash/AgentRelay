@@ -852,7 +852,10 @@ export class Orchestrator {
     const canAttemptResume =
       role === 'primary' &&
       Boolean(step.cliSessionId) &&
-      (run.simulationMode || agent.driver === 'codex-cli' || agent.driver === 'claude-cli');
+      (run.simulationMode ||
+        agent.driver === 'codex-cli' ||
+        agent.driver === 'claude-cli' ||
+        agent.driver === 'antigravity-cli');
     let activeResumeSessionId = canAttemptResume ? step.cliSessionId : undefined;
     let usedResumeSession = Boolean(activeResumeSessionId);
 

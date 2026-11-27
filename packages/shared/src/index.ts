@@ -64,7 +64,7 @@ export function isModelId(value: unknown): value is string {
 }
 
 export function supportsModelSelection(agent: Pick<AgentConfig, 'driver' | 'argsTemplate'>): boolean {
-  return ['standby-bridge', 'openai-compat', 'codex-cli', 'claude-cli'].includes(agent.driver) ||
+  return ['standby-bridge', 'openai-compat', 'codex-cli', 'claude-cli', 'antigravity-cli'].includes(agent.driver) ||
     agent.argsTemplate.some((arg) => arg.includes('{{model}}'));
 }
 

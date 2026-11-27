@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
@@ -89,6 +90,27 @@ export async function resolveCommandPath(command: string): Promise<string | unde
     const exeMatch = candidates.find((c) => c.toLowerCase().endsWith('.exe'));
     return exeMatch ?? candidates[0];
   } catch {
+    // Fallback to standard Antigravity CLI install paths if PATH has not refreshed yet
+    const lower = trimmed.toLowerCase();
+    if (lower === 'agy' || lower === 'agy.exe' || lower === 'antigravity') {
+      const candidates =
+        process.platform === 'win32'
+          ? [
+              path.join(
+                process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+                'agy',
+                'bin',
+                'agy.exe',
+              ),
+            ]
+          : [
+              path.join(os.homedir(), '.local', 'bin', 'agy'),
+              '/usr/local/bin/agy',
+            ];
+      for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
     return undefined;
   }
 }
@@ -152,9 +174,34 @@ export function buildCliArgs(
     template = ['--resume', resumeSessionId, ...filtered];
   }
 
+  // For antigravity-cli (agy) explicit resume, inject `--conversation <conversationId>`
+  if (resumeSessionId && agent.driver === 'antigravity-cli') {
+    const filtered: string[] = [];
+    for (let i = 0; i < template.length; i += 1) {
+      const arg = template[i];
+      if (arg === '--conversation' || arg === '--resume' || arg === '-r') {
+        i += 1;
+      } else if (
+        arg === '--continue' ||
+        arg === '-c' ||
+        arg.startsWith('--conversation=') ||
+        arg.startsWith('--resume=')
+      ) {
+        // strip conflicting conversation/resume flags
+      } else {
+        filtered.push(arg);
+      }
+    }
+    template = ['--conversation', resumeSessionId, ...filtered];
+  }
+
   const hasPlaceholder = template.some((arg) => arg.includes('{{model}}'));
   if (hasPlaceholder && !model) throw new Error('参数模板要求模型，请设置默认模型或为此步骤选择模型');
-  if (model && !hasPlaceholder && (agent.driver === 'codex-cli' || agent.driver === 'claude-cli')) {
+  if (
+    model &&
+    !hasPlaceholder &&
+    (agent.driver === 'codex-cli' || agent.driver === 'claude-cli' || agent.driver === 'antigravity-cli')
+  ) {
     const separator = template.indexOf('--');
     const limit = separator < 0 ? template.length : separator;
     const options: string[] = [];
@@ -205,9 +252,16 @@ export async function killProcessTree(pid: number | undefined): Promise<void> {
   }
 }
 
+export interface CliParsedLine {
+  type?: AgentEventType;
+  text: string;
+  isFinalChunk?: boolean;
+  actualModel?: string;
+}
+
 export interface CliSpawnOptions {
   ctx: AdapterRunContext;
-  parseStdoutLine?: (line: string) => { type?: AgentEventType; text: string; isFinalChunk?: boolean } | null;
+  parseStdoutLine?: (line: string) => CliParsedLine | null;
 }
 
 const THINKING_JSON_TYPES = new Set([
@@ -285,14 +339,24 @@ export function extractSessionIdFromLine(line: string): string | undefined {
   if (!line.startsWith('{')) return undefined;
   try {
     const obj = JSON.parse(line) as Record<string, unknown>;
+    const nestedResult = obj.result && typeof obj.result === 'object' ? (obj.result as Record<string, unknown>) : undefined;
+    const nestedStep = obj.step_update && typeof obj.step_update === 'object' ? (obj.step_update as Record<string, unknown>) : undefined;
     const candidate =
       typeof obj.thread_id === 'string'
         ? obj.thread_id
-        : typeof obj.session_id === 'string'
-          ? obj.session_id
-          : typeof obj.sessionId === 'string'
-            ? obj.sessionId
-            : undefined;
+        : typeof obj.conversation_id === 'string'
+          ? obj.conversation_id
+          : typeof obj.conversationId === 'string'
+            ? obj.conversationId
+            : typeof obj.session_id === 'string'
+              ? obj.session_id
+              : typeof obj.sessionId === 'string'
+                ? obj.sessionId
+                : typeof nestedResult?.conversation_id === 'string'
+                  ? nestedResult.conversation_id
+                  : typeof nestedStep?.conversation_id === 'string'
+                    ? nestedStep.conversation_id
+                    : undefined;
     return candidate?.trim() || undefined;
   } catch {
     return undefined;
@@ -385,6 +449,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     const stderrLines: string[] = [];
     const textOutputParts: string[] = [];
     let capturedSessionId: string | undefined = ctx.resumeSessionId;
+    let capturedActualModel: string | undefined;
     let hasSideEffectOrOutput = false;
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -427,6 +492,9 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       if (parseStdoutLine) {
         const parsed = parseStdoutLine(trimmed);
         if (parsed) {
+          if (parsed.actualModel && !capturedActualModel) {
+            capturedActualModel = parsed.actualModel;
+          }
           // Hard guard: never emit raw thinking events
           if (parsed.type === 'thinking') {
             return;
@@ -512,13 +580,13 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
           : stdoutLines.join('\n');
 
       if (aborted) {
-        finish({ output, sessionId: capturedSessionId, error: '执行被用户中止', exitCode: code ?? -1 });
+        finish({ output, actualModel: capturedActualModel, sessionId: capturedSessionId, error: '执行被用户中止', exitCode: code ?? -1 });
         return;
       }
       if (timedOut) {
         const msg = `CLI 执行超时 (${timeoutMs}ms)`;
         onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
-        finish({ output, sessionId: capturedSessionId, error: msg, exitCode: code ?? -1 });
+        finish({ output, actualModel: capturedActualModel, sessionId: capturedSessionId, error: msg, exitCode: code ?? -1 });
         return;
       }
       if (code !== 0) {
@@ -529,6 +597,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
         onEvent({ runId, stepId, agentId: agent.id, type: 'error', content: msg });
         finish({
           output,
+          actualModel: capturedActualModel,
           sessionId: capturedSessionId,
           // Only treat as resume failure when no progress occurred and the error explicitly indicates session/thread invalidity
           resumeFailed: Boolean(ctx.resumeSessionId) && !hasSideEffectOrOutput && isSessionResumeError(errDetail),
@@ -541,6 +610,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       finish({
         output,
         summary: output.split(/\r?\n/).slice(-3).join(' ').slice(0, 200),
+        actualModel: capturedActualModel,
         sessionId: capturedSessionId,
         exitCode: 0,
       });

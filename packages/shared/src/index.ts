@@ -132,6 +132,61 @@ export interface UsageSummary {
   note?: string;
 }
 
+export type ContextMode = 'standard' | 'lightweight';
+
+export type PromptDeliveryMode = 'full' | 'lightweight' | 'resume_delta';
+
+/**
+ * Character-count breakdown of the exact prompt sent for a single Agent turn.
+ * Only counts are persisted (never raw prompt bodies).
+ * Invariant: fixedChars + handoffChars + runRecordChars + deltaMessagesChars + taskMetaChars === totalChars.
+ */
+export interface TurnContextBreakdown {
+  mode: PromptDeliveryMode;
+  /** Fixed instructions: agent system prompt, role preset, rules.md, INDEX.md, protocol rules */
+  fixedChars: number;
+  /** Handoff payload (inline verbatim body or compact file reference) */
+  handoffChars: number;
+  /** Run decisions, rejected approaches, verifications, and human constraints */
+  runRecordChars: number;
+  /** Unread public messages (delta) and user-injected feedback */
+  deltaMessagesChars: number;
+  /** Task header, step instruction, and git status summary */
+  taskMetaChars: number;
+  /** Exact character length of the prompt string delivered to the adapter */
+  totalChars: number;
+  /** Number of duplicate entries suppressed within this turn */
+  dedupedItems?: number;
+  /** How upstream handoff was delivered for this turn */
+  handoffDelivery?: 'none' | 'inline' | 'file_ref';
+}
+
+export interface StepSessionBinding {
+  sessionId: string;
+  runId: string;
+  stepId: string;
+  agentId: AgentId;
+  workspacePath: string;
+  driver: AdapterDriverType | 'simulator';
+  lastDeliveredRound: number;
+  lastDeliveredHandoffFilePath?: string;
+  lastRulesHash?: string;
+  lastSystemPromptHash?: string;
+  lastRolePromptHash?: string;
+  lastDecisionsHash?: string;
+  lastHumanConstraintCount?: number;
+  lastRejectedCount?: number;
+  lastDecisionCount?: number;
+  lastVerificationCount?: number;
+  /** Exact runRecord entries already delivered into this session (handles rolling list cap cleanly) */
+  deliveredHumanConstraints?: string[];
+  deliveredRejected?: string[];
+  deliveredDecisions?: string[];
+  deliveredVerifications?: string[];
+  roleId?: string;
+  contextMode?: ContextMode;
+}
+
 export type TurnOutcomeStatus = 'running' | 'completed' | 'failed' | 'unknown' | 'aborted';
 
 export interface TurnExecutionRecord {
@@ -155,6 +210,8 @@ export interface TurnExecutionRecord {
   logEventCount: number;
   missingTerminalReceipt?: boolean;
   usage?: TokenUsage;
+  /** Persisted character-count breakdown of the actual prompt delivered for this turn */
+  contextBreakdown?: TurnContextBreakdown;
   error?: string;
 }
 
@@ -453,10 +510,19 @@ export interface StepExecution {
   standbyRound?: number;
   /** Bound CLI session/thread ID for resuming the exact same step */
   cliSessionId?: string;
+  /** Verified ownership & delivery watermark for incremental session resume */
+  sessionBinding?: StepSessionBinding;
   /** True when the latest turn in this step resumed an existing CLI session */
   resumedSession?: boolean;
   /** True when waiting_human requires retrying this step with a fresh session instead of skipping it */
   awaitingFreshRetry?: boolean;
+  /** Latest human feedback injected via resumeRun (kept distinct from upstream handoff) */
+  humanFeedback?: string;
+  /** Source metadata for the latest handoff attached to this step */
+  handoffSourceStepName?: string;
+  handoffSourceAgentId?: AgentId;
+  handoffSourceRound?: number;
+  handoffHeaderLabel?: string;
   /** Public human-readable brief: what the agent intends to do */
   intent?: string;
   /** Public human-readable brief: what the agent actually did */
@@ -539,6 +605,8 @@ export interface RunRecord {
   codexModel?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
   resumeFallbackPolicy?: SessionResumeFallbackPolicy;
+  /** Context assembly mode: standard (default) or lightweight for simple output tasks */
+  contextMode?: ContextMode;
   handoffRecordPath?: string;
   prompt: string;
   simulationMode: boolean;
@@ -851,6 +919,8 @@ export interface CreateRunRequest {
   entryModel?: string;
   modelFallbackPolicy?: ModelFallbackPolicy;
   resumeFallbackPolicy?: SessionResumeFallbackPolicy;
+  /** Explicit lightweight context option for simple output tasks (defaults to 'standard') */
+  contextMode?: ContextMode;
   /** Role preset ("hat") for the entry agent in dynamic mode */
   entryRoleId?: string;
   /** Per-step role preset overrides: stepDefId -> roleId */

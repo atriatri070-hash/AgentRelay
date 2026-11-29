@@ -31,6 +31,7 @@ import type {
   AgentConfig,
   AgentEvent,
   AgentEventType,
+  ContextMode,
   CreateRunRequest,
   PipelineStepDef,
   PipelineStepKind,
@@ -42,6 +43,7 @@ import type {
   RunPreflightResponse,
   RunRecord,
   StepExecution,
+  TurnExecutionRecord,
 } from '@agent-relay/shared';
 import {
   computeRunTelemetrySummary,
@@ -245,6 +247,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [maxHops, setMaxHops] = useState<number>(6);
   const [autoApprove, setAutoApprove] = useState<boolean>(true);
   const [simulationMode, setSimulationMode] = useState<boolean>(false);
+  const [contextMode, setContextMode] = useState<ContextMode>('standard');
   const [prompt, setPrompt] = useState<string>('');
   const [launching, setLaunching] = useState<boolean>(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -579,6 +582,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
         modelFallbackPolicy,
         resumeFallbackPolicy,
+        contextMode,
         maxHops: mode === 'dynamic' ? maxHops : undefined,
         prompt: prompt.trim(),
         workspacePath,
@@ -762,6 +766,12 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                   onChange={setAutoApprove}
                   label="完成后自动交棒"
                   hint="关闭后，每个步骤完成时都需要审批"
+                />
+                <ToggleSwitch
+                  checked={contextMode === 'lightweight'}
+                  onChange={(next) => setContextMode(next ? 'lightweight' : 'standard')}
+                  label="轻量上下文"
+                  hint="仅发用户指令、本步指令与必要约束（适合简单问答/hello）；含审查或门禁的步骤仍保留必需上下文"
                 />
                 <ToggleSwitch
                   checked={simulationMode}
@@ -1763,6 +1773,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                   <StepBriefCard
                     key={step.id}
                     step={step}
+                    turns={(activeRun.turns ?? []).filter((t) => t.stepId === step.id)}
                     agents={agents}
                     roles={roles}
                     onOpenHubFile={(relPath) => void openHubFilePreview(relPath)}
@@ -2084,16 +2095,31 @@ const EVIDENCE_SOURCE_LABEL: Record<AcceptanceEvidence['source'], string> = {
   output_protocol: '输出验收',
 };
 
+const PROMPT_MODE_LABEL: Record<'full' | 'lightweight' | 'resume_delta', string> = {
+  full: '完整上下文',
+  lightweight: '轻量上下文',
+  resume_delta: '续接增量',
+};
+
+const HANDOFF_DELIVERY_LABEL: Record<'none' | 'inline' | 'file_ref', string> = {
+  none: '无交接',
+  inline: '内联原文',
+  file_ref: '文件路径引用',
+};
+
 const StepBriefCard: React.FC<{
   step: StepExecution;
+  turns?: TurnExecutionRecord[];
   agents: AgentConfig[];
   roles: RolePreset[];
   onOpenHubFile?: (relPath: string) => void;
-}> = ({ step, agents, roles, onOpenHubFile }) => {
+}> = ({ step, turns = [], agents, roles, onOpenHubFile }) => {
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
   const visual = getAgentVisual(step.agentId, agents);
   const statusMeta = STEP_STATUS_META[step.status];
   const evidences = step.evidences ?? [];
+  const turnsWithContext = turns.filter((t) => Boolean(t.contextBreakdown));
   const hasSelfReport = evidences.some((e) => e.source === 'model_self_report');
   const handoffLinkPath = step.outputHandoffFilePath || step.handoffFilePath;
 
@@ -2192,7 +2218,7 @@ const StepBriefCard: React.FC<{
         </div>
       )}
 
-      {(evidences.length > 0 || step.latestGateStatus || handoffLinkPath) && (
+      {(evidences.length > 0 || turnsWithContext.length > 0 || step.latestGateStatus || handoffLinkPath) && (
         <div className="mt-2 space-y-1.5 border-t border-[var(--border-subtle)] pt-2 text-[11px]">
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2240,6 +2266,16 @@ const StepBriefCard: React.FC<{
                   交接原文
                 </button>
               )}
+              {turnsWithContext.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setContextOpen((v) => !v)}
+                  className="inline-flex items-center gap-0.5 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  {contextOpen ? <ChevronDown className="h-2.5 w-2.5" /> : <ChevronRight className="h-2.5 w-2.5" />}
+                  上下文构成 ({turnsWithContext.length})
+                </button>
+              )}
               {evidences.length > 0 && (
                 <button
                   type="button"
@@ -2255,6 +2291,70 @@ const StepBriefCard: React.FC<{
 
           {step.acceptanceReason && (
             <div className="text-[10px] text-[var(--status-danger)]">{step.acceptanceReason}</div>
+          )}
+
+          {contextOpen && turnsWithContext.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              {turnsWithContext.map((turn, idx) => {
+                const cb = turn.contextBreakdown!;
+                return (
+                  <div
+                    key={turn.id}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-2 py-1.5 text-[10px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="rounded bg-[var(--bg-surface)] px-1 py-0.2 font-mono text-[9px] text-[var(--text-muted)]">
+                          R{turn.round} · #{idx + 1}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.2 font-medium ${
+                            cb.mode === 'resume_delta'
+                              ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                              : cb.mode === 'lightweight'
+                                ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                          }`}
+                        >
+                          {PROMPT_MODE_LABEL[cb.mode]}
+                        </span>
+                        {cb.handoffDelivery && cb.handoffDelivery !== 'none' && (
+                          <span className="rounded bg-[var(--bg-surface)] px-1 py-0.2 text-[9px] text-[var(--text-muted)]">
+                            {HANDOFF_DELIVERY_LABEL[cb.handoffDelivery]}
+                          </span>
+                        )}
+                        {(cb.dedupedItems ?? 0) > 0 && (
+                          <span className="rounded bg-[var(--status-success-soft)] px-1 py-0.2 text-[9px] text-[var(--status-success)]">
+                            已去重 {cb.dedupedItems} 项
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono font-semibold text-[var(--text-primary)]">
+                        合计 {cb.totalChars} 字符
+                      </span>
+                    </div>
+
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                      <span>固定说明 {cb.fixedChars}</span>
+                      <span>交接正文 {cb.handoffChars}</span>
+                      <span>运行记录 {cb.runRecordChars}</span>
+                      <span>新增消息 {cb.deltaMessagesChars}</span>
+                      <span>任务指令 {cb.taskMetaChars}</span>
+                    </div>
+
+                    {turn.usage && (
+                      <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">
+                        真实用量：输入 {turn.usage.inputTokens}
+                        {turn.usage.cachedInputTokens !== undefined
+                          ? `（含缓存 ${turn.usage.cachedInputTokens}）`
+                          : ''}
+                        {' · '}输出 {turn.usage.outputTokens}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           )}
 
           {evidenceOpen && evidences.length > 0 && (

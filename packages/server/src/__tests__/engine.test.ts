@@ -1267,12 +1267,14 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
     assert.ok(handoff1Content.includes(CRITICAL_HEAD_RULE));
     assert.ok(handoff1Content.includes(LONG_FILLER));
 
-    // 2. 超长原文 (>4000)：review 步既收到开头关键限制原句，也收到必读完整文件路径，且磁盘文件 100% 完整无删减
-    assert.ok(capturedPrompts.review.includes(SECOND_HEAD_RULE), '超长交接也必须保留开头关键原句');
-    assert.ok(capturedPrompts.review.includes('动手前必须先读取完整文件'), '超长交接应提示必读完整交接文件');
+    // 2. 超长原文 (>4000)：CLI 接收方收到精简文件路径与必读提示（不重复内联数千字正文），且磁盘文件 100% 完整无删减
     const reviewStep = completed.steps.find((s) => s.stepDefId === 'review')!;
     assert.ok(reviewStep.handoffFilePath?.startsWith(`runs/${run.id}/handoffs/02-implement.md`));
+    assert.ok(capturedPrompts.review.includes(`.agent-hub/${reviewStep.handoffFilePath}`), '超长交接必须给出最新完整文件路径');
+    assert.ok(capturedPrompts.review.includes('动手前必须先读取完整文件'), '超长交接应提示必读完整交接文件');
+    assert.ok(!capturedPrompts.review.includes(VERY_LONG_FILLER), '超长交接不应再把数千字长正文重复内联进 CLI Prompt');
     const handoff2Content = hub.readHubFile(ws, reviewStep.handoffFilePath!);
+    assert.ok(handoff2Content.includes(SECOND_HEAD_RULE), '落盘文件必须 100% 保留开头关键原句');
     assert.ok(handoff2Content.includes(VERY_LONG_FILLER), '落盘文件必须保存 100% 完整原文');
 
     // 3. 界面看简报（step.summary 与公共区消息不包含大段刷屏原文）
@@ -3790,5 +3792,973 @@ describe('GPT 审查回归测试 (5 P1 + 3 P2)', () => {
     assert.match(reviewPromptsByRound[1], /ROUND2_FRESH_REWORK_VERBATIM_CONTENT/, '第二轮审批放行后，下游必须实际读到第二轮新原文');
     assert.ok(!reviewPromptsByRound[1].includes('ROUND1_STALE_VERBATIM_CONTENT'), '第二轮下游不得再读到第一轮旧原文');
     assert.equal(completed?.steps[1].handoffFilePath, round2OutputPath, '下游 handoffFilePath 必须更新为第二轮交接文件');
+  });
+});
+
+describe('Phase 1: 同轮提示词去重、轻量上下文、API 上限拦截与上下文构成统计', () => {
+  it('轻量上下文模式：单 Agent hello 仅调用一次且无无关项目历史；两棒独立 hello 两位均执行，且含门禁/审查的步骤自动保留完整上下文', async () => {
+    const dataDir = createTempDir('agent-relay-p1-light-data-');
+    const workspace = createTempDir('agent-relay-p1-light-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    hubManager.initHub(workspace);
+    hubManager.updateRules(workspace, '# 庞大历史项目规则\nSECRET_REPO_RULE_SHOULD_NOT_APPEAR_IN_HELLO');
+    hubManager.appendPublicMessage(workspace, {
+      authorId: 'human',
+      authorName: '人类指挥官',
+      kind: 'broadcast',
+      content: 'UNRELATED_HISTORY_BROADCAST_XYZ',
+    });
+
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const seenCalls: Array<{ agentId: string; prompt: string }> = [];
+    registry.execute = async (ctx) => {
+      seenCalls.push({ agentId: ctx.agent.id, prompt: ctx.prompt });
+      return { output: `hello from ${ctx.agent.id}\n[DONE]`, exitCode: 0 };
+    };
+
+    // 1. Single Agent hello in lightweight mode
+    const run1 = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '请只回复 hello',
+      workspacePath: workspace,
+      simulationMode: false,
+      contextMode: 'lightweight',
+      customSteps: [{ id: 's1', name: '单棒问候', kind: 'handoff', agentId: 'codex', instruction: '回复 hello' }],
+    });
+    const done1 = await orchestrator.waitForRunCompletion(run1.id);
+    assert.equal(done1?.status, 'completed');
+    assert.equal(seenCalls.length, 1, '单 Agent hello 只启动一次调用');
+    assert.ok(!seenCalls[0].prompt.includes('SECRET_REPO_RULE_SHOULD_NOT_APPEAR_IN_HELLO'), '轻量模式不应注入无关 rules.md');
+    assert.ok(!seenCalls[0].prompt.includes('UNRELATED_HISTORY_BROADCAST_XYZ'), '轻量模式不应注入无关项目历史消息');
+    assert.ok(seenCalls[0].prompt.includes('请只回复 hello'));
+    const cb1 = done1?.turns?.[0].contextBreakdown;
+    assert.ok(cb1);
+    assert.equal(cb1.mode, 'lightweight');
+    assert.equal(
+      cb1.fixedChars + cb1.handoffChars + cb1.runRecordChars + cb1.deltaMessagesChars + cb1.taskMetaChars,
+      cb1.totalChars,
+    );
+    assert.equal(cb1.totalChars, seenCalls[0].prompt.length, '上下文构成总字符数必须与实际发出 prompt 长度严格一致');
+    // Unread workspace history was NOT consumed by lightweight mode
+    const unreadAfterLight = hubManager.getUnreadPublicDelta(workspace, 'codex');
+    assert.ok(
+      unreadAfterLight.some((m) => m.content === 'UNRELATED_HISTORY_BROADCAST_XYZ'),
+      '轻量模式不应推进未送达的公共区未读游标',
+    );
+
+    // 2. Two independent hello steps -> both agents execute!
+    seenCalls.length = 0;
+    const run2 = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '两位各自回复 hello',
+      workspacePath: workspace,
+      simulationMode: false,
+      contextMode: 'lightweight',
+      customSteps: [
+        { id: 'h1', name: '第一棒 hello', kind: 'handoff', agentId: 'antigravity', instruction: '回复 hello' },
+        { id: 'h2', name: '第二棒 hello', kind: 'handoff', agentId: 'codex', instruction: '回复 hello' },
+      ],
+    });
+    const done2 = await orchestrator.waitForRunCompletion(run2.id);
+    assert.equal(done2?.status, 'completed');
+    assert.deepEqual(seenCalls.map((c) => c.agentId), ['antigravity', 'codex'], '两棒独立 hello 必须两位都执行');
+    assert.ok(seenCalls.every((c) => !c.prompt.includes('SECRET_REPO_RULE_SHOULD_NOT_APPEAR_IN_HELLO')));
+
+    // 3. Step with review/gate under lightweight run still carries full required context
+    seenCalls.length = 0;
+    registry.execute = async (ctx) => {
+      seenCalls.push({ agentId: ctx.agent.id, prompt: ctx.prompt });
+      return { output: '[DID: 已审查]\n[LGTM]', exitCode: 0 };
+    };
+    const run3 = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '审查代码规范',
+      workspacePath: workspace,
+      simulationMode: false,
+      contextMode: 'lightweight',
+      customSteps: [{ id: 'rev', name: '代码审查', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', instruction: '严格审查' }],
+    });
+    const done3 = await orchestrator.waitForRunCompletion(run3.id);
+    assert.equal(done3?.status, 'completed');
+    assert.ok(seenCalls[0].prompt.includes('SECRET_REPO_RULE_SHOULD_NOT_APPEAR_IN_HELLO'), '审查步骤即使在轻量运行中也必须保留完整项目规范');
+    assert.equal(done3?.turns?.[0].contextBreakdown?.mode, 'full');
+  });
+
+  it('同轮去重：短交接与运行决策/公共区简报内容重复时只注入一次，同时保留所有独立约束与广播', async () => {
+    const dataDir = createTempDir('agent-relay-p1-dedup-data-');
+    const workspace = createTempDir('agent-relay-p1-dedup-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    hubManager.initHub(workspace);
+    hubManager.appendPublicMessage(workspace, {
+      authorId: 'human',
+      authorName: '人类指挥官',
+      kind: 'broadcast',
+      content: 'INDEPENDENT_HUMAN_BROADCAST_MUST_STAY',
+    });
+
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const DUP_FACT = '已完成 auth.ts 第 42 行空值修复并通过边界检查';
+    let step2Prompt = '';
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      if (step?.stepDefId === 's1') {
+        return {
+          output: [
+            `[INTENT: 修复空值问题]`,
+            `[DID: ${DUP_FACT}]`,
+            `[DECISION: ${DUP_FACT}]`,
+            `[REJECTED: 禁止直接吞掉 TokenExpiredError 异常]`,
+            `[DONE]`,
+          ].join('\n'),
+          exitCode: 0,
+        };
+      }
+      step2Prompt = ctx.prompt;
+      return { output: '[DID: 已核对]\n[DONE]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证同轮去重且保留独立限制',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 's1', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '修复空值' },
+        { id: 's2', name: '验收', kind: 'handoff', agentId: 'codex', instruction: '验收修改' },
+      ],
+    });
+    const done = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(done?.status, 'completed');
+
+    // DUP_FACT appears inside step1's inlined handoff, so runRecord & deltaMessages must NOT repeat DUP_FACT again!
+    const deltaSectionIdx = step2Prompt.indexOf('=== 新增未读消息与人工补充 ===');
+    assert.ok(deltaSectionIdx >= 0);
+    const deltaSectionText = step2Prompt.slice(deltaSectionIdx);
+    assert.ok(!deltaSectionText.includes('[行动简报'), '同轮已内联交接正文的公共区行动简报不应重复注入到新增消息区');
+    assert.ok(!deltaSectionText.includes(DUP_FACT), '同轮已内联交接的内容不应在新增消息区重复出现');
+    const runRecordIdx = step2Prompt.indexOf('=== 本轮运行决策与排坑记录');
+    const taskMetaIdx = step2Prompt.indexOf('=== 当前任务与步骤指令 ===');
+    assert.ok(runRecordIdx >= 0 && taskMetaIdx > runRecordIdx);
+    const runRecordSectionText = step2Prompt.slice(runRecordIdx, taskMetaIdx);
+    assert.ok(!runRecordSectionText.includes(DUP_FACT), '同轮已内联交接的决定不应在运行决策区重复出现');
+    assert.ok(step2Prompt.includes('禁止直接吞掉 TokenExpiredError 异常'), '独立排坑/否决方案必须保留');
+    assert.ok(step2Prompt.includes('INDEPENDENT_HUMAN_BROADCAST_MUST_STAY'), '独立人类广播必须保留');
+    // Handoff file path should appear once in unified handoff block (no separate duplicated handoffPathLine)
+    const step2 = done?.steps[1]!;
+    const pathOccurrences = step2Prompt.split(`.agent-hub/${step2.handoffFilePath}`).length - 1;
+    assert.equal(pathOccurrences, 1, '短交接文件路径在同一轮 Prompt 中只出现一次');
+
+    const step2Turn = done?.turns?.find((t) => t.stepId === step2.id);
+    assert.ok(step2Turn?.contextBreakdown);
+    assert.ok((step2Turn.contextBreakdown.dedupedItems ?? 0) >= 2, '应记录去重掉的重复决策与公共区简报');
+    assert.equal(step2Turn.contextBreakdown.totalChars, step2Prompt.length);
+  });
+
+  it('长交接 + 审查打回返工 + 二轮审批：关键接口限制埋在长交接中间，落盘完整保留且二轮审批后拿到二轮原文', async () => {
+    const dataDir = createTempDir('agent-relay-p1-long-rework-data-');
+    const workspace = createTempDir('agent-relay-p1-long-rework-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const MIDDLE_RULE_R1 = '埋在中间的关键接口限制_R1: POST /api/v1/orders 必须保留 legacyId 字段';
+    const MIDDLE_RULE_R2 = '埋在中间的二轮交付原句_R2: 已补齐 legacyId 兼容并新增单测';
+    const PAD = '长段落上下文技术细节与日志分析内容。'.repeat(160); // ~2880 chars each -> >5700 chars total
+
+    let implCalls = 0;
+    let revCalls = 0;
+    const revPrompts: string[] = [];
+    registry.execute = async (ctx) => {
+      const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+      if (step?.stepDefId === 'impl') {
+        implCalls += 1;
+        if (implCalls === 1) {
+          return {
+            output: `${PAD}\n${MIDDLE_RULE_R1}\n${PAD}\n[DID: 第一轮长输出完成]\n[DONE]`,
+            exitCode: 0,
+          };
+        }
+        return {
+          output: `${PAD}\n${MIDDLE_RULE_R2}\n${PAD}\n[DID: 第二轮返工完成]\n[NEED_HUMAN: 请人工审批二轮长交付]`,
+          exitCode: 0,
+        };
+      }
+      revCalls += 1;
+      revPrompts.push(ctx.prompt);
+      if (revCalls === 1) {
+        return { output: '[DID: 第一轮打回补充单测]\n请补充 legacyId 回归测试\n[CHANGES_REQUESTED]', exitCode: 0 };
+      }
+      return { output: '[DID: 第二轮复审通过]\n[LGTM]', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '长交接打回返工二轮审批验收',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'impl', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '实现订单接口' },
+        { id: 'rev', name: '复审', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', maxRounds: 3, rejectTargetStepId: 'impl', instruction: '严格核查接口约束' },
+      ],
+    });
+
+    const pausedR2 = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(pausedR2?.status, 'waiting_human');
+    assert.equal(revCalls, 1);
+    // Round 1 review received compact file ref instead of huge inlined body, and disk file has MIDDLE_RULE_R1
+    assert.ok(revPrompts[0].includes('动手前必须先读取完整文件'));
+    assert.ok(!revPrompts[0].includes(PAD), 'CLI 长交接不应重复内联大段正文');
+    const r1File = pausedR2?.steps[1].handoffFilePath!;
+    assert.ok(hubManager.readHubFile(workspace, r1File).includes(MIDDLE_RULE_R1));
+
+    // Approve Round 2 -> Round 2 review points to Round 2 file containing MIDDLE_RULE_R2
+    await orchestrator.resumeRun(run.id, { action: 'approve' });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed');
+    assert.equal(revCalls, 2);
+    const r2File = completed?.steps[1].handoffFilePath!;
+    assert.notEqual(r2File, r1File);
+    assert.ok(revPrompts[1].includes(`.agent-hub/${r2File}`), '二轮复审必须指向最新二轮交付文件');
+    assert.ok(hubManager.readHubFile(workspace, r2File).includes(MIDDLE_RULE_R2), '二轮落盘文件必须完整保留中间关键句');
+    const revTurn1 = completed?.turns?.find((t) => t.stepId === completed.steps[1].id && t.round === 1);
+    assert.equal(revTurn1?.contextBreakdown?.handoffDelivery, 'file_ref');
+  });
+
+  it('API Agent (openai-compat)：输入范围内收到完整原文，超出上限时绝不静默截断而是暂停等待人工处理', async () => {
+    const dataDir = createTempDir('agent-relay-p1-api-overflow-data-');
+    const workspace = createTempDir('agent-relay-p1-api-overflow-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    store.updateAgent('deepseek', {
+      driver: 'openai-compat',
+      apiBaseUrl: 'http://127.0.0.1:19999/v1',
+      model: 'deepseek-chat',
+      cooldownMs: 0,
+      mode: 'real',
+    });
+
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    // Configure tight apiInlineMaxChars (2000) to deterministically test both within-limit and overflow
+    const orchestrator = new Orchestrator({
+      store,
+      hubManager,
+      gitManager,
+      registry,
+      simCooldownMs: 0,
+      apiInlineMaxChars: 2000,
+    });
+
+    let apiCalled = 0;
+    let apiPrompt = '';
+    registry.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        if (ctx.userPrompt?.includes('OVERFLOW')) {
+          return { output: `BIG_SECTION_${'X'.repeat(2400)}\n[DONE]`, exitCode: 0 };
+        }
+        return { output: `WITHIN_LIMIT_PAYLOAD_${'A'.repeat(600)}\n[DONE]`, exitCode: 0 };
+      }
+      apiCalled += 1;
+      apiPrompt = ctx.prompt;
+      return { output: '[DID: API 已收到完整原文]\n[DONE]', exitCode: 0 };
+    };
+
+    // 1. Within limit -> API Agent receives full verbatim inline
+    const okRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: 'API 范围内测试',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 's1', name: '产出', kind: 'handoff', agentId: 'claude', instruction: '产出' },
+        { id: 's2', name: 'API 消费', kind: 'handoff', agentId: 'deepseek', instruction: '消费' },
+      ],
+    });
+    const okDone = await orchestrator.waitForRunCompletion(okRun.id);
+    assert.equal(okDone?.status, 'completed');
+    assert.equal(apiCalled, 1);
+    assert.ok(apiPrompt.includes('WITHIN_LIMIT_PAYLOAD_'));
+    assert.ok(!apiPrompt.includes('已截断'));
+
+    // 2. Exceeds limit -> MUST NOT silently truncate or call API adapter; pauses in waiting_human naming exact handoff file!
+    apiCalled = 0;
+    const overRun = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: 'API OVERFLOW 测试',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 's1', name: '超长产出', kind: 'handoff', agentId: 'claude', instruction: '超长产出' },
+        { id: 's2', name: 'API 消费', kind: 'handoff', agentId: 'deepseek', instruction: '消费' },
+      ],
+    });
+    const overPaused = await orchestrator.waitForRunCompletion(overRun.id);
+    assert.equal(overPaused?.status, 'waiting_human', 'API Agent 交接超限时必须进入人工处理路径，禁止静默截断继续执行');
+    assert.equal(apiCalled, 0, '超限时不得调用 API 适配器');
+    assert.ok(overPaused?.steps[1].handoffFilePath, '应保留无法放下的交接文件路径');
+    assert.ok(
+      overPaused?.humanPrompt?.includes(`.agent-hub/${overPaused.steps[1].handoffFilePath}`),
+      '人工提示必须明确说明哪份交接文件放不下',
+    );
+    assert.match(overPaused?.humanPrompt ?? '', /超出当前可用输入上限 2000 字符/);
+  });
+});
+
+describe('Phase 2: 同一步已验证会话续接增量与兜底完整重装', () => {
+  it('同一步成功续接发送精简增量（省略未变 rules/INDEX，携带新审查意见、变更规则与未读消息），字数与实际 prompt 严格一致', async () => {
+    const dataDir = createTempDir('agent-relay-p2-delta-data-');
+    const workspace = createTempDir('agent-relay-p2-delta-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    hubManager.initHub(workspace);
+    hubManager.updateRules(workspace, '# 初始项目规范\nINITIAL_RULES_MARKER_V1\n' + '详细项目背景说明。'.repeat(60));
+
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const claudeCalls: Array<{ round: number; resumeSessionId?: string; prompt: string }> = [];
+    let claudeCount = 0;
+    let reviewCount = 0;
+
+    registry.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        claudeCount += 1;
+        claudeCalls.push({ round: claudeCount, resumeSessionId: ctx.resumeSessionId, prompt: ctx.prompt });
+        if (claudeCount === 1) {
+          return {
+            output: '[INTENT: 第一轮实现]\n[DID: 完成首版实现]\n[DONE]',
+            sessionId: 'sess_claude_verified_01',
+            exitCode: 0,
+          };
+        }
+        if (claudeCount === 2) {
+          // Mutate rules.md before round 3 so we also verify changed rules are re-injected on delta!
+          return {
+            output: '[INTENT: 第二轮整改]\n[DID: 修复了审查指出的边界问题]\n[DONE]',
+            sessionId: 'sess_claude_verified_01',
+            exitCode: 0,
+          };
+        }
+        return {
+          output: '[INTENT: 第三轮按新规则调整]\n[DID: 已按更新后的 rules.md 完成调整]\n[DONE]',
+          sessionId: 'sess_claude_verified_01',
+          exitCode: 0,
+        };
+      }
+      reviewCount += 1;
+      if (reviewCount === 1) {
+        // Post a new human broadcast right before Round 2 delta
+        hubManager.appendPublicMessage(workspace, {
+          authorId: 'human',
+          authorName: '人类指挥官',
+          kind: 'broadcast',
+          content: 'NEW_BROADCAST_BEFORE_ROUND2',
+        });
+        return {
+          output: '[DID: 第一轮打回]\nREVIEW_FEEDBACK_ROUND1_MUST_APPEAR\n[CHANGES_REQUESTED]',
+          sessionId: 'sess_codex_rev_01',
+          exitCode: 0,
+        };
+      }
+      if (reviewCount === 2) {
+        hubManager.updateRules(workspace, '# 更新后规范 V2\nUPDATED_RULES_MARKER_V2');
+        return {
+          output: '[DID: 第二轮再打回]\nREVIEW_FEEDBACK_ROUND2_WITH_RULES_CHANGE\n[CHANGES_REQUESTED]',
+          sessionId: 'sess_codex_rev_01',
+          exitCode: 0,
+        };
+      }
+      return { output: '[DID: 终审通过]\n[LGTM]', sessionId: 'sess_codex_rev_01', exitCode: 0 };
+    };
+
+    const run = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '验证同一步续接增量与变更规则注入',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [
+        { id: 'impl', name: '编码实现', kind: 'handoff', agentId: 'claude', instruction: '实现模块' },
+        { id: 'rev', name: '代码审查', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', maxRounds: 4, rejectTargetStepId: 'impl', instruction: '审查' },
+      ],
+    });
+    const completed = await orchestrator.waitForRunCompletion(run.id);
+    assert.equal(completed?.status, 'completed', completed?.humanPrompt);
+    assert.equal(claudeCalls.length, 3);
+
+    // Round 1: full context
+    assert.equal(claudeCalls[0].resumeSessionId, undefined);
+    assert.ok(claudeCalls[0].prompt.includes('INITIAL_RULES_MARKER_V1'));
+
+    // Round 2: verified resume_delta (omits unchanged rules.md & INDEX.md, includes new review handoff & new broadcast!)
+    assert.equal(claudeCalls[1].resumeSessionId, 'sess_claude_verified_01');
+    assert.ok(!claudeCalls[1].prompt.includes('INITIAL_RULES_MARKER_V1'), '规则未变时续接增量不应重复发送 rules.md');
+    assert.ok(!claudeCalls[1].prompt.includes('# .agent-hub INDEX'), '续接增量不应重复发送 INDEX.md');
+    assert.ok(claudeCalls[1].prompt.includes('REVIEW_FEEDBACK_ROUND1_MUST_APPEAR'), '续接增量必须包含最新审查打回原文');
+    assert.ok(claudeCalls[1].prompt.includes('NEW_BROADCAST_BEFORE_ROUND2'), '续接增量必须包含新增未读广播');
+    assert.ok(claudeCalls[1].prompt.length < claudeCalls[0].prompt.length, '续接增量输入字数应显著低于首轮完整上下文');
+
+    // Round 3: rules.md changed -> resume_delta MUST include updated rules.md!
+    assert.equal(claudeCalls[2].resumeSessionId, 'sess_claude_verified_01');
+    assert.ok(claudeCalls[2].prompt.includes('UPDATED_RULES_MARKER_V2'), 'rules.md 发生变更时续接增量必须补发最新规则');
+    assert.ok(claudeCalls[2].prompt.includes('REVIEW_FEEDBACK_ROUND2_WITH_RULES_CHANGE'));
+
+    const claudeTurns = (completed?.turns ?? []).filter((t) => t.agentId === 'claude');
+    assert.equal(claudeTurns.length, 3);
+    assert.equal(claudeTurns[0].contextBreakdown?.mode, 'full');
+    assert.equal(claudeTurns[1].contextBreakdown?.mode, 'resume_delta');
+    assert.equal(claudeTurns[2].contextBreakdown?.mode, 'resume_delta');
+    for (let i = 0; i < 3; i += 1) {
+      const cb = claudeTurns[i].contextBreakdown!;
+      assert.equal(cb.totalChars, claudeCalls[i].prompt.length);
+      assert.equal(
+        cb.fixedChars + cb.handoffChars + cb.runRecordChars + cb.deltaMessagesChars + cb.taskMetaChars,
+        cb.totalChars,
+      );
+    }
+  });
+
+  it('续接失败双路径：pause_on_fail 保留未读游标并可完整重跑；fallback_fresh 第二次 CLI 调用收到重新组装的完整上下文', async () => {
+    // --- Path A: fallback_fresh ---
+    const dataDirA = createTempDir('agent-relay-p2-fb-data-');
+    const wsA = createTempDir('agent-relay-p2-fb-ws-');
+    const storeA = new ConfigStore({ dataDir: dataDirA, repoRoot: wsA });
+    storeA.setCurrentWorkspace(wsA);
+    const hubA = new HubManager();
+    const gitA = new GitManager();
+    hubA.initHub(wsA);
+    hubA.updateRules(wsA, '# 核心架构红线\nMUST_PRESERVE_FULL_RULE_ON_FALLBACK');
+
+    const regA = new AdapterRegistry(hubA, { simDelayMs: 5 });
+    const orchA = new Orchestrator({ store: storeA, hubManager: hubA, gitManager: gitA, registry: regA, simCooldownMs: 0 });
+
+    const claudeAttemptsA: Array<{ resumeSessionId?: string; prompt: string }> = [];
+    let revCallsA = 0;
+    regA.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        claudeAttemptsA.push({ resumeSessionId: ctx.resumeSessionId, prompt: ctx.prompt });
+        if (claudeAttemptsA.length === 1) {
+          return { output: '[DID: 首轮实现]\n[DONE]', sessionId: 'sess_will_expire_a', exitCode: 0 };
+        }
+        if (claudeAttemptsA.length === 2) {
+          // Simulate resume failure on delta attempt!
+          return { output: '', error: 'Error: session not found', resumeFailed: true, exitCode: 1 };
+        }
+        return { output: '[DID: 新会话完整上下文重跑成功]\n[DONE]', sessionId: 'sess_fresh_a', exitCode: 0 };
+      }
+      revCallsA += 1;
+      if (revCallsA === 1) {
+        hubA.appendPublicMessage(wsA, {
+          authorId: 'human',
+          authorName: '人类指挥官',
+          kind: 'broadcast',
+          content: 'UNREAD_BROADCAST_SURVIVES_FAILED_RESUME',
+        });
+        return { output: '[DID: 打回修复]\nREWORK_DETAIL_FOR_FRESH_FALLBACK\n[CHANGES_REQUESTED]', exitCode: 0 };
+      }
+      return { output: '[DID: 复审通过]\n[LGTM]', exitCode: 0 };
+    };
+
+    const runA = await orchA.startRun({
+      mode: 'pipeline',
+      prompt: '验证 fallback_fresh 续接失败自动重装完整上下文',
+      workspacePath: wsA,
+      simulationMode: false,
+      resumeFallbackPolicy: 'fallback_fresh',
+      customSteps: [
+        { id: 'impl', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '编码' },
+        { id: 'rev', name: '审查', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', maxRounds: 3, rejectTargetStepId: 'impl', instruction: '审查' },
+      ],
+    });
+    const doneA = await orchA.waitForRunCompletion(runA.id);
+    assert.equal(doneA?.status, 'completed', doneA?.humanPrompt);
+    assert.equal(claudeAttemptsA.length, 3, '首轮 + 续接失败增量尝试 + 自动新开会话完整重试');
+
+    // Attempt 2 was delta resume attempt (failed)
+    assert.equal(claudeAttemptsA[1].resumeSessionId, 'sess_will_expire_a');
+    assert.ok(!claudeAttemptsA[1].prompt.includes('MUST_PRESERVE_FULL_RULE_ON_FALLBACK'), '第 2 次为增量续接尝试');
+
+    // Attempt 3 MUST be reassembled FULL context carrying rules + rework + preserved unread broadcast!
+    assert.equal(claudeAttemptsA[2].resumeSessionId, undefined, '兜底重试不得再带失效 sessionId');
+    assert.ok(claudeAttemptsA[2].prompt.includes('MUST_PRESERVE_FULL_RULE_ON_FALLBACK'), '自动新开会话重试必须重新组装完整 rules.md');
+    assert.ok(claudeAttemptsA[2].prompt.includes('REWORK_DETAIL_FOR_FRESH_FALLBACK'), '自动新开会话重试必须保留本轮整改交接');
+    assert.ok(claudeAttemptsA[2].prompt.includes('UNREAD_BROADCAST_SURVIVES_FAILED_RESUME'), '续接失败不得吞掉未读消息，新会话必须完整收到');
+
+    const claudeTurnsA = (doneA?.turns ?? []).filter((t) => t.agentId === 'claude');
+    assert.deepEqual(
+      claudeTurnsA.map((t) => t.contextBreakdown?.mode),
+      ['full', 'resume_delta', 'full'],
+    );
+    assert.ok(
+      !hubA.getUnreadPublicDelta(wsA, 'claude').some((m) => m.content === 'UNREAD_BROADCAST_SURVIVES_FAILED_RESUME'),
+      '新会话成功后该未读广播游标已推进',
+    );
+
+    // --- Path B: pause_on_fail ---
+    const dataDirB = createTempDir('agent-relay-p2-pause-data-');
+    const wsB = createTempDir('agent-relay-p2-pause-ws-');
+    const storeB = new ConfigStore({ dataDir: dataDirB, repoRoot: wsB });
+    storeB.setCurrentWorkspace(wsB);
+    const hubB = new HubManager();
+    const gitB = new GitManager();
+    hubB.initHub(wsB);
+    hubB.updateRules(wsB, '# 严格暂停规范\nSTRICT_PAUSE_RULE_MARKER');
+
+    const regB = new AdapterRegistry(hubB, { simDelayMs: 5 });
+    const orchB = new Orchestrator({ store: storeB, hubManager: hubB, gitManager: gitB, registry: regB, simCooldownMs: 0 });
+
+    const claudeAttemptsB: Array<{ resumeSessionId?: string; prompt: string }> = [];
+    let revCallsB = 0;
+    regB.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        claudeAttemptsB.push({ resumeSessionId: ctx.resumeSessionId, prompt: ctx.prompt });
+        if (claudeAttemptsB.length === 1) {
+          return { output: '[DID: 首轮实现]\n[DONE]', sessionId: 'sess_will_pause_b', exitCode: 0 };
+        }
+        if (claudeAttemptsB.length === 2) {
+          return { output: '', error: 'Error: thread expired', resumeFailed: true, exitCode: 1 };
+        }
+        return { output: '[DID: 人工确认后新会话重跑成功]\n[DONE]', sessionId: 'sess_fresh_b', exitCode: 0 };
+      }
+      revCallsB += 1;
+      if (revCallsB === 1) {
+        hubB.appendPublicMessage(wsB, {
+          authorId: 'human',
+          authorName: '人类指挥官',
+          kind: 'broadcast',
+          content: 'UNREAD_MUST_STAY_AFTER_PAUSE',
+        });
+        return { output: '[DID: 打回]\nPAUSE_REWORK_REASON\n[CHANGES_REQUESTED]', exitCode: 0 };
+      }
+      return { output: '[DID: 通过]\n[LGTM]', exitCode: 0 };
+    };
+
+    const runB = await orchB.startRun({
+      mode: 'pipeline',
+      prompt: '验证 pause_on_fail 续接失败保留游标与完整恢复',
+      workspacePath: wsB,
+      simulationMode: false,
+      resumeFallbackPolicy: 'pause_on_fail',
+      customSteps: [
+        { id: 'impl', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '编码' },
+        { id: 'rev', name: '审查', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', maxRounds: 3, rejectTargetStepId: 'impl', instruction: '审查' },
+      ],
+    });
+    const pausedB = await orchB.waitForRunCompletion(runB.id);
+    assert.equal(pausedB?.status, 'waiting_human');
+    assert.equal(pausedB?.steps[0].awaitingFreshRetry, true);
+    assert.equal(pausedB?.steps[0].sessionBinding, undefined, '续接失败后应清除旧会话绑定');
+    // Unread broadcast MUST still be unread for claude!
+    assert.ok(
+      hubB.getUnreadPublicDelta(wsB, 'claude').some((m) => m.content === 'UNREAD_MUST_STAY_AFTER_PAUSE'),
+      '失败的续接尝试不得推进未读游标',
+    );
+
+    await orchB.resumeRun(runB.id, { action: 'inject', feedback: 'HUMAN_EXTRA_CONSTRAINT_AFTER_PAUSE' });
+    const doneB = await orchB.waitForRunCompletion(runB.id);
+    assert.equal(doneB?.status, 'completed', doneB?.humanPrompt);
+    assert.equal(claudeAttemptsB.length, 3);
+    assert.equal(claudeAttemptsB[2].resumeSessionId, undefined);
+    assert.ok(claudeAttemptsB[2].prompt.includes('STRICT_PAUSE_RULE_MARKER'), '恢复后新会话必须收到完整 rules.md');
+    assert.ok(claudeAttemptsB[2].prompt.includes('PAUSE_REWORK_REASON'), '恢复后新会话必须收到最新审查打回');
+    assert.ok(claudeAttemptsB[2].prompt.includes('UNREAD_MUST_STAY_AFTER_PAUSE'), '恢复后新会话必须收到失败前未读消息');
+    assert.ok(claudeAttemptsB[2].prompt.includes('HUMAN_EXTRA_CONSTRAINT_AFTER_PAUSE'), '恢复后新会话必须收到人工补充指令');
+  });
+
+  it('换 Agent 与旧版运行记录（缺少 sessionBinding）安全回退为完整上下文', async () => {
+    const dataDir = createTempDir('agent-relay-p2-compat-data-');
+    const workspace = createTempDir('agent-relay-p2-compat-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: workspace });
+    store.setCurrentWorkspace(workspace);
+    const hubManager = new HubManager();
+    const gitManager = new GitManager();
+    hubManager.initHub(workspace);
+    hubManager.updateRules(workspace, '# 兼容安全规则\nFULL_CONTEXT_REQUIRED_RULE');
+
+    const registry = new AdapterRegistry(hubManager, { simDelayMs: 5 });
+    const orchestrator = new Orchestrator({ store, hubManager, gitManager, registry, simCooldownMs: 0 });
+
+    const seen: Array<{ agentId: string; resumeSessionId?: string; prompt: string }> = [];
+    registry.execute = async (ctx) => {
+      seen.push({ agentId: ctx.agent.id, resumeSessionId: ctx.resumeSessionId, prompt: ctx.prompt });
+      if (ctx.agent.id === 'claude' && seen.length === 1) {
+        return {
+          output: '[DID: 第一轮暂停]\n[NEED_HUMAN: 需要换人继续]',
+          sessionId: 'sess_claude_before_switch',
+          exitCode: 0,
+        };
+      }
+      return { output: '[DID: 接手完成]\n[DONE]', sessionId: 'sess_new_agent', exitCode: 0 };
+    };
+
+    // 1. Agent switch during resumeRun -> MUST send full context to new agent
+    const runSwitch = await orchestrator.startRun({
+      mode: 'pipeline',
+      prompt: '测试换 Agent 必须走完整上下文',
+      workspacePath: workspace,
+      simulationMode: false,
+      customSteps: [{ id: 's1', name: '开发步', kind: 'handoff', agentId: 'claude', instruction: '开发' }],
+    });
+    const pausedSwitch = await orchestrator.waitForRunCompletion(runSwitch.id);
+    assert.equal(pausedSwitch?.status, 'waiting_human');
+    assert.ok(pausedSwitch?.steps[0].sessionBinding, '首轮完成后应已记录 sessionBinding');
+
+    await orchestrator.resumeRun(runSwitch.id, {
+      action: 'inject',
+      nextAgentId: 'codex',
+      feedback: '改由 Codex 接手完成',
+    });
+    const doneSwitch = await orchestrator.waitForRunCompletion(runSwitch.id);
+    assert.equal(doneSwitch?.status, 'completed');
+    assert.equal(seen[1].agentId, 'codex');
+    assert.equal(seen[1].resumeSessionId, undefined);
+    assert.ok(seen[1].prompt.includes('FULL_CONTEXT_REQUIRED_RULE'), '换 Agent 后必须发送完整上下文');
+    assert.equal(doneSwitch?.turns?.[1].contextBreakdown?.mode, 'full');
+
+    // 2. Legacy RunRecord with cliSessionId but NO sessionBinding -> MUST fall back to full context!
+    seen.length = 0;
+    const now = new Date().toISOString();
+    const legacyRunId = 'run_legacy_nobinding';
+    hubManager.initRunRecord(workspace, legacyRunId, '旧运行', '旧任务续跑');
+    store.saveRun({
+      id: legacyRunId,
+      workspacePath: workspace,
+      mode: 'pipeline',
+      pipelineName: '旧运行',
+      customSteps: [{ id: 'legacy-s1', name: '旧步骤', kind: 'handoff', agentId: 'codex', instruction: '继续完成' }],
+      prompt: '旧任务续跑',
+      simulationMode: false,
+      autoApprove: true,
+      status: 'paused',
+      currentStepIndex: 0,
+      maxHops: 5,
+      hopsUsed: 0,
+      steps: [
+        {
+          id: 'step_legacy_1',
+          stepDefId: 'legacy-s1',
+          name: '旧步骤',
+          kind: 'handoff',
+          agentId: 'codex',
+          cliSessionId: 'legacy_thread_999',
+          // Intentionally NO sessionBinding (pre-upgrade persisted run)
+          status: 'paused' as never,
+          round: 1,
+          maxRounds: 2,
+        },
+      ],
+      events: [],
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Ensure status is recoverable ('running' or 'pending' on step with run paused)
+    const loadedLegacy = store.getRun(legacyRunId)!;
+    loadedLegacy.steps[0].status = 'running';
+    store.saveRun(loadedLegacy);
+
+    await orchestrator.resumeRun(legacyRunId, { action: 'inject', feedback: '继续旧运行' });
+    const legacyDone = await orchestrator.waitForRunCompletion(legacyRunId);
+    assert.equal(legacyDone?.status, 'completed');
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].resumeSessionId, 'legacy_thread_999');
+    assert.ok(seen[0].prompt.includes('FULL_CONTEXT_REQUIRED_RULE'), '缺少 sessionBinding 的旧运行记录必须回退为完整上下文');
+    assert.equal(legacyDone?.turns?.[0].contextBreakdown?.mode, 'full');
+  });
+
+  it('复审回归 (4 P1 + 1 P2): API 超限不可纯 approve 跳过、API 读交接失败阻塞、12 条上限滚动不漏新决策、修改 systemPrompt 回退完整上下文、相反决定不被子串误去重', async () => {
+    // 1. P1-1: API overflow cannot be skipped by pure approve -> downstream remains pending, adapter still not called until resolved!
+    {
+      const dataDir = createTempDir('agent-relay-ctx-r2-p1-1-data-');
+      const ws = createTempDir('agent-relay-ctx-r2-p1-1-ws-');
+      const store = new ConfigStore({ dataDir, repoRoot: ws });
+      store.setCurrentWorkspace(ws);
+      store.updateAgent('deepseek', {
+        driver: 'openai-compat',
+        apiBaseUrl: 'http://127.0.0.1:19999/v1',
+        model: 'deepseek-chat',
+        cooldownMs: 0,
+        mode: 'real',
+      });
+      const hub = new HubManager();
+      const git = new GitManager();
+      const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+      const orch = new Orchestrator({ store, hubManager: hub, gitManager: git, registry, simCooldownMs: 0, apiInlineMaxChars: 500 });
+
+      let apiCalls = 0;
+      let downstreamCalls = 0;
+      registry.execute = async (ctx) => {
+        const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+        if (step?.stepDefId === 's1') return { output: `BIG_${'Z'.repeat(800)}\n[DONE]`, exitCode: 0 };
+        if (step?.stepDefId === 's2') {
+          apiCalls += 1;
+          return { output: '[DONE]', exitCode: 0 };
+        }
+        downstreamCalls += 1;
+        return { output: '[DONE]', exitCode: 0 };
+      };
+
+      const run = await orch.startRun({
+        mode: 'pipeline',
+        prompt: '验证 API 超限后纯 approve 不得跳过未执行步骤',
+        workspacePath: ws,
+        simulationMode: false,
+        customSteps: [
+          { id: 's1', name: '产出', kind: 'handoff', agentId: 'claude', instruction: '产出' },
+          { id: 's2', name: 'API 步', kind: 'handoff', agentId: 'deepseek', instruction: '消费' },
+          { id: 's3', name: '下游步', kind: 'handoff', agentId: 'codex', instruction: '收尾' },
+        ],
+      });
+      const paused1 = await orch.waitForRunCompletion(run.id);
+      assert.equal(paused1?.status, 'waiting_human');
+      assert.equal(paused1?.steps[1].awaitingFreshRetry, true);
+      assert.equal(apiCalls, 0);
+      assert.equal(downstreamCalls, 0);
+
+      // Clicking pure approve MUST NOT skip unexecuted s2 -> re-attempts s2, hits overflow again, s3 stays pending!
+      await orch.resumeRun(run.id, { action: 'approve' });
+      const paused2 = await orch.waitForRunCompletion(run.id);
+      assert.equal(paused2?.status, 'waiting_human', '超限未执行步骤不得被纯 approve 跳过');
+      assert.equal(paused2?.currentStepIndex, 1);
+      assert.equal(paused2?.steps[2].status, 'pending', '下游步骤必须保持 pending');
+      assert.equal(apiCalls, 0);
+      assert.equal(downstreamCalls, 0);
+    }
+
+    // 2. P1-2: API handoff file unreadable/missing -> MUST NOT fall through and invoke API adapter!
+    {
+      const dataDir = createTempDir('agent-relay-ctx-r2-p1-2-data-');
+      const ws = createTempDir('agent-relay-ctx-r2-p1-2-ws-');
+      const store = new ConfigStore({ dataDir, repoRoot: ws });
+      store.setCurrentWorkspace(ws);
+      store.updateAgent('deepseek', {
+        driver: 'openai-compat',
+        apiBaseUrl: 'http://127.0.0.1:19999/v1',
+        model: 'deepseek-chat',
+        cooldownMs: 0,
+        mode: 'real',
+      });
+      const hub = new HubManager();
+      const git = new GitManager();
+      const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+      const orch = new Orchestrator({ store, hubManager: hub, gitManager: git, registry, simCooldownMs: 0 });
+
+      let apiCalls = 0;
+      registry.execute = async (ctx) => {
+        if (ctx.agent.id === 'claude') {
+          return { output: 'HANDOFF_WILL_BE_DELETED_BEFORE_API\n[DONE]', exitCode: 0 };
+        }
+        apiCalls += 1;
+        return { output: '[DONE]', exitCode: 0 };
+      };
+
+      // Use autoApprove: false so we can delete s1's handoff file before s2 (API) runs!
+      const run = await orch.startRun({
+        mode: 'pipeline',
+        prompt: '验证 API 读交接文件失败拦截',
+        workspacePath: ws,
+        simulationMode: false,
+        autoApprove: false,
+        customSteps: [
+          { id: 's1', name: '产出', kind: 'handoff', agentId: 'claude', instruction: '产出' },
+          { id: 's2', name: 'API 步', kind: 'handoff', agentId: 'deepseek', instruction: '消费' },
+        ],
+      });
+      const pausedAfterS1 = await orch.waitForRunCompletion(run.id);
+      assert.equal(pausedAfterS1?.status, 'waiting_human');
+      const handoffRel = pausedAfterS1?.steps[1].handoffFilePath!;
+      assert.ok(handoffRel);
+      fs.unlinkSync(path.join(hub.getHubDir(ws), handoffRel));
+
+      await orch.resumeRun(run.id, { action: 'approve' });
+      const pausedOnReadErr = await orch.waitForRunCompletion(run.id);
+      assert.equal(pausedOnReadErr?.status, 'waiting_human', 'API 读取必需交接文件失败时必须暂停等待人工');
+      assert.equal(pausedOnReadErr?.steps[1].awaitingFreshRetry, true);
+      assert.equal(apiCalls, 0, '交接文件读取失败时绝不得调用 API 适配器');
+      assert.ok(pausedOnReadErr?.humanPrompt?.includes(`.agent-hub/${handoffRel}`));
+    }
+
+    // 3. P1-3: Decisions list capped at 12 rolling items -> newly pushed 13th decision MUST NOT be missed on resume_delta!
+    {
+      const dataDir = createTempDir('agent-relay-ctx-r2-p1-3-data-');
+      const ws = createTempDir('agent-relay-ctx-r2-p1-3-ws-');
+      const store = new ConfigStore({ dataDir, repoRoot: ws });
+      store.setCurrentWorkspace(ws);
+      const hub = new HubManager();
+      const git = new GitManager();
+      hub.initHub(ws);
+      const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+      const orch = new Orchestrator({ store, hubManager: hub, gitManager: git, registry, simCooldownMs: 0 });
+
+      let claudeRound = 0;
+      let revRound = 0;
+      let claudeRound2Prompt = '';
+      registry.execute = async (ctx) => {
+        if (ctx.agent.id === 'claude') {
+          claudeRound += 1;
+          if (claudeRound === 1) {
+            // Fill decisions list to exact 12-item cap before Round 1 ends
+            hub.updateRunRecord(ws, ctx.runId, {
+              decisions: Array.from({ length: 12 }, (_, i) => `旧决定 #${i + 1}`),
+            });
+            return { output: '[DID: 首轮完成]\n[DONE]', sessionId: 'sess_cap_12', exitCode: 0 };
+          }
+          claudeRound2Prompt = ctx.prompt;
+          return { output: '[DID: 二轮收到第13条新决定]\n[DONE]', sessionId: 'sess_cap_12', exitCode: 0 };
+        }
+        revRound += 1;
+        if (revRound === 1) {
+          // Push a brand-new 13th decision (evicts oldest, list length stays 12!)
+          hub.updateRunRecord(ws, ctx.runId, {
+            decisions: ['NEW_13TH_DECISION_AFTER_CAP_MUST_DELIVER'],
+          });
+          return { output: '[DID: 打回补充]\n请按最新决定修改\n[CHANGES_REQUESTED]', exitCode: 0 };
+        }
+        return { output: '[DID: 通过]\n[LGTM]', exitCode: 0 };
+      };
+
+      const run = await orch.startRun({
+        mode: 'pipeline',
+        prompt: '验证 12 条决策上限滚动后不漏新项',
+        workspacePath: ws,
+        simulationMode: false,
+        customSteps: [
+          { id: 'impl', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '实现' },
+          { id: 'rev', name: '审查', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', maxRounds: 3, rejectTargetStepId: 'impl', instruction: '审查' },
+        ],
+      });
+      const done = await orch.waitForRunCompletion(run.id);
+      assert.equal(done?.status, 'completed');
+      const r2Turn = done?.turns?.find((t) => t.agentId === 'claude' && t.round === 2);
+      assert.equal(r2Turn?.contextBreakdown?.mode, 'resume_delta');
+      assert.ok(
+        claudeRound2Prompt.includes('NEW_13TH_DECISION_AFTER_CAP_MUST_DELIVER'),
+        '决策列表达到 12 条上限滚动淘汰旧项后，续接增量仍必须送达第 13 条新增决定',
+      );
+    }
+
+    // 4. P1-4: Editing same Agent's systemPrompt invalidates resume_delta and sends full updated systemPrompt!
+    {
+      const dataDir = createTempDir('agent-relay-ctx-r2-p1-4-data-');
+      const ws = createTempDir('agent-relay-ctx-r2-p1-4-ws-');
+      const store = new ConfigStore({ dataDir, repoRoot: ws });
+      store.setCurrentWorkspace(ws);
+      const hub = new HubManager();
+      const git = new GitManager();
+      hub.initHub(ws);
+      const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+      const orch = new Orchestrator({ store, hubManager: hub, gitManager: git, registry, simCooldownMs: 0 });
+
+      const prompts: string[] = [];
+      let revCalls = 0;
+      registry.execute = async (ctx) => {
+        if (ctx.agent.id === 'claude') {
+          prompts.push(ctx.prompt);
+          return { output: '[DID: 完成]\n[DONE]', sessionId: 'sess_sysprompt_1', exitCode: 0 };
+        }
+        revCalls += 1;
+        if (revCalls === 1) {
+          // Mutate claude's systemPrompt before Round 2!
+          store.updateAgent('claude', {
+            systemPrompt: 'UPDATED_AGENT_SYSTEM_PROMPT_V2: 必须使用严格模式校验所有入参',
+          });
+          return { output: '[DID: 打回]\n请按更新后的系统指令修复\n[CHANGES_REQUESTED]', exitCode: 0 };
+        }
+        return { output: '[DID: 通过]\n[LGTM]', exitCode: 0 };
+      };
+
+      const run = await orch.startRun({
+        mode: 'pipeline',
+        prompt: '验证修改 Agent systemPrompt 后不沿用旧指令',
+        workspacePath: ws,
+        simulationMode: false,
+        customSteps: [
+          { id: 'impl', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '实现' },
+          { id: 'rev', name: '审查', kind: 'review', agentId: 'codex', partnerAgentId: 'claude', maxRounds: 3, rejectTargetStepId: 'impl', instruction: '审查' },
+        ],
+      });
+      const done = await orch.waitForRunCompletion(run.id);
+      assert.equal(done?.status, 'completed');
+      assert.equal(prompts.length, 2);
+      assert.ok(
+        prompts[1].includes('UPDATED_AGENT_SYSTEM_PROMPT_V2'),
+        '修改同一个 Agent 的系统指令后，续接必须发出最新 systemPrompt 而不能沿用旧指令',
+      );
+      const r2Turn = done?.turns?.find((t) => t.agentId === 'claude' && t.round === 2);
+      assert.equal(r2Turn?.contextBreakdown?.mode, 'full');
+    }
+
+    // 5. P2-5: Opposite/negated decision ("保留 legacyId 字段" vs handoff "不要保留 legacyId 字段") MUST NOT be deduped!
+    {
+      const dataDir = createTempDir('agent-relay-ctx-r2-p2-5-data-');
+      const ws = createTempDir('agent-relay-ctx-r2-p2-5-ws-');
+      const store = new ConfigStore({ dataDir, repoRoot: ws });
+      store.setCurrentWorkspace(ws);
+      const hub = new HubManager();
+      const git = new GitManager();
+      hub.initHub(ws);
+      const registry = new AdapterRegistry(hub, { simDelayMs: 5 });
+      const orch = new Orchestrator({ store, hubManager: hub, gitManager: git, registry, simCooldownMs: 0 });
+
+      let step2Prompt = '';
+      registry.execute = async (ctx) => {
+        const step = store.getRun(ctx.runId)?.steps.find((s) => s.id === ctx.stepId);
+        if (step?.stepDefId === 's1') {
+          // Prior architecture decision in runRecord says KEEP legacyId, while s1 handoff says DO NOT KEEP legacyId;
+          // also test case-sensitive API path distinction (/api/v1/Orders vs /api/v1/orders)!
+          hub.updateRunRecord(ws, ctx.runId, {
+            decisions: [
+              '[架构师/前期] 保留 legacyId 字段',
+              '[架构师/前期] 接口路径固定为 /api/v1/Orders',
+            ],
+          });
+          return {
+            output: '[INTENT: 调整字段]\n[DID: 不要保留 legacyId 字段]\n建议：不要保留 legacyId 字段\n接口路径固定为 /api/v1/orders\n[DONE]',
+            exitCode: 0,
+          };
+        }
+        step2Prompt = ctx.prompt;
+        return { output: '[DID: 已核对冲突]\n[DONE]', exitCode: 0 };
+      };
+
+      const run = await orch.startRun({
+        mode: 'pipeline',
+        prompt: '验证相反决定不被子串去重误删',
+        workspacePath: ws,
+        simulationMode: false,
+        customSteps: [
+          { id: 's1', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '实现' },
+          { id: 's2', name: '核对', kind: 'handoff', agentId: 'codex', instruction: '核对' },
+        ],
+      });
+      const done = await orch.waitForRunCompletion(run.id);
+      assert.equal(done?.status, 'completed');
+      const runRecStart = step2Prompt.indexOf('=== 本轮运行决策与排坑记录');
+      const taskMetaStart = step2Prompt.indexOf('=== 当前任务与步骤指令 ===');
+      assert.ok(runRecStart >= 0 && taskMetaStart > runRecStart, '应保留运行决策区块');
+      const runRecSection = step2Prompt.slice(runRecStart, taskMetaStart);
+      assert.ok(
+        runRecSection.includes('[架构师/前期] 保留 legacyId 字段'),
+        '相反语义决定（“保留 legacyId 字段” vs “不要保留 legacyId 字段”）绝不能被子串去重误删',
+      );
+      assert.ok(
+        runRecSection.includes('[架构师/前期] 接口路径固定为 /api/v1/Orders'),
+        '大小写不同的接口路径（/api/v1/Orders vs /api/v1/orders）绝不能被大小写折叠误去重',
+      );
+    }
   });
 });

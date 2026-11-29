@@ -5,6 +5,7 @@ import type {
   AgentConfig,
   AgentEvent,
   AgentId,
+  ContextMode,
   CreateRunRequest,
   DirectMessage,
   EvidenceSource,
@@ -14,6 +15,7 @@ import type {
   PipelineStepDef,
   PreflightStepCheck,
   PreflightStepResolution,
+  PromptDeliveryMode,
   PublicMessage,
   RelayNotification,
   ResumeRunRequest,
@@ -21,6 +23,8 @@ import type {
   RunPreflightSnapshot,
   RunRecord,
   StepExecution,
+  StepSessionBinding,
+  TurnContextBreakdown,
   TurnExecutionRecord,
 } from '@agent-relay/shared';
 import {
@@ -73,6 +77,41 @@ interface TurnResult {
   artifactPaths?: string[];
 }
 
+const DEFAULT_API_INLINE_MAX_CHARS = 64_000;
+const CLI_HANDOFF_INLINE_LIMIT = 4_000;
+
+interface PromptDeliverySnapshot {
+  rulesHash: string;
+  systemPromptHash: string;
+  rolePromptHash: string;
+  decisionsHash: string;
+  humanConstraintCount: number;
+  rejectedCount: number;
+  decisionCount: number;
+  verificationCount: number;
+  deliveredHumanConstraints: string[];
+  deliveredRejected: string[];
+  deliveredDecisions: string[];
+  deliveredVerifications: string[];
+  handoffFilePath?: string;
+}
+
+interface AssembledPromptResult {
+  prompt: string;
+  lastDeliveredSeq?: number;
+  contextBreakdown: TurnContextBreakdown;
+  deliverySnapshot: PromptDeliverySnapshot;
+  overflow?: {
+    filePath: string;
+    actualChars: number;
+    maxChars: number;
+  };
+  handoffReadError?: {
+    filePath: string;
+    reason: string;
+  };
+}
+
 export class Orchestrator {
   private readonly store: ConfigStore;
   private readonly hubManager: HubManager;
@@ -81,6 +120,7 @@ export class Orchestrator {
   private readonly doctor: EnvironmentDoctor;
   private readonly callbacks: OrchestratorCallbacks;
   private readonly simCooldownMs?: number;
+  private readonly apiInlineMaxChars: number;
 
   private readonly workspaceLock = new WorkspaceLockManager();
   private readonly cooldowns = new CooldownManager();
@@ -94,6 +134,7 @@ export class Orchestrator {
     doctor?: EnvironmentDoctor;
     callbacks?: OrchestratorCallbacks;
     simCooldownMs?: number;
+    apiInlineMaxChars?: number;
   }) {
     this.store = deps.store;
     this.hubManager = deps.hubManager;
@@ -102,6 +143,10 @@ export class Orchestrator {
     this.doctor = deps.doctor ?? new EnvironmentDoctor(deps.store, deps.registry);
     this.callbacks = deps.callbacks ?? {};
     this.simCooldownMs = deps.simCooldownMs;
+    this.apiInlineMaxChars =
+      typeof deps.apiInlineMaxChars === 'number' && deps.apiInlineMaxChars >= 256
+        ? Math.round(deps.apiInlineMaxChars)
+        : DEFAULT_API_INLINE_MAX_CHARS;
   }
 
   private createStepExecution(
@@ -730,6 +775,10 @@ export class Orchestrator {
         req.modelFallbackPolicy !== 'strict' && req.modelFallbackPolicy !== 'fallback_same_agent') {
       throw new Error('模型匹配策略无效');
     }
+    if (req.contextMode !== undefined &&
+        req.contextMode !== 'standard' && req.contextMode !== 'lightweight') {
+      throw new Error('上下文模式无效，仅支持 standard 或 lightweight');
+    }
 
     if (req.preflightFingerprint) {
       const currentFingerprint = this.doctor.getConfigFingerprint();
@@ -908,6 +957,7 @@ export class Orchestrator {
       codexModel: req.codexModel,
       modelFallbackPolicy: req.modelFallbackPolicy ?? 'strict',
       resumeFallbackPolicy: req.resumeFallbackPolicy ?? 'pause_on_fail',
+      contextMode: req.contextMode ?? 'standard',
       handoffRecordPath,
       prompt,
       simulationMode: req.simulationMode ?? false,
@@ -1096,13 +1146,17 @@ export class Orchestrator {
         curStep.round = Math.max(curStep.standbyRound - 1, 0);
       }
       if (feedback) {
-        curStep.handoffNote = feedback;
+        curStep.humanFeedback = feedback;
+        if (!curStep.handoffFilePath) {
+          curStep.handoffNote = feedback;
+        }
       }
       if (req.nextAgentId) {
         if (req.nextAgentId !== curStep.agentId) {
           curStep.requestedModel = undefined;
           curStep.actualModel = undefined;
           curStep.cliSessionId = undefined;
+          curStep.sessionBinding = undefined;
           curStep.resumedSession = undefined;
         }
         curStep.agentId = req.nextAgentId;
@@ -1114,6 +1168,7 @@ export class Orchestrator {
           // approve/inject both re-run this step with a fresh session + run handoff record.
           curStep.awaitingFreshRetry = false;
           curStep.cliSessionId = undefined;
+          curStep.sessionBinding = undefined;
           curStep.resumedSession = false;
           curStep.status = 'pending';
           if (run.mode === 'dynamic') run.steps.length = run.currentStepIndex + 1;
@@ -1395,10 +1450,12 @@ export class Orchestrator {
     let capturedIntent: string | undefined;
     let capturedDidWhat: string | undefined;
 
-    const { prompt, lastDeliveredSeq } = await this.assemblePrompt(run, step, agent, instruction, role);
+    const activeStepDef = control.stepDefs.get(step.stepDefId);
     const signal = control.abortController.signal;
     signal.throwIfAborted();
 
+    const effectiveDriver =
+      run.simulationMode || agent.mode === 'simulate' ? 'simulator' : agent.driver;
     const canAttemptResume =
       role === 'primary' &&
       Boolean(step.cliSessionId) &&
@@ -1410,6 +1467,28 @@ export class Orchestrator {
     let usedResumeSession = Boolean(activeResumeSessionId);
 
     const runExecute = async (resumeSessionId?: string) => {
+      const assembled = await this.assemblePrompt(
+        run,
+        step,
+        agent,
+        instruction,
+        role,
+        activeStepDef,
+        resumeSessionId,
+      );
+      signal.throwIfAborted();
+
+      if (assembled.overflow || assembled.handoffReadError) {
+        return {
+          overflow: assembled.overflow,
+          handoffReadError: assembled.handoffReadError,
+          lastDeliveredSeq: undefined as number | undefined,
+          deliverySnapshot: assembled.deliverySnapshot,
+          result: undefined,
+          turnRecord: undefined,
+        };
+      }
+
       const turnStartedMs = Date.now();
       const turnRecord: TurnExecutionRecord = {
         id: `turn_${crypto.randomUUID().slice(0, 8)}`,
@@ -1419,7 +1498,7 @@ export class Orchestrator {
         round: step.round,
         agentId: agent.id,
         role,
-        driver: run.simulationMode || agent.mode === 'simulate' ? 'simulator' : agent.driver,
+        driver: effectiveDriver,
         requestedModel,
         cliSessionId: resumeSessionId,
         resumedSession: Boolean(resumeSessionId),
@@ -1427,10 +1506,10 @@ export class Orchestrator {
         startedAt: new Date(turnStartedMs).toISOString(),
         reconnectCount: 0,
         logEventCount: 0,
+        contextBreakdown: assembled.contextBreakdown,
       };
       this.upsertRunTurn(run.id, turnRecord);
 
-      const activeStepDef = control.stepDefs.get(step.stepDefId);
       const effectiveModelFallbackPolicy = activeStepDef?.strictModel ? 'strict' : run.modelFallbackPolicy;
 
       const res = await this.registry.execute(
@@ -1439,7 +1518,7 @@ export class Orchestrator {
           stepId: step.id,
           turnId: turnRecord.id,
           workspacePath: run.workspacePath,
-          prompt,
+          prompt: assembled.prompt,
           agent,
           modelOverride: requestedModel,
           modelFallbackPolicy: effectiveModelFallbackPolicy,
@@ -1528,21 +1607,69 @@ export class Orchestrator {
             : 'completed';
       this.upsertRunTurn(run.id, turnRecord);
 
-      return { result: res, turnRecord };
+      return {
+        overflow: undefined,
+        handoffReadError: undefined,
+        result: res,
+        turnRecord,
+        lastDeliveredSeq: assembled.lastDeliveredSeq,
+        deliverySnapshot: assembled.deliverySnapshot,
+      };
     };
 
-    let { result, turnRecord } = await runExecute(activeResumeSessionId);
+    const markUnexecutedNeedHuman = (needHumanMsg: string): TurnResult => {
+      step.awaitingFreshRetry = true;
+      const recordedForBlocked = this.store.getRun(run.id);
+      const stepForBlocked = recordedForBlocked?.steps[recordedForBlocked.currentStepIndex];
+      if (recordedForBlocked && stepForBlocked?.id === step.id) {
+        stepForBlocked.awaitingFreshRetry = true;
+        this.saveAndBroadcastRun(recordedForBlocked);
+      }
+      return { output: needHumanMsg };
+    };
+
+    const formatPreExecBlock = (outcome: {
+      overflow?: { filePath: string; actualChars: number; maxChars: number };
+      handoffReadError?: { filePath: string; reason: string };
+    }): TurnResult | undefined => {
+      if (outcome.overflow) {
+        const { filePath, actualChars, maxChars } = outcome.overflow;
+        const overflowChars = actualChars - maxChars;
+        return markUnexecutedNeedHuman(
+          `[NEED_HUMAN: API Agent「${agent.name}」无法直接读取本地文件，而交接原文 .agent-hub/${filePath} 长度为 ${actualChars} 字符，超出当前可用输入上限 ${maxChars} 字符（超出 ${overflowChars} 字符）。为避免静默截断丢失关键内容，本步尚未执行并已暂停等待处理：请精简上游交接、拆分子任务，或更换支持读取工作区文件的 CLI Agent 后再重新执行本步（直接批准也不会跳过未执行步骤）。]`,
+        );
+      }
+      if (outcome.handoffReadError) {
+        const { filePath, reason } = outcome.handoffReadError;
+        return markUnexecutedNeedHuman(
+          `[NEED_HUMAN: API Agent「${agent.name}」无法直接读取本地文件，且读取必需交接原文 .agent-hub/${filePath} 失败（${reason}）。为避免缺少必要内容继续执行，本步尚未执行并已暂停等待处理：请恢复该交接文件，或更换 Agent / 补充说明后再重新执行本步（直接批准也不会跳过未执行步骤）。]`,
+        );
+      }
+      return undefined;
+    };
+
+    let execOutcome = await runExecute(activeResumeSessionId);
     signal.throwIfAborted();
+
+    const preExecBlock1 = formatPreExecBlock(execOutcome);
+    if (preExecBlock1) return preExecBlock1;
+
+    let result = execOutcome.result!;
+    let turnRecord = execOutcome.turnRecord!;
+    let lastDeliveredSeq = execOutcome.lastDeliveredSeq;
+    let deliverySnapshot = execOutcome.deliverySnapshot;
 
     if (result.error && result.resumeFailed && activeResumeSessionId) {
       const failedSessionId = activeResumeSessionId;
       const policy = run.resumeFallbackPolicy ?? 'pause_on_fail';
       step.cliSessionId = undefined;
+      step.sessionBinding = undefined;
       step.resumedSession = false;
       const recordedBeforeFallback = this.store.getRun(run.id);
       const stepBeforeFallback = recordedBeforeFallback?.steps[recordedBeforeFallback.currentStepIndex];
       if (recordedBeforeFallback && stepBeforeFallback?.id === step.id) {
         stepBeforeFallback.cliSessionId = undefined;
+        stepBeforeFallback.sessionBinding = undefined;
         stepBeforeFallback.resumedSession = false;
         this.saveAndBroadcastRun(recordedBeforeFallback);
       }
@@ -1554,12 +1681,18 @@ export class Orchestrator {
           turnId: turnRecord.id,
           agentId: agent.id,
           type: 'status',
-          content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「轻量自动兜底」策略携带运行交接记录新开会话重试。`,
+          content: `原会话 (${failedSessionId.slice(0, 12)}…) 续接失败，已按「轻量自动兜底」策略重新组装完整上下文并新开会话重试。`,
         });
         activeResumeSessionId = undefined;
         usedResumeSession = false;
-        ({ result, turnRecord } = await runExecute(undefined));
+        execOutcome = await runExecute(undefined);
         signal.throwIfAborted();
+        const preExecBlock2 = formatPreExecBlock(execOutcome);
+        if (preExecBlock2) return preExecBlock2;
+        result = execOutcome.result!;
+        turnRecord = execOutcome.turnRecord!;
+        lastDeliveredSeq = execOutcome.lastDeliveredSeq;
+        deliverySnapshot = execOutcome.deliverySnapshot;
       } else {
         step.awaitingFreshRetry = true;
         const recordedForPause = this.store.getRun(run.id);
@@ -1596,6 +1729,7 @@ export class Orchestrator {
     }
     if (result.error) throw new Error(result.error);
     step.outcomeUnknown = false;
+    step.humanFeedback = undefined;
     if (role === 'counterpart') step.partnerActualModel = result.actualModel;
     else {
       step.actualModel = result.actualModel;
@@ -1611,6 +1745,7 @@ export class Orchestrator {
         requestedModel: step.requestedModel, actualModel: step.actualModel,
         partnerModel: step.partnerModel, partnerActualModel: step.partnerActualModel,
         cliSessionId: step.cliSessionId, resumedSession: step.resumedSession,
+        humanFeedback: step.humanFeedback,
       });
       this.saveAndBroadcastRun(recorded);
     }
@@ -1702,6 +1837,53 @@ export class Orchestrator {
         verifications: parsed.verifications.map((v) => `[${agent.name}/${step.name}] ${v}`),
       });
       this.emitIndexUpdated(run.workspacePath);
+    }
+
+    // Persist verified session binding AFTER the turn & runRecord updates succeed,
+    // so only confirmed deliveries unlock incremental session resume on the next round.
+    if (
+      role === 'primary' &&
+      step.cliSessionId &&
+      (run.simulationMode ||
+        agent.driver === 'codex-cli' ||
+        agent.driver === 'claude-cli' ||
+        agent.driver === 'antigravity-cli')
+    ) {
+      const latestRec = this.hubManager.getRunRecord(run.workspacePath, run.id);
+      const latestRecMd = this.hubManager.getRunRecordMarkdown(run.workspacePath, run.id).trim();
+      const nextBinding: StepSessionBinding = {
+        sessionId: step.cliSessionId,
+        runId: run.id,
+        stepId: step.id,
+        agentId: agent.id,
+        workspacePath: run.workspacePath,
+        driver: effectiveDriver,
+        lastDeliveredRound: step.round,
+        lastDeliveredHandoffFilePath: deliverySnapshot.handoffFilePath,
+        lastRulesHash: deliverySnapshot.rulesHash,
+        lastSystemPromptHash: deliverySnapshot.systemPromptHash,
+        lastRolePromptHash: deliverySnapshot.rolePromptHash,
+        lastDecisionsHash: this.hashText(latestRecMd),
+        lastHumanConstraintCount: latestRec?.humanConstraints.length ?? deliverySnapshot.humanConstraintCount,
+        lastRejectedCount: latestRec?.rejected.length ?? deliverySnapshot.rejectedCount,
+        lastDecisionCount: latestRec?.decisions.length ?? deliverySnapshot.decisionCount,
+        lastVerificationCount: latestRec?.verifications.length ?? deliverySnapshot.verificationCount,
+        deliveredHumanConstraints: [...(latestRec?.humanConstraints ?? deliverySnapshot.deliveredHumanConstraints)],
+        deliveredRejected: [...(latestRec?.rejected ?? deliverySnapshot.deliveredRejected)],
+        deliveredDecisions: [...(latestRec?.decisions ?? deliverySnapshot.deliveredDecisions)],
+        deliveredVerifications: [...(latestRec?.verifications ?? deliverySnapshot.deliveredVerifications)],
+        roleId: activeRole?.id,
+        contextMode: run.contextMode ?? 'standard',
+      };
+      step.sessionBinding = nextBinding;
+      const runForBinding = this.store.getRun(run.id);
+      const storedStepForBinding = runForBinding?.steps[runForBinding.currentStepIndex];
+      if (runForBinding && storedStepForBinding?.id === step.id) {
+        storedStepForBinding.sessionBinding = structuredClone(nextBinding);
+        storedStepForBinding.cliSessionId = step.cliSessionId;
+        runForBinding.updatedAt = new Date().toISOString();
+        this.saveAndBroadcastRun(runForBinding);
+      }
     }
 
     for (const note of parsed.publicNotes) {
@@ -2773,6 +2955,10 @@ export class Orchestrator {
     fromStep.outputHandoffFilePath = relPath;
     this.emitIndexUpdated(run.workspacePath);
     toStep.handoffFilePath = relPath;
+    toStep.handoffSourceStepName = fromStep.name;
+    toStep.handoffSourceAgentId = fromStep.agentId;
+    toStep.handoffSourceRound = fromStep.round;
+    toStep.handoffHeaderLabel = options?.headerLabel;
     toStep.handoffNote = this.buildHandoffPayload(fromStep, fullOutput, relPath, options?.headerLabel);
   }
 
@@ -2782,36 +2968,132 @@ export class Orchestrator {
     handoffRelPath: string,
     headerLabel?: string,
   ): string {
-    const INLINE_LIMIT = 4000;
     const parts: string[] = [];
     if (headerLabel) {
       parts.push(`【${headerLabel}】`);
     }
+    parts.push(`【交接来源】${step.name} (@${step.agentId} · 第 ${step.round} 轮)`);
     parts.push(`【交接原文文件】.agent-hub/${handoffRelPath}`);
-    if (step.intent) {
+    const trimmed = fullOutput.trim();
+    const trimmedStatements = new Set<string>();
+    this.addNormalizedStatements(trimmedStatements, trimmed);
+    if (step.intent && !this.isCoveredByStatements(step.intent, trimmedStatements)) {
       parts.push(`【上一棒意图】${step.intent}`);
     }
-    if (step.didWhat) {
+    if (step.didWhat && !this.isCoveredByStatements(step.didWhat, trimmedStatements)) {
       parts.push(`【上一棒简报】${step.didWhat}`);
     }
-    const trimmed = fullOutput.trim();
     if (trimmed) {
-      if (trimmed.length <= INLINE_LIMIT) {
+      if (trimmed.length <= CLI_HANDOFF_INLINE_LIMIT) {
         parts.push(`【上一棒完整交接原文】\n${trimmed}`);
       } else {
-        const head = trimmed.slice(0, 1800);
-        const tail = trimmed.slice(-1200);
         parts.push(
           [
             `【交接原文较长 (${trimmed.length} 字符)，动手前必须先读取完整文件: .agent-hub/${handoffRelPath}】`,
-            `--- 原文开头摘录 ---\n${head}`,
-            `--- (中间省略 ${trimmed.length - 3000} 字符，请直接读取 .agent-hub/${handoffRelPath}) ---`,
-            `--- 原文结尾摘录 ---\n${tail}`,
+            `涉及接口约束、整改意见或验收条件时，必须直接读取 .agent-hub/${handoffRelPath} 中的完整原文并逐条引用原句回执；仅定位特定细节时可按需读取相关段落。`,
           ].join('\n'),
         );
       }
     }
     return parts.join('\n');
+  }
+
+  private normalizeForDedup(text: string): string {
+    return text
+      .replace(/^[-*•]\s+/, '')
+      .replace(/^\[(?:行动简报[^\]]*|[^\]]+\/[^\]]+|#\d+[^\]]*)\]\s*/i, '')
+      .replace(/^人工介入指令\s*\([^)]+\)\s*[:：]\s*/i, '')
+      .replace(/^\[(?:approve|inject|reject)\]\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  /**
+   * Extract normalized exact statement lines & structured protocol tag payloads
+   * so deduplication matches identical statements without false-positive substring
+   * suppression (e.g. "保留 X" must never match inside "不要保留 X").
+   */
+  private addNormalizedStatements(target: Set<string>, text: string): void {
+    const tagRe = /\[(?:INTENT|DID|DECISION|REJECTED|VERIFIED|PUBLIC_NOTE)\s*[:：]\s*([^\]]+)\]/gi;
+    let m: RegExpExecArray | null;
+    while ((m = tagRe.exec(text)) !== null) {
+      const norm = this.normalizeForDedup(m[1]);
+      if (norm.length >= 4) target.add(norm);
+    }
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const norm = this.normalizeForDedup(trimmed);
+      if (norm.length >= 4) target.add(norm);
+    }
+  }
+
+  private isCoveredByStatements(candidate: string, covered: ReadonlySet<string>): boolean {
+    const norm = this.normalizeForDedup(candidate);
+    if (norm.length < 4) return false;
+    return covered.has(norm);
+  }
+
+  private hashText(text: string): string {
+    return crypto.createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+  }
+
+  private sameWorkspacePath(a: string, b: string): boolean {
+    const norm = (v: string) => v.replaceAll('\\', '/').replace(/\/+$/, '');
+    const left = norm(a);
+    const right = norm(b);
+    return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+  }
+
+  private canUseVerifiedResumeDelta(params: {
+    run: RunRecord;
+    step: StepExecution;
+    agent: AgentConfig;
+    role: 'primary' | 'partner' | 'diplomat' | 'counterpart';
+    activeRoleId?: string;
+    systemPromptHash: string;
+    rolePromptHash: string;
+    resumeSessionId?: string;
+    useLightweight: boolean;
+  }): boolean {
+    const {
+      run,
+      step,
+      agent,
+      role,
+      activeRoleId,
+      systemPromptHash,
+      rolePromptHash,
+      resumeSessionId,
+      useLightweight,
+    } = params;
+    if (useLightweight || role !== 'primary' || !resumeSessionId) return false;
+    const binding = step.sessionBinding;
+    if (!binding) return false;
+    const effectiveDriver =
+      run.simulationMode || agent.mode === 'simulate' ? 'simulator' : agent.driver;
+    const driverSupportsResume =
+      run.simulationMode ||
+      agent.driver === 'codex-cli' ||
+      agent.driver === 'claude-cli' ||
+      agent.driver === 'antigravity-cli';
+    if (!driverSupportsResume) return false;
+    if (binding.sessionId !== resumeSessionId) return false;
+    if (binding.runId !== run.id) return false;
+    if (binding.stepId !== step.id) return false;
+    if (binding.agentId !== agent.id) return false;
+    if (!this.sameWorkspacePath(binding.workspacePath, run.workspacePath)) return false;
+    if (binding.driver !== effectiveDriver) return false;
+    if ((binding.roleId ?? undefined) !== (activeRoleId ?? undefined)) return false;
+    if ((binding.contextMode ?? 'standard') !== (run.contextMode ?? 'standard')) return false;
+    if (binding.lastDeliveredRound < 1) return false;
+    if (!binding.lastRulesHash || !binding.lastSystemPromptHash || !binding.lastRolePromptHash) return false;
+    if (binding.lastSystemPromptHash !== systemPromptHash) return false;
+    if (binding.lastRolePromptHash !== rolePromptHash) return false;
+    if (!Array.isArray(binding.deliveredHumanConstraints) || !Array.isArray(binding.deliveredDecisions)) {
+      return false;
+    }
+    return true;
   }
 
   private async assemblePrompt(
@@ -2820,106 +3102,542 @@ export class Orchestrator {
     agent: AgentConfig,
     stepInstruction: string,
     turnRole: 'primary' | 'partner' | 'diplomat' | 'counterpart' = 'primary',
-  ): Promise<{ prompt: string; lastDeliveredSeq?: number }> {
-    const indexContent = this.hubManager.getIndexContent(run.workspacePath);
-    const rulesContent = this.hubManager.getRules(run.workspacePath);
-    const unreadMsgs = this.hubManager.getUnreadPublicDelta(run.workspacePath, agent.id);
-    const diffStat = await this.gitManager.getDiffStatSummary(run.workspacePath);
+    stepDef?: PipelineStepDef,
+    resumeSessionId?: string,
+  ): Promise<AssembledPromptResult> {
+    type ContextBucket = 'fixed' | 'handoff' | 'runRecord' | 'deltaMessages' | 'taskMeta';
+    const counts: Record<ContextBucket, number> = {
+      fixed: 0,
+      handoff: 0,
+      runRecord: 0,
+      deltaMessages: 0,
+      taskMeta: 0,
+    };
+    const renderedSections: string[] = [];
+    const addSection = (bucket: ContextBucket, text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      const prefix = renderedSections.length > 0 ? '\n\n' : '';
+      const chunk = `${prefix}${cleaned}`;
+      counts[bucket] += chunk.length;
+      renderedSections.push(chunk);
+    };
+
+    const buildBreakdown = (
+      mode: PromptDeliveryMode,
+      handoffDelivery: 'none' | 'inline' | 'file_ref',
+      dedupedItems: number,
+    ): TurnContextBreakdown => {
+      const prompt = renderedSections.join('');
+      return {
+        mode,
+        fixedChars: counts.fixed,
+        handoffChars: counts.handoff,
+        runRecordChars: counts.runRecord,
+        deltaMessagesChars: counts.deltaMessages,
+        taskMetaChars: counts.taskMeta,
+        totalChars: prompt.length,
+        ...(dedupedItems > 0 ? { dedupedItems } : {}),
+        handoffDelivery,
+      };
+    };
 
     const activeRoleId =
       turnRole === 'counterpart'
         ? step.partnerRoleId || agent.defaultRoleId
         : step.roleId || agent.defaultRoleId;
     const rolePreset = activeRoleId ? this.store.getRole(activeRoleId) : undefined;
+    const rulesContent = this.hubManager.getRules(run.workspacePath).trim();
+    const systemPromptHash = this.hashText(agent.systemPrompt ?? '');
+    const rolePromptHash = this.hashText(rolePreset?.prompt ?? '');
+    const runRec = this.hubManager.getRunRecord(run.workspacePath, run.id);
+    const runRecMd = this.hubManager.getRunRecordMarkdown(run.workspacePath, run.id).trim();
+    const deliverySnapshot: PromptDeliverySnapshot = {
+      rulesHash: this.hashText(rulesContent),
+      systemPromptHash,
+      rolePromptHash,
+      decisionsHash: this.hashText(runRecMd),
+      humanConstraintCount: runRec?.humanConstraints.length ?? 0,
+      rejectedCount: runRec?.rejected.length ?? 0,
+      decisionCount: runRec?.decisions.length ?? 0,
+      verificationCount: runRec?.verifications.length ?? 0,
+      deliveredHumanConstraints: [...(runRec?.humanConstraints ?? [])],
+      deliveredRejected: [...(runRec?.rejected ?? [])],
+      deliveredDecisions: [...(runRec?.decisions ?? [])],
+      deliveredVerifications: [...(runRec?.verifications ?? [])],
+      handoffFilePath: step.handoffFilePath,
+    };
 
-    const prevCompletedStep = this.findPrevActiveStep(run, run.currentStepIndex);
-    const prevDidWhatSection =
-      prevCompletedStep?.didWhat && !(step.handoffNote ?? '').includes(prevCompletedStep.didWhat)
-        ? `上一棒 (${prevCompletedStep.name}) 行动简报: ${prevCompletedStep.didWhat}`
-        : '';
-
-    const deltaSection =
-      unreadMsgs.length > 0
-        ? unreadMsgs
-            .map((m) => `- [#${m.seq} ${m.authorName}/${m.kind}] ${m.content}`)
-            .join('\n')
-        : '(无未读公共区新消息)';
-
-    let handoffPathLine = step.handoffFilePath
-      ? `上一棒完整交接文件路径（必读参考）: .agent-hub/${step.handoffFilePath}`
-      : '';
-    let handoffContentLine = step.handoffNote ? `上一棒交接内容:\n${step.handoffNote}` : '';
+    // Resolve handoff payload once (and guard API Agent read failure & overflow without silent fallback/truncation)
+    let handoffSectionText = '';
+    let handoffDelivery: 'none' | 'inline' | 'file_ref' = 'none';
+    let inlinedHandoffRaw = '';
     if (agent.driver === 'openai-compat' && step.handoffFilePath) {
+      let rawHandoff: string;
       try {
-        const rawHandoff = this.hubManager.readHubFile(run.workspacePath, step.handoffFilePath).trim();
-        const API_INLINE_MAX = 64_000;
-        const inlineHandoff = rawHandoff.length > API_INLINE_MAX
-          ? `${rawHandoff.slice(0, API_INLINE_MAX)}\n\n[注：交接原文已达 ${API_INLINE_MAX} 字符安全上限，超出部分已截断]`
-          : rawHandoff;
-        const headerMatch = step.handoffNote?.match(/^【(?!交接原文|上一棒)[^】]+】/);
-        const headerPrefix = headerMatch ? `${headerMatch[0]}\n` : '';
-        const extraFeedback =
-          step.handoffNote && !step.handoffNote.includes('【交接原文文件】')
-            ? `\n补充人工指令:\n${step.handoffNote}`
-            : '';
-        handoffPathLine = `上一棒完整交接文件（已为 API Agent 完整内联）: .agent-hub/${step.handoffFilePath}`;
-        handoffContentLine = `上一棒完整交接原文:\n${headerPrefix}${inlineHandoff}${extraFeedback}`;
-      } catch {
-        // Fallback to step.handoffNote when handoff file is unavailable
+        rawHandoff = this.hubManager.readHubFile(run.workspacePath, step.handoffFilePath).trim();
+      } catch (err) {
+        return {
+          prompt: '',
+          contextBreakdown: buildBreakdown(
+            run.contextMode === 'lightweight' ? 'lightweight' : 'full',
+            'none',
+            0,
+          ),
+          deliverySnapshot,
+          handoffReadError: {
+            filePath: step.handoffFilePath,
+            reason: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+      if (rawHandoff.length > this.apiInlineMaxChars) {
+        return {
+          prompt: '',
+          contextBreakdown: buildBreakdown(
+            run.contextMode === 'lightweight' ? 'lightweight' : 'full',
+            'none',
+            0,
+          ),
+          deliverySnapshot,
+          overflow: {
+            filePath: step.handoffFilePath,
+            actualChars: rawHandoff.length,
+            maxChars: this.apiInlineMaxChars,
+          },
+        };
+      }
+      const headerPrefix = step.handoffHeaderLabel ? `【${step.handoffHeaderLabel}】\n` : '';
+      const sourceLine =
+        step.handoffSourceStepName && step.handoffSourceAgentId
+          ? `【交接来源】${step.handoffSourceStepName} (@${step.handoffSourceAgentId} · 第 ${step.handoffSourceRound ?? 1} 轮)\n`
+          : '';
+      handoffSectionText = [
+        `=== 上一棒完整交接原文（已为 API Agent 完整内联: .agent-hub/${step.handoffFilePath}） ===`,
+        `${headerPrefix}${sourceLine}${rawHandoff}`,
+      ].join('\n');
+      handoffDelivery = 'inline';
+      inlinedHandoffRaw = rawHandoff;
+    }
+    if (!handoffSectionText && (step.handoffNote || step.handoffFilePath)) {
+      const note = step.handoffNote?.trim() ?? '';
+      if (note) {
+        handoffSectionText = `=== 上一棒交接 ===\n${note}`;
+        handoffDelivery = note.includes('动手前必须先读取完整文件') ? 'file_ref' : 'inline';
+        if (handoffDelivery === 'inline') {
+          inlinedHandoffRaw = note;
+        }
+      } else if (step.handoffFilePath) {
+        handoffSectionText = `=== 上一棒交接 ===\n【交接原文文件】.agent-hub/${step.handoffFilePath}\n动手前请读取该完整交接文件。`;
+        handoffDelivery = 'file_ref';
       }
     }
 
-    const runRecordMd = this.hubManager.getRunRecordMarkdown(run.workspacePath, run.id).trim();
-    const prompt = [
-      '=== 1. Agent 基础说明与当前所戴角色帽子 ===',
-      `当前执行成员: ${agent.name} (${agent.id})`,
-      agent.systemPrompt,
-      rolePreset
-        ? [
-            '',
-            `当前所戴角色帽子: ${rolePreset.icon} ${rolePreset.name} (${rolePreset.id})`,
-            `角色简介: ${rolePreset.summary}`,
-            rolePreset.prompt,
-          ].join('\n')
-        : '',
-      '',
-      '=== 2. 公共区代码规范与协作公约 (.agent-hub/public/rules.md) ===',
-      rulesContent.trim(),
-      '',
-      '=== 3. .agent-hub/INDEX.md 轻索引 (<=30行) ===',
-      indexContent.trim(),
-      '',
-      '=== 4. 公共区未读增量消息 (Delta) ===',
-      deltaSection,
-      runRecordMd
-        ? [
-            '',
-            `=== 4.5 本轮运行决策与排坑记录 (.agent-hub/runs/${run.id}/decisions.md) ===`,
-            '请严格遵守已确认决定与人类追加限制，严禁改回「已排除/失败的方案」中已否决的做法：',
-            runRecordMd,
-          ].join('\n')
-        : '',
-      '',
-      '=== 5. 当前任务与上一棒交接原文 ===',
-      `用户原始需求: ${run.prompt}`,
-      `当前步骤: ${step.name} (round=${step.round})`,
-      `步骤指令: ${stepInstruction}`,
-      prevDidWhatSection,
-      handoffPathLine,
-      handoffContentLine,
-      `最近 Git 状态:\n${diffStat}`,
-      '',
-      '=== 6. 透明行动简报、原句引用与结构化协议要求 (严禁输出原始思维链) ===',
-      '1. 【逐条引用原句回执】若上一棒交接原文包含明确限制、接口要求或审查意见，请在回复中直接引用关键原句，并写清你做了什么改动、跑了什么验证；如有歧义请针对原句用 [NEED_HUMAN: 问题] 提问，严禁擅自改写原要求。',
-      '2. 【公开行动简报】请在公开回复中包含以下简报标签，方便人类在界面快速审阅（界面展示简报，交接文件保留你的原文）：',
-      '- [INTENT: 一句话说明你打算干什么]',
-      '- [DID: 简述你实际做了哪些改动、改了什么文件、遇到了什么取舍或注意点]',
-      '- 可选记录（重要决策或踩坑时强烈建议）：[DECISION: 选了什么方案及原因]、[REJECTED: 试过并排除的方案及失败原因]、[VERIFIED: 测试/构建结果]',
-      '3. 输出末尾附带结构化协议标记：[DONE] / [LGTM] / [CHANGES_REQUESTED] / [HANDOFF @agentId: reason] / [NEED_HUMAN: question]。',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    return { prompt, lastDeliveredSeq: unreadMsgs.at(-1)?.seq };
+    // Check explicit lightweight context mode (steps requiring repo/review/gate/acceptance automatically stay full)
+    const stepRequiresHeavyContext = Boolean(
+      step.kind === 'review' ||
+        step.kind === 'negotiate' ||
+        stepDef?.gateCommand ||
+        stepDef?.outputArtifact ||
+        stepDef?.acceptance?.requireGatePass ||
+        stepDef?.acceptance?.requireReviewLgtm ||
+        stepDef?.acceptance?.criteria?.length,
+    );
+    const useLightweight = run.contextMode === 'lightweight' && !stepRequiresHeavyContext;
+
+    if (useLightweight) {
+      const explicitRole = step.roleId ? this.store.getRole(step.roleId) : undefined;
+      addSection(
+        'fixed',
+        [
+          `当前执行成员: ${agent.name} (${agent.id})${explicitRole ? ` · 角色: ${explicitRole.name}` : ''}`,
+          '输出要求: 直接完成用户指令，结尾附带 [DONE]（如需人工介入请附带 [NEED_HUMAN: 问题]），不要输出原始思维链。',
+        ].join('\n'),
+      );
+
+      const taskLines = [`用户指令: ${run.prompt}`];
+      const trimmedInst = stepInstruction.trim();
+      if (trimmedInst && trimmedInst !== run.prompt.trim()) {
+        taskLines.push(`本步指令 (${step.name}): ${trimmedInst}`);
+      }
+      addSection('taskMeta', taskLines.join('\n'));
+
+      if (runRec && runRec.humanConstraints.length > 0) {
+        addSection(
+          'runRecord',
+          `必须遵守的人类限制:\n${runRec.humanConstraints.map((c) => `- ${c}`).join('\n')}`,
+        );
+      }
+
+      if (handoffSectionText) {
+        addSection('handoff', handoffSectionText);
+      }
+
+      if (step.humanFeedback?.trim()) {
+        addSection('deltaMessages', `补充人工指令:\n${step.humanFeedback.trim()}`);
+      }
+
+      const prompt = renderedSections.join('');
+      return {
+        prompt,
+        lastDeliveredSeq: undefined,
+        contextBreakdown: buildBreakdown('lightweight', handoffDelivery, 0),
+        deliverySnapshot,
+      };
+    }
+
+    // Phase 2: Verified same-step session resume delta mode
+    const useResumeDelta = this.canUseVerifiedResumeDelta({
+      run,
+      step,
+      agent,
+      role: turnRole,
+      activeRoleId,
+      systemPromptHash,
+      rolePromptHash,
+      resumeSessionId,
+      useLightweight,
+    });
+
+    if (useResumeDelta && step.sessionBinding && resumeSessionId) {
+      const binding = step.sessionBinding;
+      let dedupedItems = 0;
+      const coveredStatements = new Set<string>();
+
+      const unreadMsgs = this.hubManager.getUnreadPublicDelta(run.workspacePath, agent.id);
+      const diffStat = await this.gitManager.getDiffStatSummary(run.workspacePath);
+
+      addSection(
+        'fixed',
+        [
+          `=== 同步骤会话续接增量 (${resumeSessionId.slice(0, 12)}…) ===`,
+          `当前执行成员: ${agent.name} (${agent.id}) · 续接步骤「${step.name}」第 ${step.round} 轮。`,
+          '本会话已包含前置角色说明、项目基础规范与历史背景，本轮仅发送新增交接、变更约束与未读增量。',
+          '回复请逐条引用关键新要求并附带 [INTENT: ...]、[DID: ...] 与协议终态标记（[DONE]/[LGTM]/[CHANGES_REQUESTED]/[NEED_HUMAN: ...]），严禁输出原始思维链。',
+        ].join('\n'),
+      );
+
+      // Only send handoff if it is new/updated since last delivered to this session
+      const isNewHandoffFile =
+        Boolean(step.handoffFilePath) && step.handoffFilePath !== binding.lastDeliveredHandoffFilePath;
+      let deltaHandoffDelivery: 'none' | 'inline' | 'file_ref' = 'none';
+      if (isNewHandoffFile && handoffSectionText) {
+        addSection('handoff', handoffSectionText);
+        deltaHandoffDelivery = handoffDelivery;
+        if (inlinedHandoffRaw) {
+          this.addNormalizedStatements(coveredStatements, inlinedHandoffRaw);
+        }
+      } else if (!step.handoffFilePath && handoffSectionText) {
+        addSection('handoff', handoffSectionText);
+        deltaHandoffDelivery = handoffDelivery;
+        if (inlinedHandoffRaw) {
+          this.addNormalizedStatements(coveredStatements, inlinedHandoffRaw);
+        }
+      } else if (step.handoffFilePath) {
+        dedupedItems += 1;
+      }
+
+      // Only send changed rules.md & newly added constraints/rejected/decisions (set-based diff so capped 12-item ring buffer never misses new entries!)
+      const changedRecordLines: string[] = [];
+      if (deliverySnapshot.rulesHash !== binding.lastRulesHash && rulesContent) {
+        changedRecordLines.push(`【项目规范 rules.md 已更新，请按最新规则执行】\n${rulesContent}`);
+      }
+      if (runRec) {
+        const prevConstraints = new Set(binding.deliveredHumanConstraints ?? []);
+        const prevRejected = new Set(binding.deliveredRejected ?? []);
+        const prevDecisions = new Set(binding.deliveredDecisions ?? []);
+        const prevVerifications = new Set(binding.deliveredVerifications ?? []);
+        const humanFeedbackNorm = step.humanFeedback ? this.normalizeForDedup(step.humanFeedback) : '';
+
+        const newConstraints = runRec.humanConstraints.filter((item) => {
+          if (prevConstraints.has(item)) return false;
+          if (humanFeedbackNorm && this.normalizeForDedup(item) === humanFeedbackNorm) {
+            dedupedItems += 1;
+            return false;
+          }
+          return true;
+        });
+        if (newConstraints.length > 0) {
+          changedRecordLines.push('【新增人类限制】');
+          for (const item of newConstraints) {
+            changedRecordLines.push(`- ${item}`);
+            this.addNormalizedStatements(coveredStatements, item);
+          }
+        }
+        const newRejected = runRec.rejected.filter((item) => !prevRejected.has(item));
+        if (newRejected.length > 0) {
+          changedRecordLines.push('【新增已排除方案（严禁改回）】');
+          for (const item of newRejected) {
+            changedRecordLines.push(`- ${item}`);
+            this.addNormalizedStatements(coveredStatements, item);
+          }
+        }
+        const newDecisions = runRec.decisions.filter((item) => {
+          if (prevDecisions.has(item)) return false;
+          if (this.isCoveredByStatements(item, coveredStatements)) {
+            dedupedItems += 1;
+            return false;
+          }
+          return true;
+        });
+        if (newDecisions.length > 0) {
+          changedRecordLines.push('【新增已确认决定】');
+          for (const item of newDecisions) {
+            changedRecordLines.push(`- ${item}`);
+            this.addNormalizedStatements(coveredStatements, item);
+          }
+        }
+        const newVerifications = runRec.verifications.filter((item) => {
+          if (prevVerifications.has(item)) return false;
+          if (this.isCoveredByStatements(item, coveredStatements)) {
+            dedupedItems += 1;
+            return false;
+          }
+          return true;
+        });
+        if (newVerifications.length > 0) {
+          changedRecordLines.push('【新增验证记录】');
+          for (const item of newVerifications) {
+            changedRecordLines.push(`- ${item}`);
+            this.addNormalizedStatements(coveredStatements, item);
+          }
+        }
+      }
+      if (changedRecordLines.length > 0) {
+        addSection(
+          'runRecord',
+          [
+            `=== 变更约束与新增运行记录 (.agent-hub/runs/${run.id}/decisions.md) ===`,
+            ...changedRecordLines,
+          ].join('\n'),
+        );
+      }
+
+      const acceptanceHintLines: string[] = [];
+      if (stepDef?.gateCommand) {
+        acceptanceHintLines.push(`本步门禁命令: ${stepDef.gateCommand}`);
+      }
+      if (stepDef?.acceptance?.criteria?.length) {
+        acceptanceHintLines.push(`本步验收条件: ${stepDef.acceptance.criteria.join('；')}`);
+      }
+      addSection(
+        'taskMeta',
+        [
+          '=== 本轮整改目标与步骤指令 ===',
+          `任务目标: ${run.prompt}`,
+          `当前步骤: ${step.name} (round=${step.round})`,
+          `步骤指令: ${stepInstruction}`,
+          ...acceptanceHintLines,
+          `最近 Git 状态:\n${diffStat}`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      );
+
+      const deltaLines: string[] = [];
+      const feedbackStatements = new Set(coveredStatements);
+      if (step.humanFeedback) {
+        this.addNormalizedStatements(feedbackStatements, step.humanFeedback);
+      }
+      for (const m of unreadMsgs) {
+        if (m.runId === run.id && m.kind !== 'broadcast' && this.isCoveredByStatements(m.content, feedbackStatements)) {
+          dedupedItems += 1;
+          continue;
+        }
+        deltaLines.push(`- [#${m.seq} ${m.authorName}/${m.kind}] ${m.content}`);
+      }
+      if (step.humanFeedback?.trim()) {
+        deltaLines.push(`【本轮人工追加指令】\n${step.humanFeedback.trim()}`);
+      }
+      if (deltaLines.length > 0) {
+        addSection('deltaMessages', ['=== 新增未读消息与人工补充 ===', ...deltaLines].join('\n'));
+      }
+
+      const prompt = renderedSections.join('');
+      return {
+        prompt,
+        lastDeliveredSeq: unreadMsgs.at(-1)?.seq,
+        contextBreakdown: buildBreakdown('resume_delta', deltaHandoffDelivery, dedupedItems),
+        deliverySnapshot,
+      };
+    }
+
+    // Standard ('full') context assembly with exact statement-level same-turn deduplication
+    let dedupedItems = 0;
+    const coveredStatements = new Set<string>();
+    if (inlinedHandoffRaw) {
+      this.addNormalizedStatements(coveredStatements, inlinedHandoffRaw);
+    }
+
+    const indexContent = this.hubManager.getIndexContent(run.workspacePath).trim();
+    const unreadMsgs = this.hubManager.getUnreadPublicDelta(run.workspacePath, agent.id);
+    const diffStat = await this.gitManager.getDiffStatSummary(run.workspacePath);
+
+    // 1. Static / fixed instructions first (friendly to upstream prompt caching)
+    addSection(
+      'fixed',
+      [
+        '=== 1. Agent 基础说明与当前所戴角色帽子 ===',
+        `当前执行成员: ${agent.name} (${agent.id})`,
+        agent.systemPrompt,
+        rolePreset
+          ? [
+              '',
+              `当前所戴角色帽子: ${rolePreset.icon} ${rolePreset.name} (${rolePreset.id})`,
+              `角色简介: ${rolePreset.summary}`,
+              rolePreset.prompt,
+            ].join('\n')
+          : '',
+        '',
+        '=== 2. 公共区代码规范与协作公约 (.agent-hub/public/rules.md) ===',
+        rulesContent,
+        '',
+        '=== 3. .agent-hub/INDEX.md 轻索引 (<=30行) ===',
+        indexContent,
+        '',
+        '=== 4. 透明行动简报、原句引用与结构化协议要求 (严禁输出原始思维链) ===',
+        '1. 【逐条引用原句回执】若上一棒交接原文包含明确限制、接口要求或审查意见，请在回复中直接引用关键原句，并写清你做了什么改动、跑了什么验证；如有歧义请针对原句用 [NEED_HUMAN: 问题] 提问，严禁擅自改写原要求。',
+        '2. 【公开行动简报】请在公开回复中包含：[INTENT: 一句话说明打算干什么]、[DID: 简述实际改动与取舍]，重要决策/排坑建议附带 [DECISION: ...]、[REJECTED: ...]、[VERIFIED: ...]。',
+        '3. 输出末尾附带结构化协议标记：[DONE] / [LGTM] / [CHANGES_REQUESTED] / [HANDOFF @agentId: reason] / [NEED_HUMAN: question]。',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
+
+    // 2. Deduplicated Run Record (decisions, rejected, verifications, humanConstraints)
+    if (runRec) {
+      const recordLines: string[] = [];
+      const humanFeedbackNorm = step.humanFeedback ? this.normalizeForDedup(step.humanFeedback) : '';
+
+      const uniqueConstraints = runRec.humanConstraints.filter((item) => {
+        if (humanFeedbackNorm && this.normalizeForDedup(item) === humanFeedbackNorm) {
+          dedupedItems += 1;
+          return false;
+        }
+        return true;
+      });
+      if (uniqueConstraints.length > 0) {
+        recordLines.push('【人类追加限制】');
+        for (const item of uniqueConstraints) {
+          recordLines.push(`- ${item}`);
+          this.addNormalizedStatements(coveredStatements, item);
+        }
+      }
+
+      if (runRec.rejected.length > 0) {
+        recordLines.push('【已排除/失败的方案（严禁改回）】');
+        for (const item of runRec.rejected) {
+          recordLines.push(`- ${item}`);
+          this.addNormalizedStatements(coveredStatements, item);
+        }
+      }
+
+      const uniqueDecisions = runRec.decisions.filter((item) => {
+        if (this.isCoveredByStatements(item, coveredStatements)) {
+          dedupedItems += 1;
+          return false;
+        }
+        return true;
+      });
+      if (uniqueDecisions.length > 0) {
+        recordLines.push('【已确认决定】');
+        for (const item of uniqueDecisions) {
+          recordLines.push(`- ${item}`);
+          this.addNormalizedStatements(coveredStatements, item);
+        }
+      }
+
+      const uniqueVerifications = runRec.verifications.filter((item) => {
+        if (this.isCoveredByStatements(item, coveredStatements)) {
+          dedupedItems += 1;
+          return false;
+        }
+        return true;
+      });
+      if (uniqueVerifications.length > 0) {
+        recordLines.push('【已验证记录】');
+        for (const item of uniqueVerifications) {
+          recordLines.push(`- ${item}`);
+          this.addNormalizedStatements(coveredStatements, item);
+        }
+      }
+
+      if (recordLines.length > 0) {
+        addSection(
+          'runRecord',
+          [
+            `=== 本轮运行决策与排坑记录 (.agent-hub/runs/${run.id}/decisions.md) ===`,
+            ...recordLines,
+          ].join('\n'),
+        );
+      } else if (
+        runRec.decisions.length > 0 ||
+        runRec.humanConstraints.length > 0 ||
+        runRec.verifications.length > 0
+      ) {
+        addSection(
+          'runRecord',
+          `=== 本轮运行决策记录引用 ===\n本轮已有决定已体现在交接正文或补充指令中，完整记录见 .agent-hub/runs/${run.id}/decisions.md。`,
+        );
+      }
+    }
+
+    // 3. Task header & step instruction & acceptance reminder & git status
+    const acceptanceHintLines: string[] = [];
+    if (stepDef?.gateCommand) {
+      acceptanceHintLines.push(`本步门禁命令: ${stepDef.gateCommand}`);
+    }
+    if (stepDef?.acceptance?.criteria?.length) {
+      acceptanceHintLines.push(`本步验收条件: ${stepDef.acceptance.criteria.join('；')}`);
+    }
+    addSection(
+      'taskMeta',
+      [
+        '=== 当前任务与步骤指令 ===',
+        `用户原始需求: ${run.prompt}`,
+        `当前步骤: ${step.name} (round=${step.round})`,
+        `步骤指令: ${stepInstruction}`,
+        ...acceptanceHintLines,
+        `最近 Git 状态:\n${diffStat}`,
+      ]
+        .filter(Boolean)
+        .join('\n'),
+    );
+
+    // 4. Unified Handoff section (single occurrence, no duplicate path or prevDidWhat)
+    if (handoffSectionText) {
+      addSection('handoff', handoffSectionText);
+    }
+
+    // 5. Deduplicated unread public messages + user-injected feedback
+    const deltaLines: string[] = [];
+    const feedbackStatements = new Set(coveredStatements);
+    if (step.humanFeedback) {
+      this.addNormalizedStatements(feedbackStatements, step.humanFeedback);
+    }
+    for (const m of unreadMsgs) {
+      // Suppress same-run auto-posted briefs/decisions that are already covered in this turn's handoff/runRecord/humanFeedback;
+      // always preserve independent broadcasts and distinct messages.
+      if (m.runId === run.id && m.kind !== 'broadcast' && this.isCoveredByStatements(m.content, feedbackStatements)) {
+        dedupedItems += 1;
+        continue;
+      }
+      deltaLines.push(`- [#${m.seq} ${m.authorName}/${m.kind}] ${m.content}`);
+    }
+    if (step.humanFeedback?.trim()) {
+      deltaLines.push(`【本轮人工追加指令】\n${step.humanFeedback.trim()}`);
+    }
+    if (deltaLines.length > 0) {
+      addSection('deltaMessages', ['=== 新增未读消息与人工补充 ===', ...deltaLines].join('\n'));
+    }
+
+    const prompt = renderedSections.join('');
+    return {
+      prompt,
+      lastDeliveredSeq: unreadMsgs.at(-1)?.seq,
+      contextBreakdown: buildBreakdown('full', handoffDelivery, dedupedItems),
+      deliverySnapshot,
+    };
   }
 
   private async runGateCommand(

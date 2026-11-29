@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Loader2, Power, RefreshCw } from 'lucide-react';
 import { apiClient } from './api/client';
 import { useRelayStore } from './hooks/useRelayStore';
+import { useTheme } from './hooks/useTheme';
 import { Sidebar } from './components/Sidebar';
 import { PipelineHeader } from './components/PipelineHeader';
 import { MissionControl } from './components/MissionControl';
@@ -18,6 +19,7 @@ type ShutdownState = 'idle' | 'stopping' | 'stopped' | 'timeout';
 
 export const App: React.FC = () => {
   const store = useRelayStore();
+  const { theme, toggleTheme } = useTheme();
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
@@ -213,6 +215,8 @@ export const App: React.FC = () => {
         onReconnectWs={store.reconnectWs}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         hasActiveRuns={hasActiveRuns}
         shuttingDown={shutdownSubmitting}
         onShutdownServer={handleShutdownServer}
@@ -258,6 +262,8 @@ export const App: React.FC = () => {
               onRefreshHub={store.refreshHub}
               onSaveRules={store.saveHubRules}
               onBroadcast={store.sendPublicBroadcast}
+              onClearPublicMessages={store.clearPublicMessages}
+              onDeletePublicMessage={store.deletePublicMessage}
             />
           )}
 

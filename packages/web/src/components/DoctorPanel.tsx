@@ -138,28 +138,23 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-4">
         <div className="flex items-center gap-2.5">
           <Stethoscope className="h-4 w-4 text-[var(--accent-primary)]" />
-          <div>
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              环境自检 (Doctor)
-            </h2>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              自动探测 Node / Git 与各 AI CLI 安装状态、桌面端路径及单点连通性
-            </p>
-          </div>
+          <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+            环境自检
+          </h2>
         </div>
 
         <button
           type="button"
           disabled={refreshing}
           onClick={() => void handleRefresh()}
-          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          {refreshing ? '扫描中...' : '重新检测'}
+          {refreshing ? '检测中…' : '重新检测'}
         </button>
       </div>
 

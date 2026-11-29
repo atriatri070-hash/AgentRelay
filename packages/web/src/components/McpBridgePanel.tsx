@@ -15,6 +15,8 @@ import type { AgentConfig, RolePreset } from '@agent-relay/shared';
 import { buildStandbyPrompt, isModelId } from '@agent-relay/shared';
 import type { McpBridgeConfig } from '../api/client';
 import { getAgentVisual } from '../utils/agentStyle';
+import { CustomSelect } from './ui/Select';
+import { ModelCombobox } from './ui/Combobox';
 
 interface McpBridgePanelProps {
   config: McpBridgeConfig | null;
@@ -112,63 +114,44 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
   }, [activeClient, effectiveRole]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* 顶栏 */}
-      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+      <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-4">
         <div className="flex items-center gap-2.5">
-          <Plug className="h-4 w-4 text-[var(--status-success)]" />
-          <div>
-            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-              本地 MCP 桥接
-            </h2>
-            <p className="text-[11px] text-[var(--text-muted)]">
-              让本地 4 家桌面软件通过官方标准 stdio MCP 协议直连读写 <code className="text-[var(--text-secondary)]">.agent-hub/</code> 并实时同步控制塔
-            </p>
-          </div>
+          <Plug className="h-4 w-4 text-[var(--accent-primary)]" />
+          <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+            MCP 桥接
+          </h2>
         </div>
 
         <button
           type="button"
           disabled={refreshing}
           onClick={() => void handleRefresh()}
-          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          {refreshing ? '刷新中...' : '刷新配置'}
+          {refreshing ? '刷新中…' : '刷新配置'}
         </button>
       </div>
 
-      <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
-        {/* 顶部绿色安全声明横幅 */}
-        <div className="rounded-[var(--radius-md)] border border-[var(--status-success)]/45 bg-[var(--status-success-soft)] p-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--status-success)]/20 text-[var(--status-success)]">
-                <ShieldCheck className="h-5 w-5" />
-              </div>
-              <div>
-                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[var(--status-success)]">
-                  <span>纯本地标准 MCP 桥接（不反代、不触碰账号凭证）</span>
-                  <span className="rounded-full bg-[var(--bg-canvas)]/70 px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)]">
-                    官方标准 MCP stdio 协议
-                  </span>
-                </div>
-                <p className="mt-1 text-xs leading-relaxed text-[var(--text-primary)]">
-                  本桥接服务<strong>完全不触碰任何账号登录态、Cookie 或 OAuth Token，不发送任何外部代理请求</strong>，仅在本地通过标准输入输出读写目标工作区的 <code className="rounded bg-[var(--bg-canvas)]/60 px-1 py-0.5 font-mono text-[11px]">.agent-hub/</code> 目录，可与 CLI 全自动流水线模式安全并存、随时混搭接棒。
-                </p>
-              </div>
+      <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+        {/* 简洁连接信息条 */}
+        <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 shadow-[var(--shadow-card)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--status-success)]" />
+              <span>本地标准 stdio MCP 桥接 · 仅读写工作区 <code className="font-mono">.agent-hub/</code>，不触碰账号凭证</span>
             </div>
+            {config && (
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                {config.serverUrl}
+              </span>
+            )}
           </div>
-
           {config && (
-            <div className="mt-3 flex flex-wrap items-center gap-3 border-t border-[var(--status-success)]/20 pt-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
-              <span className="truncate">
-                Bridge 入口：<strong className="text-[var(--text-primary)]">{config.mcpEntryPath}</strong>
-              </span>
-              <span>·</span>
-              <span>
-                控制塔地址：<strong className="text-[var(--text-primary)]">{config.serverUrl}</strong>
-              </span>
+            <div className="mt-1.5 truncate font-mono text-[11px] text-[var(--text-muted)]" title={config.mcpEntryPath}>
+              入口：{config.mcpEntryPath}
             </div>
           )}
         </div>
@@ -191,13 +174,16 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
                 先在成员管理为 Antigravity 启用桌面待命。选好桌面会话里的模型后，复制指令发送给该会话。桌面端回传时可通过 <code className="text-[var(--text-primary)]">resultSummary</code> 给界面展示简报，并用 <code className="text-[var(--text-primary)]">verbatimContent</code> 完整传递含方括号的原文给下一棒。
               </p>
               <div className="flex flex-wrap items-end gap-2">
-                <label className="text-xs text-[var(--text-secondary)]">
-                  当前会话模型标签
-                  <input list="standby-models" value={standbyModel} onChange={(event) => setStandbyModel(event.target.value)}
+                <div className="min-w-[220px] text-xs text-[var(--text-secondary)]">
+                  <div className="mb-1">当前会话模型标签</div>
+                  <ModelCombobox
+                    ariaLabel="当前会话模型标签"
+                    value={standbyModel}
+                    onChange={setStandbyModel}
+                    options={standbyAgent?.availableModels ?? []}
                     placeholder="留空则按通用窗口登记"
-                    className="mt-1 block rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1" />
-                  <datalist id="standby-models">{standbyAgent?.availableModels?.map((model) => <option key={model} value={model} />)}</datalist>
-                </label>
+                  />
+                </div>
                 <button type="button" disabled={!standbyPrompt} onClick={() => void handleCopy('standby', standbyPrompt)}
                   className="rounded border border-[var(--border-default)] px-3 py-1 text-xs disabled:opacity-45">
                   {copiedKey === 'standby' ? '已复制' : '复制待命指令'}
@@ -303,25 +289,31 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
                   {/* 一键复制接棒唤醒词 */}
                   <div>
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2">
-                      <label className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
-                        <span>🎭 本轮戴哪顶帽子？</span>
-                      </label>
-                      <select
-                        value={selectedRoleId}
-                        onChange={(e) => setSelectedRoleId(e.target.value)}
-                        className="min-w-[240px] flex-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)] sm:flex-initial"
-                      >
-                        <option value="">
-                          {activeAgentDefaultRole
-                            ? `默认（${activeAgentDefaultRole.icon} ${activeAgentDefaultRole.name}）`
-                            : '默认（按该工具默认职责）'}
-                        </option>
-                        {availableRoles.map((role) => (
-                          <option key={role.id} value={role.id}>
-                            {role.icon} {role.name} — {role.summary}
-                          </option>
-                        ))}
-                      </select>
+                      <span className="text-xs font-medium text-[var(--text-primary)]">
+                        本轮角色帽子
+                      </span>
+                      <div className="min-w-[240px] flex-1 sm:flex-initial">
+                        <CustomSelect
+                          ariaLabel="本轮角色帽子"
+                          value={selectedRoleId}
+                          onChange={setSelectedRoleId}
+                          options={[
+                            {
+                              value: '',
+                              label: activeAgentDefaultRole
+                                ? `默认（${activeAgentDefaultRole.name}）`
+                                : '默认',
+                              icon: activeAgentDefaultRole?.icon || undefined,
+                            },
+                            ...availableRoles.map((role) => ({
+                              value: role.id,
+                              label: role.name,
+                              icon: role.icon || undefined,
+                              sublabel: role.summary || undefined,
+                            })),
+                          ]}
+                        />
+                      </div>
                     </div>
 
                     <div className="mb-1.5 flex items-center justify-between text-xs">

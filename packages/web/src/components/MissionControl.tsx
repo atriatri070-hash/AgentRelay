@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
-  ArrowRight,
   ArrowUp,
   Bot,
   Check,
@@ -20,6 +19,7 @@ import {
   RotateCcw,
   Save,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Terminal,
   Trash2,
@@ -54,6 +54,8 @@ import {
 } from '@agent-relay/shared';
 import { formatTime, getAgentVisual, STEP_STATUS_META } from '../utils/agentStyle';
 import { apiClient } from '../api/client';
+import { CustomSelect } from './ui/Select';
+import { ModelCombobox } from './ui/Combobox';
 
 interface MissionControlProps {
   agents: AgentConfig[];
@@ -201,18 +203,20 @@ const CODEX_MODELS = [
 function ModelInput({ agent, value, onChange, label, defaultModel }: {
   agent?: AgentConfig; value: string; onChange: (value: string) => void; label: string; defaultModel?: string;
 }) {
-  const id = React.useId();
   if (!agent || !supportsModelSelection(agent)) return null;
   const choices = agent.availableModels?.length ? agent.availableModels
     : agent.driver === 'codex-cli' ? CODEX_MODELS.map(([modelId]) => modelId) : [];
   return (
-    <label className="block text-[11px] text-[var(--text-secondary)]">
-      {label}
-      <input list={id} value={value} onChange={(event) => onChange(event.target.value)}
+    <div className="min-w-[190px] text-[11px] text-[var(--text-secondary)]">
+      <div className="mb-1">{label}</div>
+      <ModelCombobox
+        ariaLabel={label}
+        value={value}
+        onChange={onChange}
+        options={choices}
         placeholder={defaultModel || agent.model || '跟随默认模型'}
-        className="mt-1 w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--border-focus)]" />
-      <datalist id={id}>{choices.map((modelId) => <option key={modelId} value={modelId} />)}</datalist>
-    </label>
+      />
+    </div>
   );
 }
 
@@ -248,6 +252,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [autoApprove, setAutoApprove] = useState<boolean>(true);
   const [simulationMode, setSimulationMode] = useState<boolean>(false);
   const [contextMode, setContextMode] = useState<ContextMode>('standard');
+  const [advancedOptionsOpen, setAdvancedOptionsOpen] = useState<boolean>(false);
   const [prompt, setPrompt] = useState<string>('');
   const [launching, setLaunching] = useState<boolean>(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
@@ -666,9 +671,6 @@ export const MissionControl: React.FC<MissionControlProps> = ({
 
   const enabledAgents = useMemo(() => agents.filter((a) => a.enabled), [agents]);
 
-  const resolveRole = (roleId?: string) =>
-    roleId ? roles.find((r) => r.id === roleId) : undefined;
-
   const entryAgentDefaultRole = useMemo(() => {
     const ag = agents.find((a) => a.id === entryAgentId);
     return ag?.defaultRoleId ? roles.find((r) => r.id === ag.defaultRoleId) : undefined;
@@ -700,27 +702,32 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     };
   }, [activeRun]);
 
+  const hasCustomAdvancedOptions =
+    simulationMode ||
+    resumeFallbackPolicy !== 'pause_on_fail' ||
+    modelFallbackPolicy !== 'strict';
+
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* 可折叠任务发起台 */}
-      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70">
+      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
         <button
           type="button"
           onClick={() => onToggleLauncher(!launcherExpanded)}
-          className="flex w-full items-center justify-between px-5 py-2.5 text-left transition hover:bg-[var(--bg-hover)]/40"
+          className="flex w-full items-center justify-between px-6 py-2.5 text-left transition hover:bg-[var(--bg-hover)]/40"
         >
-          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-            <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            <span>任务发起台（Mission Launcher）</span>
+          <div className="flex min-w-0 items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+            <span>发起任务</span>
             {!launcherExpanded && activeRun && (
               <span className="ml-2 truncate font-normal text-[var(--text-muted)]">
-                当前查看：{activeRun.pipelineName} · {activeRun.prompt.slice(0, 48)}
-                {activeRun.codexModel && ` · Codex 模型设置 ${activeRun.codexModel}`}
+                {activeRun.pipelineName} · {activeRun.prompt.slice(0, 48)}
+                {activeRun.codexModel && ` · ${activeRun.codexModel}`}
               </span>
             )}
           </div>
-          <span className="flex items-center gap-1 text-[11px] text-[var(--text-muted)]">
-            {launcherExpanded ? '收起发起面板' : '展开发起新任务'}
+          <span className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)]">
+            {launcherExpanded ? '收起' : '展开'}
             {launcherExpanded ? (
               <ChevronDown className="h-3.5 w-3.5" />
             ) : (
@@ -730,33 +737,33 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         </button>
 
         {launcherExpanded && (
-          <form onSubmit={handleLaunch} className="space-y-4 border-t border-[var(--border-subtle)] px-5 py-4">
-            {/* 模式切换 + 运行开关 */}
+          <form onSubmit={handleLaunch} className="space-y-4 border-t border-[var(--border-subtle)] px-6 py-4">
+            {/* 模式切换 + 高频开关 + 高级选项折叠按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] p-0.5">
+              <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
                 <button
                   type="button"
                   onClick={() => setMode('pipeline')}
-                  className={`flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition ${
+                  className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                     mode === 'pipeline'
-                      ? 'bg-[var(--accent-primary)] text-white'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <Layers className="h-3.5 w-3.5" />
+                  <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                   预设流水线
                 </button>
                 <button
                   type="button"
                   onClick={() => setMode('dynamic')}
-                  className={`flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition ${
+                  className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
                     mode === 'dynamic'
-                      ? 'bg-[var(--accent-primary)] text-white'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
                       : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
-                  <GitBranch className="h-3.5 w-3.5" />
-                  AI 动态委派
+                  <GitBranch className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  动态委派
                 </button>
               </div>
 
@@ -764,64 +771,89 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                 <ToggleSwitch
                   checked={autoApprove}
                   onChange={setAutoApprove}
-                  label="完成后自动交棒"
-                  hint="关闭后，每个步骤完成时都需要审批"
+                  label="自动交棒"
+                  hint="关闭后，每个步骤完成时都需要人工审批"
                 />
                 <ToggleSwitch
                   checked={contextMode === 'lightweight'}
                   onChange={(next) => setContextMode(next ? 'lightweight' : 'standard')}
                   label="轻量上下文"
-                  hint="仅发用户指令、本步指令与必要约束（适合简单问答/hello）；含审查或门禁的步骤仍保留必需上下文"
+                  hint="仅发用户指令、本步指令与必要约束（适合简单问答）；含审查或门禁的步骤仍保留必需上下文"
                 />
-                <ToggleSwitch
-                  checked={simulationMode}
-                  onChange={setSimulationMode}
-                  label="演练模式（Simulation Mode）"
-                  hint="不调用真实外部 CLI，高保真模拟多轮行动简报、打回及外交官纠偏流程"
-                />
+                <button
+                  type="button"
+                  onClick={() => setAdvancedOptionsOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-1 text-xs transition ${
+                    advancedOptionsOpen || hasCustomAdvancedOptions
+                      ? 'border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3 w-3" />
+                  <span>高级选项</span>
+                  {hasCustomAdvancedOptions && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
+                  )}
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--text-secondary)]">
-              <label className="flex items-center gap-2">
-                <span>同步骤会话续接失败时</span>
-                <select
-                  value={resumeFallbackPolicy}
-                  onChange={(event) => setResumeFallbackPolicy(event.target.value as SessionResumeFallbackPolicy)}
-                  className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                >
-                  <option value="pause_on_fail">重要任务：暂停等我决定（推荐）</option>
-                  <option value="fallback_fresh">轻量任务：自动带交接记录新开会话继续</option>
-                </select>
-              </label>
+            {advancedOptionsOpen && (
+              <div className="flex flex-wrap items-center gap-4 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
+                <ToggleSwitch
+                  checked={simulationMode}
+                  onChange={setSimulationMode}
+                  label="演练模式"
+                  hint="不调用真实外部 CLI，本地模拟多轮流转与审批流程"
+                />
 
-              {enabledAgents.some((agent) => agent.driver === 'standby-bridge') && (
-                <label className="flex items-center gap-2">
-                  <span>桌面待命模型匹配</span>
-                  <select
-                    value={modelFallbackPolicy}
-                    onChange={(event) => setModelFallbackPolicy(event.target.value as ModelFallbackPolicy)}
-                    className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                  >
-                    <option value="strict">只派给指定模型</option>
-                    <option value="fallback_same_agent">允许同一 Agent 的其它模型接棒</option>
-                  </select>
-                </label>
-              )}
-            </div>
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0">续接失败策略</span>
+                  <div className="w-44">
+                    <CustomSelect
+                      ariaLabel="续接失败策略"
+                      value={resumeFallbackPolicy}
+                      onChange={(next) => setResumeFallbackPolicy(next as SessionResumeFallbackPolicy)}
+                      options={[
+                        { value: 'pause_on_fail', label: '暂停等待确认（推荐）' },
+                        { value: 'fallback_fresh', label: '自动带交接新开会话' },
+                      ]}
+                    />
+                  </div>
+                </div>
+
+                {enabledAgents.some((agent) => agent.driver === 'standby-bridge') && (
+                  <div className="flex items-center gap-2">
+                    <span className="shrink-0">桌面待命模型</span>
+                    <div className="w-48">
+                      <CustomSelect
+                        ariaLabel="桌面待命模型"
+                        value={modelFallbackPolicy}
+                        onChange={(next) => setModelFallbackPolicy(next as ModelFallbackPolicy)}
+                        options={[
+                          { value: 'strict', label: '仅派给指定模型' },
+                          { value: 'fallback_same_agent', label: '允许同 Agent 其它模型接棒' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* 预设流水线卡片选择 + 本轮可视化步骤编辑器 */}
             {mode === 'pipeline' ? (
               <div className="space-y-3">
-                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
                   {pipelines.map((tpl) => {
                     const selected = tpl.id === selectedPipelineId;
-                    const previewSteps = selected && draftSteps.length > 0 ? draftSteps : tpl.steps;
+                    const stepCount = selected && draftSteps.length > 0 ? draftSteps.length : tpl.steps.length;
                     return (
                       <div
                         key={tpl.id}
                         role="button"
                         tabIndex={0}
+                        title={tpl.description || undefined}
                         onClick={() => handleSelectPipeline(tpl.id)}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
@@ -829,63 +861,34 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                             handleSelectPipeline(tpl.id);
                           }
                         }}
-                        className={`flex cursor-pointer flex-col justify-between rounded-[var(--radius-md)] border p-3 text-left transition ${
+                        className={`flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-md)] border px-3.5 py-2.5 text-left shadow-[var(--shadow-card)] transition ${
                           selected
                             ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
-                            : 'border-[var(--border-default)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
                         }`}
                       >
-                        <div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                              {tpl.name}
-                            </span>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {!tpl.builtin && (
-                                <button
-                                  type="button"
-                                  title="删除自定义模板"
-                                  aria-label={`删除模板 ${tpl.name}`}
-                                  disabled={deletingTemplateId === tpl.id}
-                                  onClick={(e) => void handleDeleteTemplate(tpl, e)}
-                                  className="rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-40"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              )}
-                              {selected && (
-                                <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                              )}
-                            </div>
-                          </div>
-                          <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                            {tpl.description}
-                          </p>
-                        </div>
-                        <div className="mt-2.5 flex flex-wrap items-center gap-1">
-                          {previewSteps.map((s, idx) => {
-                            const vis = getAgentVisual(s.agentId, agents);
-                            const roleObj = resolveRole(s.defaultRoleId);
-                            return (
-                              <React.Fragment key={s.id}>
-                                <span
-                                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
-                                  style={{
-                                    backgroundColor: vis.softBg,
-                                    color: vis.color,
-                                  }}
-                                >
-                                  {roleObj?.icon && <span>{roleObj.icon}</span>}
-                                  <span>
-                                    {vis.short}·{s.name.trim() || '未命名步骤'}
-                                  </span>
-                                </span>
-                                {idx < previewSteps.length - 1 && (
-                                  <ArrowRight className="h-2.5 w-2.5 text-[var(--text-disabled)]" />
-                                )}
-                              </React.Fragment>
-                            );
-                          })}
+                        <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          {tpl.name}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            {stepCount} 步
+                          </span>
+                          {!tpl.builtin && (
+                            <button
+                              type="button"
+                              title="删除自定义模板"
+                              aria-label={`删除模板 ${tpl.name}`}
+                              disabled={deletingTemplateId === tpl.id}
+                              onClick={(e) => void handleDeleteTemplate(tpl, e)}
+                              className="rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-40"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                          {selected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          )}
                         </div>
                       </div>
                     );
@@ -1016,11 +1019,11 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                                 />
                               </div>
 
-                              <select
-                                aria-label={`${s.name || `第 ${idx + 1} 步`} 类型`}
+                              <CustomSelect
+                                ariaLabel={`${s.name || `第 ${idx + 1} 步`} 类型`}
                                 value={s.kind}
-                                onChange={(e) => {
-                                  const nextKind = e.target.value as PipelineStepKind;
+                                onChange={(nextValue) => {
+                                  const nextKind = nextValue as PipelineStepKind;
                                   updateDraftStep(s.id, (step) => {
                                     const fallbackPartner =
                                       step.partnerAgentId ||
@@ -1042,59 +1045,57 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                                     };
                                   });
                                 }}
-                                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                              >
-                                {STEP_KIND_OPTIONS.map((opt) => (
-                                  <option key={opt.value} value={opt.value}>
-                                    {opt.label}
-                                  </option>
-                                ))}
-                              </select>
+                                options={STEP_KIND_OPTIONS.map((opt) => ({
+                                  value: opt.value,
+                                  label: opt.label,
+                                }))}
+                              />
 
-                              <select
-                                aria-label={`${s.name || `第 ${idx + 1} 步`} 执行 Agent`}
+                              <CustomSelect
+                                ariaLabel={`${s.name || `第 ${idx + 1} 步`} 执行 Agent`}
                                 value={s.agentId}
-                                onChange={(e) => {
-                                  const nextId = e.target.value;
+                                onChange={(nextId) => {
                                   updateDraftStep(s.id, (step) => ({
                                     ...step,
                                     agentId: nextId,
                                     defaultModel: undefined,
                                   }));
                                 }}
-                                className={`w-full rounded-[var(--radius-sm)] border bg-[var(--bg-input)] px-2 py-1 text-xs outline-none focus:border-[var(--border-focus)] ${
+                                className={
                                   effectiveAgent && !effectiveAgent.enabled
-                                    ? 'border-amber-500/60 text-amber-300'
-                                    : 'border-[var(--border-default)] text-[var(--text-primary)]'
-                                }`}
-                              >
-                                {selectableAgents.map((ag) => (
-                                  <option key={ag.id} value={ag.id}>
-                                    {ag.name}
-                                    {!ag.enabled ? ' (未启用)' : ''}
-                                  </option>
-                                ))}
-                              </select>
+                                    ? 'border-[var(--status-warning)]/60 text-[var(--status-warning)]'
+                                    : ''
+                                }
+                                options={selectableAgents.map((ag) => ({
+                                  value: ag.id,
+                                  label: `${ag.name}${!ag.enabled ? ' (未启用)' : ''}`,
+                                  icon: (
+                                    <span
+                                      className="inline-block h-2 w-2 rounded-full"
+                                      style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
+                                    />
+                                  ),
+                                }))}
+                              />
 
-                              <select
-                                aria-label={`${s.name || `第 ${idx + 1} 步`} 所戴角色帽子`}
+                              <CustomSelect
+                                ariaLabel={`${s.name || `第 ${idx + 1} 步`} 所戴角色帽子`}
                                 value={defaultRoleId}
-                                onChange={(e) => {
-                                  const nextRole = e.target.value;
+                                onChange={(nextRole) => {
                                   updateDraftStep(s.id, (step) => ({
                                     ...step,
                                     defaultRoleId: nextRole || undefined,
                                   }));
                                 }}
-                                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                              >
-                                <option value="">跟随 Agent 默认帽子</option>
-                                {roles.map((r) => (
-                                  <option key={r.id} value={r.id}>
-                                    {r.icon} {r.name}
-                                  </option>
-                                ))}
-                              </select>
+                                options={[
+                                  { value: '', label: '跟随 Agent 默认帽子' },
+                                  ...roles.map((r) => ({
+                                    value: r.id,
+                                    label: r.name,
+                                    icon: r.icon || undefined,
+                                  })),
+                                ]}
+                              />
 
                               <div className="flex items-center justify-end gap-1">
                                 <button
@@ -1164,27 +1165,30 @@ export const MissionControl: React.FC<MissionControlProps> = ({
 
                               {s.kind === 'negotiate' && (
                                 <>
-                                  <label className="block text-[11px] text-[var(--text-secondary)]">
-                                    对端 Agent
-                                    <select
+                                  <div className="min-w-[150px] text-[11px] text-[var(--text-secondary)]">
+                                    <div className="mb-1">对端 Agent</div>
+                                    <CustomSelect
+                                      ariaLabel="对端 Agent"
                                       value={s.partnerAgentId || 'codex'}
-                                      onChange={(e) =>
+                                      onChange={(nextId) =>
                                         updateDraftStep(s.id, (step) => ({
                                           ...step,
-                                          partnerAgentId: e.target.value,
+                                          partnerAgentId: nextId,
                                           partnerModel: undefined,
                                         }))
                                       }
-                                      className="mt-1 block w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--border-focus)]"
-                                    >
-                                      {partnerSelectableAgents.map((ag) => (
-                                        <option key={ag.id} value={ag.id}>
-                                          {ag.name}
-                                          {!ag.enabled ? ' (未启用)' : ''}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
+                                      options={partnerSelectableAgents.map((ag) => ({
+                                        value: ag.id,
+                                        label: `${ag.name}${!ag.enabled ? ' (未启用)' : ''}`,
+                                        icon: (
+                                          <span
+                                            className="inline-block h-2 w-2 rounded-full"
+                                            style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
+                                          />
+                                        ),
+                                      }))}
+                                    />
+                                  </div>
                                   <ModelInput
                                     agent={agents.find((item) => item.id === (s.partnerAgentId || 'codex'))}
                                     label="对端模型"
@@ -1200,26 +1204,26 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                               )}
 
                               {s.kind === 'review' && (
-                                <label className="block text-[11px] text-[var(--text-secondary)]">
-                                  打回目标步
-                                  <select
+                                <div className="min-w-[190px] text-[11px] text-[var(--text-secondary)]">
+                                  <div className="mb-1">打回目标步</div>
+                                  <CustomSelect
+                                    ariaLabel="打回目标步"
                                     value={s.rejectTargetStepId ?? ''}
-                                    onChange={(e) =>
+                                    onChange={(nextVal) =>
                                       updateDraftStep(s.id, (step) => ({
                                         ...step,
-                                        rejectTargetStepId: e.target.value || undefined,
+                                        rejectTargetStepId: nextVal || undefined,
                                       }))
                                     }
-                                    className="mt-1 block rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--border-focus)]"
-                                  >
-                                    <option value="">自动打回上一棒</option>
-                                    {earlierSteps.map((prevStep, pIdx) => (
-                                      <option key={prevStep.id} value={prevStep.id}>
-                                        第 {pIdx + 1} 步 · {prevStep.name.trim() || '未命名步骤'}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
+                                    options={[
+                                      { value: '', label: '自动打回上一棒' },
+                                      ...earlierSteps.map((prevStep, pIdx) => ({
+                                        value: prevStep.id,
+                                        label: `第 ${pIdx + 1} 步 · ${prevStep.name.trim() || '未命名步骤'}`,
+                                      })),
+                                    ]}
+                                  />
+                                </div>
                               )}
                             </div>
 
@@ -1345,26 +1349,32 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     </div>
                   </div>
 
-                  <div>
-                    <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                      🎭 所戴角色帽子（首棒身份）
-                    </label>
-                    <select
-                      value={entryRoleId}
-                      onChange={(e) => setEntryRoleId(e.target.value)}
-                      className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-                    >
-                      <option value="">
-                        {entryAgentDefaultRole
-                          ? `跟随 Agent 默认（${entryAgentDefaultRole.icon} ${entryAgentDefaultRole.name}）`
-                          : '跟随 Agent 默认角色'}
-                      </option>
-                      {roles.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.icon} {r.name} — {r.summary}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                        首棒角色帽子
+                      </label>
+                      <CustomSelect
+                        ariaLabel="首棒角色帽子"
+                        value={entryRoleId}
+                        onChange={setEntryRoleId}
+                        options={[
+                          {
+                            value: '',
+                            label: entryAgentDefaultRole
+                              ? `跟随默认（${entryAgentDefaultRole.name}）`
+                              : '跟随 Agent 默认角色',
+                            icon: entryAgentDefaultRole?.icon || undefined,
+                          },
+                          ...roles.map((r) => ({
+                            value: r.id,
+                            label: r.name,
+                            icon: r.icon || undefined,
+                            sublabel: r.summary || undefined,
+                          })),
+                        ]}
+                      />
+                    </div>
                     <ModelInput agent={agents.find((item) => item.id === entryAgentId)} label="首棒模型"
                       value={entryModel} onChange={setEntryModel} />
                   </div>
@@ -1392,8 +1402,8 @@ export const MissionControl: React.FC<MissionControlProps> = ({
             )}
 
             {mode === 'pipeline' && disabledDraftAgents.length > 0 && (
-              <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] px-3 py-2 text-xs text-[var(--status-warning)]">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 <span>
                   提示：步骤{' '}
                   {disabledDraftAgents.map((w) => `「${w.stepName}」(${w.agentName})`).join('、')}{' '}
@@ -1402,11 +1412,11 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               </div>
             )}
 
-            {/* 发车前预检（仅读配置与已有探测，不触发真实模型调用） */}
-            <div className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)]/70 p-3 text-xs">
+            {/* 发车预检 */}
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-xs shadow-[var(--shadow-card)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-[var(--text-primary)]">发车前预检（Preflight）</span>
+                  <span className="font-semibold text-[var(--text-primary)]">发车预检</span>
                   {preflight && (
                     <span
                       className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
@@ -1418,9 +1428,6 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                       {preflight.canLaunch ? '可以发车' : `存在 ${preflight.blockingReasons.length} 项阻塞`}
                     </span>
                   )}
-                  <span className="text-[10px] text-[var(--text-muted)]">
-                    仅读取配置与已有探测结果，不消耗模型额度
-                  </span>
                 </div>
                 <button
                   type="button"
@@ -1494,33 +1501,34 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                               </button>
                             )}
                             {!isSkipped && sc.allowAgentSubstitution && sc.suggestedSubstituteAgentIds.length > 0 && (sc.status === 'blocked' || currentRes?.action === 'substitute') && (
-                              <select
-                                aria-label={`替换 ${sc.stepName} 的 Agent`}
-                                value={currentRes?.action === 'substitute' ? currentRes.agentId ?? '' : ''}
-                                onChange={(e) => {
-                                  const nextId = e.target.value;
-                                  setPreflightResolutions((prev) => {
-                                    const next = { ...prev };
-                                    if (!nextId) {
-                                      delete next[sc.stepId];
-                                    } else {
-                                      next[sc.stepId] = { stepId: sc.stepId, action: 'substitute', agentId: nextId };
-                                    }
-                                    return next;
-                                  });
-                                }}
-                                className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-1.5 py-0.5 text-[10px] text-[var(--text-primary)]"
-                              >
-                                <option value="">选择备选 Agent…</option>
-                                {sc.suggestedSubstituteAgentIds.map((aid) => {
-                                  const ag = agents.find((a) => a.id === aid);
-                                  return (
-                                    <option key={aid} value={aid}>
-                                      替换为 {ag?.name ?? aid}
-                                    </option>
-                                  );
-                                })}
-                              </select>
+                              <div className="w-40">
+                                <CustomSelect
+                                  ariaLabel={`替换 ${sc.stepName} 的 Agent`}
+                                  value={currentRes?.action === 'substitute' ? currentRes.agentId ?? '' : ''}
+                                  onChange={(nextId) => {
+                                    setPreflightResolutions((prev) => {
+                                      const next = { ...prev };
+                                      if (!nextId) {
+                                        delete next[sc.stepId];
+                                      } else {
+                                        next[sc.stepId] = { stepId: sc.stepId, action: 'substitute', agentId: nextId };
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                  className="py-0.5 text-[11px]"
+                                  options={[
+                                    { value: '', label: '选择备选 Agent…' },
+                                    ...sc.suggestedSubstituteAgentIds.map((aid) => {
+                                      const ag = agents.find((a) => a.id === aid);
+                                      return {
+                                        value: aid,
+                                        label: `替换为 ${ag?.name ?? aid}`,
+                                      };
+                                    }),
+                                  ]}
+                                />
+                              </div>
                             )}
                             <span
                               className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
@@ -1565,23 +1573,29 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               )}
             </div>
 
-            {/* 任务 Prompt 输入框 */}
-            <div className="flex flex-col gap-2 md:flex-row">
+            {/* Claude 风格任务输入卡 */}
+            <div className="rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)] transition focus-within:border-[var(--border-focus)]">
               <textarea
                 rows={2}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="输入开发/重构/审查需求，例如：请为认证模块补齐 JWT 刷新接口与单元测试，并由 Codex 严格逐行审查安全边界..."
-                className="flex-1 resize-none rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+                placeholder="输入开发、重构或审查需求，例如：为认证模块补齐 JWT 刷新接口与单元测试，并由 Codex 逐行审查安全边界…"
+                className="w-full resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)]"
               />
-              <button
-                type="submit"
-                disabled={launching || Boolean(preflight && !preflight.canLaunch)}
-                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-[var(--radius-md)] bg-[var(--accent-primary)] px-5 py-2.5 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
-              >
-                <Play className="h-3.5 w-3.5 fill-current" />
-                {launching ? '启动中...' : '发起协同任务'}
-              </button>
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  {contextMode === 'lightweight' ? '轻量上下文模式' : '标准上下文模式'}
+                  {simulationMode ? ' · 演练模式' : ''}
+                </span>
+                <button
+                  type="submit"
+                  disabled={launching || Boolean(preflight && !preflight.canLaunch)}
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  {launching ? '启动中…' : '发起任务'}
+                </button>
+              </div>
             </div>
 
             {launchError && (
@@ -1957,18 +1971,26 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                       <span className="text-[11px] text-[var(--text-secondary)]">
                         重新执行时更换 Agent（可选）
                       </span>
-                      <select
-                        value={hitlNextAgentId}
-                        onChange={(e) => setHitlNextAgentId(e.target.value)}
-                        className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none"
-                      >
-                          <option value="">使用当前步骤的 Agent</option>
-                        {enabledAgents.map((ag) => (
-                          <option key={ag.id} value={ag.id}>
-                            {ag.name} ({ag.id})
-                          </option>
-                        ))}
-                      </select>
+                      <div className="w-48">
+                        <CustomSelect
+                          ariaLabel="重新执行时更换 Agent"
+                          value={hitlNextAgentId}
+                          onChange={setHitlNextAgentId}
+                          options={[
+                            { value: '', label: '使用当前步骤的 Agent' },
+                            ...enabledAgents.map((ag) => ({
+                              value: ag.id,
+                              label: ag.name,
+                              icon: (
+                                <span
+                                  className="inline-block h-2 w-2 rounded-full"
+                                  style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
+                                />
+                              ),
+                            })),
+                          ]}
+                        />
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
@@ -1976,7 +1998,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                         type="button"
                         disabled={hitlSubmitting}
                         onClick={() => void handleHitlAction('approve')}
-                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-success)] px-3 py-1.5 text-xs font-semibold text-black transition hover:brightness-110 disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-success)] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-105 disabled:opacity-50"
                       >
                         <Check className="h-3.5 w-3.5" />
                         批准继续
@@ -2021,11 +2043,12 @@ const ToggleSwitch: React.FC<{
   label: string;
   hint: string;
 }> = ({ checked, onChange, label, hint }) => (
-  <label className="group relative flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+  <label title={hint} className="group relative flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      title={hint}
       onClick={() => onChange(!checked)}
       className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition ${
         checked ? 'bg-[var(--accent-primary)]' : 'bg-[var(--bg-active)]'
@@ -2038,12 +2061,6 @@ const ToggleSwitch: React.FC<{
       />
     </button>
     <span className="font-medium text-[var(--text-primary)]">{label}</span>
-    <span
-      title={hint}
-      className="hidden rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] 2xl:inline"
-    >
-      {hint}
-    </span>
   </label>
 );
 
@@ -2124,12 +2141,13 @@ const StepBriefCard: React.FC<{
   const handoffLinkPath = step.outputHandoffFilePath || step.handoffFilePath;
 
   return (
-    <div
-      className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-xs"
-      style={{ borderLeftWidth: '3px', borderLeftColor: visual.color }}
-    >
+    <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 text-xs shadow-[var(--shadow-card)]">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ backgroundColor: visual.color }}
+          />
           <span className="font-semibold text-[var(--text-primary)]">{step.name}</span>
           <span className="text-[11px] font-medium" style={{ color: visual.color }}>
             {visual.label}
@@ -2620,14 +2638,11 @@ const EventRow: React.FC<{
 
   // 默认 message 气泡
   return (
-    <div
-      className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5"
-      style={{ borderLeftWidth: '3px', borderLeftColor: visual.color }}
-    >
+    <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
       <div className="flex items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span
-            className="flex h-5 w-5 items-center justify-center rounded text-[10px] font-bold text-white"
+            className="flex h-5 w-5 items-center justify-center rounded-md text-[10px] font-bold text-white"
             style={{ backgroundColor: visual.color }}
           >
             {visual.short}
@@ -2642,7 +2657,7 @@ const EventRow: React.FC<{
         </span>
       </div>
 
-      <div className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-primary)]">
+      <div className="mt-2.5 whitespace-pre-wrap text-[13px] leading-relaxed text-[var(--text-primary)]">
         {renderHighlightedMessage(event.content)}
       </div>
     </div>

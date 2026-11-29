@@ -1,15 +1,17 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Edit3,
-  Lock,
   Plus,
   RefreshCw,
   Save,
-  Shield,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
   Tag,
   Trash2,
   X,
@@ -25,6 +27,8 @@ import type {
 import { apiClient, type CreateAgentPayload, type CreateRolePayload } from '../api/client';
 import { getAgentVisual } from '../utils/agentStyle';
 import { AntigravityStandbyControls } from './AntigravityStandbyControls';
+import { CustomSelect } from './ui/Select';
+import { ModelCombobox } from './ui/Combobox';
 
 interface AgentManagerProps {
   agents: AgentConfig[];
@@ -58,18 +62,42 @@ export const AgentManager: React.FC<AgentManagerProps> = ({
   const [roleModalOpen, setRoleModalOpen] = useState(false);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
-      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Bot className="h-4 w-4 text-[var(--accent-primary)]" />
-            <div>
-              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
-                成员与拓展管理
-              </h2>
-              <p className="text-[11px] text-[var(--text-muted)]">
-                调整 AI 成员适配器参数，或按需编辑/新增可随时戴卸的「角色帽子（Role Presets）」
-              </p>
+          <div className="flex items-center gap-4">
+            <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+              成员与角色
+            </h2>
+
+            {/* 双 Tab 切换 */}
+            <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setActiveTab('agents')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                  activeTab === 'agents'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Bot className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                AI 成员
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">{agents.length}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('roles')}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                  activeTab === 'roles'
+                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                角色帽子
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">{roles.length}</span>
+              </button>
             </div>
           </div>
 
@@ -77,85 +105,60 @@ export const AgentManager: React.FC<AgentManagerProps> = ({
             <button
               type="button"
               onClick={() => setAgentModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
-              新增自定义 Agent
+              新增成员
             </button>
           ) : (
             <button
               type="button"
               onClick={() => setRoleModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)]"
             >
               <Plus className="h-3.5 w-3.5" />
-              新增自定义帽子
+              新增帽子
             </button>
           )}
-        </div>
-
-        {/* 双 Tab 切换 */}
-        <div className="mt-3 inline-flex rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] p-0.5">
-          <button
-            type="button"
-            onClick={() => setActiveTab('agents')}
-            className={`rounded px-3 py-1.5 text-xs font-medium transition ${
-              activeTab === 'agents'
-                ? 'bg-[var(--accent-primary)] text-white'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            🤖 AI 成员与适配器（{agents.length}）
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('roles')}
-            className={`rounded px-3 py-1.5 text-xs font-medium transition ${
-              activeTab === 'roles'
-                ? 'bg-[var(--accent-primary)] text-white'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-            }`}
-          >
-            🎭 角色帽子库（按需换装 · {roles.length}）
-          </button>
         </div>
       </div>
 
       {activeTab === 'agents' ? (
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {agents.map((agent) => (
-            <AgentEditorCard
-              key={agent.id}
-              agent={agent}
-              roles={roles}
-              workspacePath={workspacePath}
-              standbyWorkers={standbyWorkers}
-              onSave={onUpdateAgent}
-              onDelete={onDeleteAgent}
-            />
-          ))}
+        <div className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto max-w-4xl space-y-3.5">
+            {agents.map((agent) => (
+              <AgentEditorCard
+                key={agent.id}
+                agent={agent}
+                roles={roles}
+                workspacePath={workspacePath}
+                standbyWorkers={standbyWorkers}
+                onSave={onUpdateAgent}
+                onDelete={onDeleteAgent}
+              />
+            ))}
+          </div>
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto px-5 py-4">
-          <div className="mb-3 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-4 py-2.5 text-xs text-[var(--text-secondary)]">
-            💡 任何 AI 成员（Antigravity / Claude / Codex / DeepSeek）都可以临时戴上任意角色帽子：在任务发起台 3 秒一键切换阵型，也可点击下方卡片自定义每顶帽子的职责与 Prompt。
+        <div className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="mx-auto max-w-5xl">
+            {roles.length === 0 ? (
+              <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] py-12 text-center text-xs text-[var(--text-muted)]">
+                暂无角色帽子，点击右上角「新增帽子」创建。
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {roles.map((role) => (
+                  <RolePresetCard
+                    key={role.id}
+                    role={role}
+                    onSave={onUpdateRole}
+                    onDelete={onDeleteRole}
+                  />
+                ))}
+              </div>
+            )}
           </div>
-          {roles.length === 0 ? (
-            <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] py-12 text-center text-xs text-[var(--text-muted)]">
-              暂无角色帽子，请确认后端 `/api/roles` 已就绪或点击右上角「+ 新增自定义帽子」。
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {roles.map((role) => (
-                <RolePresetCard
-                  key={role.id}
-                  role={role}
-                  onSave={onUpdateRole}
-                  onDelete={onDeleteRole}
-                />
-              ))}
-            </div>
-          )}
         </div>
       )}
 
@@ -201,8 +204,8 @@ const AgentEditorCard: React.FC<{
   const [discovering, setDiscovering] = useState(false);
   const [discovery, setDiscovery] = useState<AgentModelDiscoveryResponse | null>(null);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
-  const [guidelinesOpen, setGuidelinesOpen] = useState(false);
-  const modelListId = useId();
+  const [modelFilter, setModelFilter] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   useEffect(() => {
     setCommand(agent.command);
@@ -306,50 +309,57 @@ const AgentEditorCard: React.FC<{
     ]),
   );
 
+  const matchedDefaultRole = defaultRoleId
+    ? roles.find((r) => r.id === defaultRoleId)
+    : undefined;
+  const driverLabel = standby
+    ? '桌面待命'
+    : agent.driver === 'openai-compat'
+      ? 'API'
+      : mode === 'simulate'
+        ? '演练模拟'
+        : 'CLI';
+
   return (
     <form
       onSubmit={handleSave}
-      className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-4"
-      style={{ borderLeftWidth: '3px', borderLeftColor: visual.color }}
+      className={`rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-card)] transition ${
+        enabled ? '' : 'opacity-70'
+      }`}
     >
-      {/* 头部信息 */}
+      {/* 头部信息：仅展示核心身份与动态状态，不展示写死的角色备注 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-3">
           <span
-            className="flex h-8 w-8 items-center justify-center rounded-md text-xs font-bold text-white"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold text-white"
             style={{ backgroundColor: visual.color }}
           >
             {visual.short}
           </span>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-[var(--text-primary)]">
+              <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
                 {agent.name}
               </span>
-              <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                {agent.id}
+              <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                {driverLabel}
               </span>
-              <span className="rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)]">
-                {agent.role}
-              </span>
-              {agent.builtin ? (
-                <span className="inline-flex items-center gap-1 rounded bg-[var(--bg-active)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                  <Shield className="h-2.5 w-2.5" />
-                  内置成员
+              {matchedDefaultRole && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
+                  <span>{matchedDefaultRole.icon}</span>
+                  <span>{matchedDefaultRole.name}</span>
                 </span>
-              ) : (
-                <span className="rounded bg-[var(--agent-custom-soft)] px-1.5 py-0.5 text-[10px] text-[var(--agent-custom)]">
-                  自定义 ({agent.driver})
+              )}
+              {!agent.builtin && (
+                <span className="rounded-full bg-[var(--agent-custom-soft)] px-2 py-0.5 text-[11px] text-[var(--agent-custom)]">
+                  自定义
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-              {agent.description}
-            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2.5">
           <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
             <input
               type="checkbox"
@@ -365,7 +375,7 @@ const AgentEditorCard: React.FC<{
               type="button"
               disabled={deleting}
               onClick={() => void handleDelete()}
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-xs text-[var(--status-danger)] hover:brightness-110 disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-xs text-[var(--status-danger)] hover:brightness-105 disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
               删除
@@ -378,293 +388,380 @@ const AgentEditorCard: React.FC<{
             className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" />
-            {saving ? '保存中...' : '保存配置'}
+            {saving ? '保存中...' : '保存'}
           </button>
         </div>
       </div>
 
-      {/* 表单字段 */}
-      <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
+      {/* 高频核心配置 */}
+      <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-3">
         <div>
-          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-            {agent.driver === 'openai-compat' ? '标识命令名' : 'CLI 命令 / 绝对路径'}
-          </label>
-          <input
-            type="text"
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <label className="text-xs font-medium text-[var(--text-secondary)]">
+              默认模型
+            </label>
+            <button
+              type="button"
+              disabled={discovering}
+              onClick={() => void handleDiscoverModels()}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-primary)] transition hover:underline disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${discovering ? 'animate-spin' : ''}`} />
+              {discovering ? '探测中…' : '探测模型'}
+            </button>
+          </div>
+          <ModelCombobox
+            ariaLabel={`${agent.name} 默认模型`}
+            value={model}
+            onChange={setModel}
+            options={parsedModelChoices.map((id) => {
+              const found = discovery?.models.find((m) => m.id === id);
+              return { value: id, label: found?.name };
+            })}
+            placeholder="留空跟随默认，或点右上角探测"
+            inputClassName="py-2"
           />
         </div>
 
         <div>
-          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-            参数模板（空格分隔）
+          <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
+            默认帽子
           </label>
-          <input
-            type="text"
-            value={argsText}
-            onChange={(e) => setArgsText(e.target.value)}
-            placeholder="例如：-p {{prompt}}"
-            className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+          <CustomSelect
+            ariaLabel={`${agent.name} 默认帽子`}
+            value={defaultRoleId}
+            onChange={setDefaultRoleId}
+            className="py-2"
+            options={[
+              { value: '', label: '不指定' },
+              ...roles.map((r) => ({
+                value: r.id,
+                label: r.name,
+                icon: r.icon || undefined,
+              })),
+            ]}
           />
         </div>
 
         <div>
-          <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+          <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
             执行模式
           </label>
-          <select
+          <CustomSelect
+            ariaLabel={`${agent.name} 执行模式`}
             value={mode}
-            onChange={(e) => setMode(e.target.value as AgentExecutionMode)}
-            className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-          >
-            <option value="real">Real（真实调用 CLI / API）</option>
-            <option value="simulate">Simulate（演练模拟器）</option>
-          </select>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-              防风控冷却 (ms)
-            </label>
-            <input
-              type="number"
-              min={0}
-              step={500}
-              value={cooldownMs}
-              onChange={(e) => setCooldownMs(Number(e.target.value))}
-              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-              单步超时 (ms)
-            </label>
-            <input
-              type="number"
-              min={5000}
-              step={5000}
-              value={timeoutMs}
-              onChange={(e) => setTimeoutMs(Number(e.target.value))}
-              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
+            onChange={(next) => setMode(next as AgentExecutionMode)}
+            className="py-2"
+            options={[
+              { value: 'real', label: '真实调用' },
+              { value: 'simulate', label: '演练模拟' },
+            ]}
+          />
         </div>
       </div>
 
-      {agent.driver === 'openai-compat' && (
-        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-              API Base URL
-            </label>
-            <input
-              type="text"
-              value={apiBaseUrl}
-              onChange={(e) => setApiBaseUrl(e.target.value)}
-              placeholder="https://api.deepseek.com/v1"
-              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-              API Key 环境变量名
-            </label>
-            <input
-              type="text"
-              value={apiKeyEnv}
-              onChange={(e) => setApiKeyEnv(e.target.value)}
-              placeholder="DEEPSEEK_API_KEY"
-              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
+      {/* 探测结果反馈 */}
+      {discoveryError && (
+        <div className="mt-3 flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger)]">
+          <XCircle className="h-3.5 w-3.5 shrink-0" />
+          <span>{discoveryError}</span>
         </div>
       )}
 
-      <div className="mt-3 space-y-3">
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <label className="block text-[11px] text-[var(--text-secondary)]">
-            默认模型
-            <input
-              list={modelListId}
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-              placeholder="点击右侧按钮自动拉取，或手动输入"
-              className="mt-1 block w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-            <datalist id={modelListId}>
-              {parsedModelChoices.map((id) => (
-                <option key={id} value={id} />
-              ))}
-            </datalist>
-          </label>
-
-          <div className="md:col-span-2">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-[11px] text-[var(--text-secondary)]">
-                可选模型 ID（逗号分隔，供发车时每步独立选模型）
-              </label>
-              <button
-                type="button"
-                disabled={discovering}
-                onClick={() => void handleDiscoverModels()}
-                className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/45 bg-[var(--accent-primary-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition hover:brightness-110 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${discovering ? 'animate-spin' : ''}`} />
-                {discovering ? '探测中...' : '检测连通并拉取模型'}
-              </button>
-            </div>
-            <input
-              value={availableModels}
-              onChange={(event) => setAvailableModels(event.target.value)}
-              placeholder="点击上方「检测连通并拉取模型」自动填充，或用逗号手动分隔"
-              className="mt-1 block w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            />
-          </div>
-        </div>
-
-        {/* 连通与模型探测结果面板 */}
-        {discoveryError && (
-          <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger)]">
-            <XCircle className="h-3.5 w-3.5 shrink-0" />
-            <span>{discoveryError}</span>
-          </div>
-        )}
-
-        {discovery && (
-          <div
-            className={`rounded-[var(--radius-sm)] border p-3 text-xs ${
-              discovery.connected
-                ? 'border-[var(--status-success)]/40 bg-[var(--status-success-soft)]'
-                : 'border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)]'
-            }`}
-          >
+      {discovery && (() => {
+        const q = modelFilter.trim().toLowerCase();
+        const visibleModels = q
+          ? discovery.models.filter(
+              (m) =>
+                m.id.toLowerCase().includes(q) ||
+                (m.name && m.name.toLowerCase().includes(q)),
+            )
+          : discovery.models;
+        return (
+          <div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)]/65 p-3.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-2">
                 {discovery.connected ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-success)]" />
                 ) : (
                   <XCircle className="h-4 w-4 shrink-0 text-[var(--status-warning)]" />
                 )}
-                <span className="font-medium text-[var(--text-primary)]">{discovery.message}</span>
+                <span className="truncate font-medium text-[var(--text-primary)]">
+                  {discovery.message}
+                </span>
               </div>
-              {discovery.models.length > 0 && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {discovery.models.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAvailableModels(discovery.models.map((m) => m.id).join(', '));
+                      if (discovery.defaultModel) setModel(discovery.defaultModel);
+                    }}
+                    className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                  >
+                    填入可选列表
+                  </button>
+                )}
                 <button
                   type="button"
+                  title="收起探测结果"
                   onClick={() => {
-                    setAvailableModels(discovery.models.map((m) => m.id).join(', '));
-                    if (discovery.defaultModel) setModel(discovery.defaultModel);
+                    setDiscovery(null);
+                    setModelFilter('');
                   }}
-                  className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  className="rounded-[var(--radius-sm)] p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  全部填入可选列表（记得点右上角保存）
+                  <X className="h-3.5 w-3.5" />
                 </button>
-              )}
+              </div>
             </div>
 
+            {discovery.models.length > 6 && (
+              <div className="relative mt-2.5">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={modelFilter}
+                  onChange={(e) => setModelFilter(e.target.value)}
+                  placeholder={`筛选 ${discovery.models.length} 个模型…`}
+                  className="w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] py-1.5 pr-7 pl-8 text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+                />
+                {modelFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setModelFilter('')}
+                    className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            )}
+
             {discovery.models.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {discovery.models.map((item) => {
-                  const isSelected = model.trim() === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      title={item.description || item.id}
-                      onClick={() => setModel(item.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] transition ${
-                        isSelected
-                          ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
-                          : 'border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/60'
-                      }`}
-                    >
-                      <span>{item.name && item.name !== item.id ? `${item.name} (${item.id})` : item.id}</span>
-                      {isSelected && <span className="text-[10px]">默认</span>}
-                    </button>
-                  );
-                })}
+              <div className="mt-2.5 max-h-56 overflow-y-auto pr-0.5">
+                {visibleModels.length === 0 ? (
+                  <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                    未找到匹配的模型
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                    {visibleModels.map((item) => {
+                      const isSelected = model.trim() === item.id;
+                      const primaryLabel = item.name || item.id;
+                      const showSubId = Boolean(item.name && item.name !== item.id);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          title={item.description || item.id}
+                          onClick={() => setModel(item.id)}
+                          className={`flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-2.5 py-2 text-left transition ${
+                            isSelected
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]'
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1">
+                            <span
+                              className={`block truncate text-xs font-medium ${
+                                isSelected ? 'text-[var(--accent-primary)]' : 'text-[var(--text-primary)]'
+                              }`}
+                            >
+                              {primaryLabel}
+                            </span>
+                            {showSubId && (
+                              <span className="mt-0.5 block truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                {item.id}
+                              </span>
+                            )}
+                          </span>
+                          {isSelected && (
+                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>
-        )}
+        );
+      })()}
 
-        {agent.id === 'antigravity' && (
-          <div className="space-y-2">
-            <label className="flex items-center gap-2 text-xs text-[var(--text-primary)]">
-              <input type="checkbox" checked={standby} onChange={(event) => setStandby(event.target.checked)} />
-              通过 Antigravity 桌面待命接棒
-            </label>
-            <AntigravityStandbyControls
-              key={workspacePath}
-              workspacePath={workspacePath}
-              workers={standbyWorkers}
-              modelChoices={availableModels.split(/[,，\r\n]+/).map((item) => item.trim()).filter(Boolean)}
-              disabled={saving}
-              onEnable={async () => {
-                if (agent.enabled && agent.mode === 'real' && agent.driver === 'standby-bridge') return;
-                setSaving(true);
-                try {
-                  await saveConfiguration(true);
-                } finally {
-                  setSaving(false);
-                }
-              }}
+      {/* Antigravity 桌面待命接棒 */}
+      {agent.id === 'antigravity' && (
+        <div className="mt-3.5 space-y-2 border-t border-[var(--border-subtle)] pt-3.5">
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-primary)]">
+            <input
+              type="checkbox"
+              checked={standby}
+              onChange={(event) => setStandby(event.target.checked)}
+              className="accent-[var(--accent-primary)]"
             />
-          </div>
-        )}
+            通过 Antigravity 桌面待命接棒
+          </label>
+          <AntigravityStandbyControls
+            key={workspacePath}
+            workspacePath={workspacePath}
+            workers={standbyWorkers}
+            modelChoices={availableModels.split(/[,，\r\n]+/).map((item) => item.trim()).filter(Boolean)}
+            disabled={saving}
+            onEnable={async () => {
+              if (agent.enabled && agent.mode === 'real' && agent.driver === 'standby-bridge') return;
+              setSaving(true);
+              try {
+                await saveConfiguration(true);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          />
+        </div>
+      )}
 
-        {saveError && <p role="alert" className="text-xs text-[var(--status-danger)]">{saveError}</p>}
+      {saveError && (
+        <p role="alert" className="mt-3 text-xs text-[var(--status-danger)]">
+          {saveError}
+        </p>
+      )}
 
-        <div className="grid grid-cols-1 items-start gap-3 md:grid-cols-3">
-          <div>
-            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-              默认角色帽子（决定常规职责，发车时可随时临时换帽）
-            </label>
-            <select
-              value={defaultRoleId}
-              onChange={(e) => setDefaultRoleId(e.target.value)}
-              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-            >
-              <option value="">不指定默认帽子</option>
-              {roles.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.icon} {r.name}
-                </option>
-              ))}
-            </select>
-          </div>
+      {/* 低频参数折叠区 */}
+      <div className="mt-3.5 border-t border-[var(--border-subtle)] pt-3">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((v) => !v)}
+          className="flex w-full items-center justify-between text-left text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            {advancedOpen ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span>高级参数</span>
+          </span>
+          <span className="truncate pl-4 font-mono text-[11px] text-[var(--text-muted)]">
+            {command} · {Math.round(timeoutMs / 1000)}s
+            {systemPrompt.trim() ? ` · 约束 ${systemPrompt.trim().length} 字` : ''}
+          </span>
+        </button>
 
-          <div className="md:col-span-2">
-            <button
-              type="button"
-              onClick={() => setGuidelinesOpen((v) => !v)}
-              className="flex w-full items-center justify-between rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-left text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-default)] hover:text-[var(--text-primary)]"
-            >
-              <span className="flex items-center gap-1.5">
-                {guidelinesOpen ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5" />
-                )}
-                <span>通用底线 / 长期习惯（可选，具体任务角色已由左侧「角色帽子」负责）</span>
-              </span>
-              <span className="text-[10px] text-[var(--text-muted)]">
-                {systemPrompt.trim() ? `${systemPrompt.trim().length} 字` : '已留空'}
-              </span>
-            </button>
-            {guidelinesOpen && (
+        {advancedOpen && (
+          <div className="mt-3.5 space-y-3.5">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                  {agent.driver === 'openai-compat' ? '标识命令名' : 'CLI 命令 / 路径'}
+                </label>
+                <input
+                  type="text"
+                  value={command}
+                  onChange={(e) => setCommand(e.target.value)}
+                  className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                  参数模板
+                </label>
+                <input
+                  type="text"
+                  value={argsText}
+                  onChange={(e) => setArgsText(e.target.value)}
+                  placeholder="例如：-p {{prompt}}"
+                  className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                  冷却间隔 (ms)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={500}
+                  value={cooldownMs}
+                  onChange={(e) => setCooldownMs(Number(e.target.value))}
+                  className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                  单步超时 (ms)
+                </label>
+                <input
+                  type="number"
+                  min={5000}
+                  step={5000}
+                  value={timeoutMs}
+                  onChange={(e) => setTimeoutMs(Number(e.target.value))}
+                  className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                />
+              </div>
+            </div>
+
+            {agent.driver === 'openai-compat' && (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    API Base URL
+                  </label>
+                  <input
+                    type="text"
+                    value={apiBaseUrl}
+                    onChange={(e) => setApiBaseUrl(e.target.value)}
+                    placeholder="https://api.deepseek.com/v1"
+                    className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    API Key 环境变量
+                  </label>
+                  <input
+                    type="text"
+                    value={apiKeyEnv}
+                    onChange={(e) => setApiKeyEnv(e.target.value)}
+                    placeholder="DEEPSEEK_API_KEY"
+                    className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                可选模型列表（逗号分隔）
+              </label>
+              <input
+                value={availableModels}
+                onChange={(event) => setAvailableModels(event.target.value)}
+                placeholder="使用上方「探测模型」自动填充，或用逗号分隔手动填写"
+                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                通用约束（可选）
+              </label>
               <textarea
                 rows={3}
                 value={systemPrompt}
                 onChange={(e) => setSystemPrompt(e.target.value)}
-                placeholder="只写跨所有任务都适用的习惯或底线（如“用中文简明回复、禁止泛泛安全套话”），不要在这里写死单一角色身份"
-                className="mt-1.5 w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                placeholder="填写跨任务生效的通用习惯或底线，具体角色职责由「角色帽子」定义"
+                className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
               />
-            )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </form>
   );
@@ -738,7 +835,7 @@ const CreateAgentModal: React.FC<{
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs">
       <form
         onSubmit={handleSubmit}
         className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-panel)]"
@@ -910,14 +1007,15 @@ const CreateAgentModal: React.FC<{
           <div className="grid grid-cols-3 gap-3">
             <div>
               <label className="mb-1 block text-[var(--text-secondary)]">执行模式</label>
-              <select
+              <CustomSelect
+                ariaLabel="执行模式"
                 value={mode}
-                onChange={(e) => setMode(e.target.value as AgentExecutionMode)}
-                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)] outline-none"
-              >
-                <option value="real">Real</option>
-                <option value="simulate">Simulate</option>
-              </select>
+                onChange={(next) => setMode(next as AgentExecutionMode)}
+                options={[
+                  { value: 'real', label: '真实调用' },
+                  { value: 'simulate', label: '演练模拟' },
+                ]}
+              />
             </div>
             <div>
               <label className="mb-1 block text-[var(--text-secondary)]">冷却间隔 (ms)</label>
@@ -1037,40 +1135,31 @@ const RolePresetCard: React.FC<{
   };
 
   return (
-    <div className="flex flex-col justify-between rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-4">
+    <div className="flex flex-col justify-between rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-card)]">
       {!editing ? (
         <>
           <div>
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary-soft)] text-lg">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-elevated)] text-lg">
                   {role.icon || '🎭'}
                 </span>
                 <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-sm font-semibold text-[var(--text-primary)]">
                       {role.name}
                     </h3>
-                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                      {role.id}
-                    </span>
-                    {role.builtin ? (
-                      <span
-                        title="内置角色帽子不可删除，支持按需微调 Prompt 与描述"
-                        className="inline-flex items-center gap-1 rounded bg-[var(--bg-active)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]"
-                      >
-                        <Lock className="h-2.5 w-2.5" />
-                        内置锁定
-                      </span>
-                    ) : (
-                      <span className="rounded bg-[var(--agent-custom-soft)] px-1.5 py-0.5 text-[10px] text-[var(--agent-custom)]">
-                        自定义帽子
+                    {!role.builtin && (
+                      <span className="rounded-full bg-[var(--agent-custom-soft)] px-2 py-0.5 text-[10px] text-[var(--agent-custom)]">
+                        自定义
                       </span>
                     )}
                   </div>
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
-                    {role.summary}
-                  </p>
+                  {role.summary && (
+                    <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {role.summary}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1088,7 +1177,7 @@ const RolePresetCard: React.FC<{
                     type="button"
                     disabled={deleting}
                     onClick={() => void handleDelete()}
-                    className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2 py-1 text-[11px] text-[var(--status-danger)] transition hover:brightness-110 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 py-1 text-[11px] text-[var(--status-danger)] transition hover:brightness-105 disabled:opacity-50"
                   >
                     <Trash2 className="h-3 w-3" />
                     删除
@@ -1098,7 +1187,7 @@ const RolePresetCard: React.FC<{
             </div>
 
             {role.tags.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
                 {role.tags.map((tag) => (
                   <span
                     key={tag}
@@ -1111,10 +1200,7 @@ const RolePresetCard: React.FC<{
               </div>
             )}
 
-            <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              <div className="mb-1 font-mono text-[10px] text-[var(--text-muted)]">
-                ROLE PROMPT
-              </div>
+            <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
               <p className="line-clamp-3 whitespace-pre-wrap">{role.prompt}</p>
             </div>
           </div>
@@ -1197,7 +1283,7 @@ const RolePresetCard: React.FC<{
 
           <div>
             <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-              角色 Prompt（将动态注入到佩戴此帽子的 Agent 上下文中）
+              角色 Prompt
             </label>
             <textarea
               rows={4}
@@ -1281,7 +1367,7 @@ const CreateRoleModal: React.FC<{
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs">
       <form
         onSubmit={handleSubmit}
         className="flex max-h-[90vh] w-full max-w-xl flex-col rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-panel)]"

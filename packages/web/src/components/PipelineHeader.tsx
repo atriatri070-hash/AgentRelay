@@ -21,6 +21,7 @@ import {
   RUN_STATUS_META,
   STEP_STATUS_META,
 } from '../utils/agentStyle';
+import { CustomSelect } from './ui/Select';
 
 interface PipelineHeaderProps {
   runs: RunRecord[];
@@ -62,30 +63,28 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
     activeRun?.status === 'waiting_human';
 
   return (
-    <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+    <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-3">
       {/* 顶部控制栏：历史任务切换 + 状态 + 暂停/继续/急停 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-            <History className="h-3.5 w-3.5" />
-            <span>任务记录</span>
-          </div>
+          <History className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
 
-          <select
-            value={activeRun?.id ?? ''}
-            onChange={(e) => e.target.value && onSelectRun(e.target.value)}
-            className="max-w-xs truncate rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-          >
-            {runs.length === 0 ? (
-              <option value="">暂无运行记录</option>
-            ) : (
-              runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  [{RUN_STATUS_META[r.status].label}] {r.pipelineName} — {r.prompt.slice(0, 32)}
-                </option>
-              ))
-            )}
-          </select>
+          <div className="w-72 max-w-[60vw]">
+            <CustomSelect
+              ariaLabel="切换历史任务"
+              value={activeRun?.id ?? ''}
+              onChange={(val) => val && onSelectRun(val)}
+              placeholder="暂无运行记录"
+              disabled={runs.length === 0}
+              menuMinWidth={320}
+              className="bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+              options={runs.map((r) => ({
+                value: r.id,
+                label: `[${RUN_STATUS_META[r.status].label}] ${r.pipelineName} — ${r.prompt.slice(0, 32)}`,
+                sublabel: formatDateTime(r.updatedAt),
+              }))}
+            />
+          </div>
 
           {activeRun && runStatusMeta && (
             <span
@@ -106,19 +105,23 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
           )}
 
           {activeRun && (
-            <span className="hidden items-center gap-2 font-mono text-[11px] text-[var(--text-muted)] xl:inline-flex">
-              <span>{activeRun.mode === 'dynamic' ? `动态委派 (${activeRun.hopsUsed}/${activeRun.maxHops} 跳)` : '预设流水线'}</span>
+            <span className="hidden items-center gap-2 text-[11px] text-[var(--text-muted)] xl:inline-flex">
+              {activeRun.mode === 'dynamic' && (
+                <span className="font-mono">
+                  动态 {activeRun.hopsUsed}/{activeRun.maxHops} 跳
+                </span>
+              )}
               {activeRun.simulationMode && (
-                <span className="rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-info)]">
-                  演练模式
+                <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                  演练
                 </span>
               )}
               {activeRun.autoApprove && (
-                <span className="rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)]">
-                  全自动唤醒
+                <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                  自动交棒
                 </span>
               )}
-              <span>· {formatDateTime(activeRun.updatedAt)}</span>
+              <span className="font-mono">{formatDateTime(activeRun.updatedAt)}</span>
             </span>
           )}
         </div>
@@ -128,17 +131,17 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
           <button
             type="button"
             onClick={onNewTaskClick}
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+            className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-[var(--shadow-card)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
           >
             <Plus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            发起新任务
+            新任务
           </button>
 
           {activeRun && canPause && (
             <button
               type="button"
               onClick={() => void onPauseRun(activeRun.id)}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-warning)] transition hover:brightness-110"
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--status-warning)]/35 bg-[var(--status-warning-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-warning)] transition hover:brightness-105"
             >
               <Pause className="h-3.5 w-3.5" />
               暂停
@@ -149,10 +152,10 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
             <button
               type="button"
               onClick={() => void onResumeRun(activeRun.id)}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--status-success)]/40 bg-[var(--status-success-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-success)] transition hover:brightness-110"
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--status-success)]/35 bg-[var(--status-success-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-success)] transition hover:brightness-105"
             >
               <Play className="h-3.5 w-3.5" />
-              继续执行
+              继续
             </button>
           )}
 
@@ -160,9 +163,9 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
             <button
               type="button"
               onClick={() => void onCancelRun(activeRun.id)}
-              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-danger)] transition hover:brightness-110"
+              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--status-danger)] transition hover:brightness-105"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
+              <Square className="h-3 w-3 fill-current" />
               急停
             </button>
           )}
@@ -171,7 +174,7 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
 
       {/* 步骤节点可视化进度条 */}
       {activeRun && activeRun.steps.length > 0 && (
-        <div className="mt-3 flex items-center gap-1.5 overflow-x-auto pb-1">
+        <div className="mt-3 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {activeRun.steps.map((step, idx) => (
             <React.Fragment key={step.id}>
               <StepNodePill
@@ -191,12 +194,12 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
       {activeRun && activeRun.steps.length === 0 && activeRun.mode === 'dynamic' && (
         <div className="mt-2.5 flex items-center gap-2 text-xs text-[var(--text-muted)]">
           <GitBranch className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>动态路由执行中，当前起始节点：</span>
+          <span>动态路由</span>
           <span className="font-medium text-[var(--text-primary)]">
             {getAgentVisual(activeRun.entryAgentId || 'antigravity', agents).label}
           </span>
           <span className="font-mono text-[11px]">
-            ({activeRun.hopsUsed} / {activeRun.maxHops} 跳)
+            ({activeRun.hopsUsed}/{activeRun.maxHops})
           </span>
         </div>
       )}
@@ -223,10 +226,10 @@ const StepNodePill: React.FC<{
     <div
       className={`flex shrink-0 items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 transition ${
         step.status === 'running' || isCurrent
-          ? 'animate-pulse-ring border-[var(--accent-primary)]/60 bg-[var(--bg-elevated)]'
+          ? 'animate-pulse-ring border-[var(--accent-primary)]/50 bg-[var(--bg-surface)] shadow-[var(--shadow-card)]'
           : step.status === 'waiting_human'
-            ? 'border-[var(--status-warning)]/60 bg-[var(--status-warning-soft)]'
-            : 'border-[var(--border-subtle)] bg-[var(--bg-input)]'
+            ? 'border-[var(--status-warning)]/50 bg-[var(--status-warning-soft)]'
+            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
       }`}
     >
       <span

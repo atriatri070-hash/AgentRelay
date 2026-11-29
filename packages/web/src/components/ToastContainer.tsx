@@ -66,8 +66,7 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({
         return (
           <div
             key={toast.id}
-            className="pointer-events-auto rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)] p-3.5 shadow-[var(--shadow-toast)] backdrop-blur-md"
-            style={{ borderLeftWidth: '3px', borderLeftColor: style.color }}
+            className="pointer-events-auto rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-toast)] backdrop-blur-md"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2">

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, FolderOpen, Info, X } from 'lucide-react';
+import { CheckCircle2, FolderOpen, X } from 'lucide-react';
 import type { WorkspaceInfo } from '@agent-relay/shared';
 
 interface WorkspaceModalProps {
@@ -47,43 +47,39 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs">
       <div className="w-full max-w-lg rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-panel)]">
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
           <div className="flex items-center gap-2">
             <FolderOpen className="h-4 w-4 text-[var(--accent-primary)]" />
             <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-              切换或初始化目标工作区
+              切换工作区
             </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <div className="space-y-4 p-5">
-          <div className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--status-info)]/40 bg-[var(--status-info-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
-            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-info)]" />
-            <span>
-              填入本机已有项目的文件夹路径即可。AgentRelay 会在该项目内创建 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">.agent-hub/</code>，并将它加入 <code className="rounded bg-[var(--bg-canvas)]/70 px-1 py-0.5 font-mono text-[11px]">.gitignore</code>。
-            </span>
-          </div>
-
           <div>
             <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
-              项目目录绝对路径（自动初始化 <code className="text-[var(--text-primary)]">.agent-hub/</code> 与 <code className="text-[var(--text-primary)]">.gitignore</code>）
+              项目目录路径
             </label>
             <input
               type="text"
               value={pathInput}
               onChange={(e) => setPathInput(e.target.value)}
-              placeholder="粘贴项目文件夹的完整路径"
+              placeholder="粘贴本地项目文件夹的完整路径"
               className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
             />
+            <p className="mt-1.5 text-[11px] text-[var(--text-muted)]">
+              将在该目录内初始化 <code className="font-mono">.agent-hub/</code> 并自动写入 <code className="font-mono">.gitignore</code>。
+            </p>
           </div>
 
           {workspace?.recentPaths && workspace.recentPaths.length > 0 && (

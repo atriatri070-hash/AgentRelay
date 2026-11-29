@@ -1,7 +1,8 @@
-import React, { useId, useState } from 'react';
+import React, { useState } from 'react';
 import { Copy, ExternalLink } from 'lucide-react';
 import { isModelId, type AntigravityStandbyResult, type StandbyWorkerInfo } from '@agent-relay/shared';
 import { ApiError, apiClient } from '../api/client';
+import { ModelCombobox } from './ui/Combobox';
 
 interface Props {
   workspacePath?: string;
@@ -19,7 +20,6 @@ function sameWorkspace(left: string, right: string): boolean {
 }
 
 export function AntigravityStandbyControls({ workspacePath, workers, modelChoices, disabled, onEnable }: Props) {
-  const id = useId();
   const [model, setModel] = useState('');
   const [preparing, setPreparing] = useState(false);
   const [result, setResult] = useState<AntigravityStandbyResult>();
@@ -64,20 +64,23 @@ export function AntigravityStandbyControls({ workspacePath, workers, modelChoice
   return (
     <div className="space-y-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
-          待命模型标签
-          <input
-            list={id} value={model} disabled={preparing} placeholder="可选，匹配任务选的模型 ID"
-            onChange={(event) => {
-              setModel(event.target.value);
+        <div className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+          <span className="shrink-0">待命模型标签</span>
+          <ModelCombobox
+            ariaLabel="待命模型标签"
+            value={model}
+            disabled={preparing}
+            placeholder="可选，匹配任务模型 ID"
+            options={modelChoices}
+            className="w-52"
+            onChange={(next) => {
+              setModel(next);
               setResult(undefined);
               setError('');
               setCopied(false);
             }}
-            className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1 text-xs text-[var(--text-primary)]"
           />
-          <datalist id={id}>{Array.from(new Set(modelChoices)).map((choice) => <option key={choice} value={choice} />)}</datalist>
-        </label>
+        </div>
         <button
           type="button" onClick={() => void prepare()} disabled={disabled || preparing || !workspacePath || !validModel}
           className="inline-flex items-center gap-1.5 rounded bg-[var(--accent-primary)] px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50"

@@ -1,73 +1,157 @@
 /* ==========================================================================
- * AgentRelay Semantic Theme Tokens (Linear + Discord Dark Industrial Tower)
- * 集中定义全部语义化变量，便于一键换肤、主题切换或二次开发拓展
+ * AgentRelay Semantic Theme Tokens (Claude-inspired Warm Editorial Workspace)
+ * 支持暖炭暗色 (dark，默认) 与暖米白浅色 (light) 一键切换
  * ========================================================================== */
 
-:root {
-  /* 背景层次 (Background Hierarchy) */
-  --bg-canvas: #0b0d12;
-  --bg-sidebar: #10131a;
-  --bg-surface: #141821;
-  --bg-elevated: #1a202c;
-  --bg-hover: #212838;
-  --bg-active: #273044;
-  --bg-input: #0e1118;
-  --bg-code: #0a0c10;
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
 
-  /* 边框层次 (Border Hierarchy) */
-  --border-subtle: rgba(255, 255, 255, 0.06);
-  --border-default: rgba(255, 255, 255, 0.11);
-  --border-strong: rgba(255, 255, 255, 0.18);
-  --border-focus: #5e6ad2;
+  /* 背景层次 (Warm Charcoal Hierarchy) */
+  --bg-canvas: #1a1917;
+  --bg-sidebar: #141311;
+  --bg-surface: #22211e;
+  --bg-elevated: #2a2824;
+  --bg-hover: #32302b;
+  --bg-active: #3a3731;
+  --bg-input: #171614;
+  --bg-code: #141311;
+  --bg-overlay: rgba(12, 11, 10, 0.68);
 
-  /* 文字层次 (Typography Hierarchy) */
-  --text-primary: #eef1f7;
-  --text-secondary: #a1abbf;
-  --text-muted: #6c768c;
-  --text-disabled: #495266;
-  --text-inverse: #0b0d12;
+  /* 边框层次 (Delicate Warm Hairlines) */
+  --border-subtle: rgba(245, 240, 230, 0.07);
+  --border-default: rgba(245, 240, 230, 0.12);
+  --border-strong: rgba(245, 240, 230, 0.22);
+  --border-focus: #d97757;
 
-  /* 主控制色调 (Brand & Interactive Accents) */
-  --accent-primary: #5e6ad2;
-  --accent-primary-hover: #6e7ae0;
-  --accent-primary-soft: rgba(94, 106, 210, 0.14);
+  /* 文字层次 (Warm Ivory Ink) */
+  --text-primary: #eeece6;
+  --text-secondary: #b4b0a6;
+  --text-muted: #848077;
+  --text-disabled: #5c5850;
+  --text-inverse: #1a1917;
 
-  /* 状态语义色 (Status Colors) */
-  --status-success: #22c55e;
-  --status-success-soft: rgba(34, 197, 94, 0.14);
-  --status-warning: #f59e0b;
-  --status-warning-soft: rgba(245, 158, 11, 0.15);
-  --status-danger: #ef4444;
-  --status-danger-soft: rgba(239, 68, 68, 0.15);
-  --status-info: #38bdf8;
-  --status-info-soft: rgba(56, 189, 248, 0.14);
-  --status-neutral: #64748b;
-  --status-neutral-soft: rgba(100, 116, 139, 0.16);
+  /* 主控制色调 (Claude Terracotta Clay) */
+  --accent-primary: #d97757;
+  --accent-primary-hover: #e38667;
+  --accent-primary-soft: rgba(217, 119, 87, 0.15);
 
-  /* 4 个内置 Agent 专属主题色 (Agent Identity Colors) */
-  --agent-antigravity: #6366f1;
-  --agent-antigravity-soft: rgba(99, 102, 241, 0.16);
-  --agent-claude: #f97316;
-  --agent-claude-soft: rgba(249, 115, 22, 0.16);
-  --agent-codex: #10b981;
-  --agent-codex-soft: rgba(16, 185, 129, 0.16);
-  --agent-deepseek: #06b6d4;
-  --agent-deepseek-soft: rgba(6, 182, 212, 0.16);
-  --agent-custom: #a855f7;
-  --agent-custom-soft: rgba(168, 85, 247, 0.16);
+  /* 状态语义色 (Editorial Muted Status Palette) */
+  --status-success: #52b77a;
+  --status-success-soft: rgba(82, 183, 122, 0.14);
+  --status-warning: #e0a44b;
+  --status-warning-soft: rgba(224, 164, 75, 0.15);
+  --status-danger: #e26d6d;
+  --status-danger-soft: rgba(226, 109, 109, 0.15);
+  --status-info: #6fa9dc;
+  --status-info-soft: rgba(111, 169, 220, 0.14);
+  --status-neutral: #908b82;
+  --status-neutral-soft: rgba(144, 139, 130, 0.16);
+
+  /* 内置 Agent 标识色 (Refined Muted Hues) */
+  --agent-antigravity: #8290e4;
+  --agent-antigravity-soft: rgba(130, 144, 228, 0.15);
+  --agent-claude: #d97757;
+  --agent-claude-soft: rgba(217, 119, 87, 0.15);
+  --agent-codex: #52b77a;
+  --agent-codex-soft: rgba(82, 183, 122, 0.15);
+  --agent-deepseek: #5ab0c7;
+  --agent-deepseek-soft: rgba(90, 176, 199, 0.15);
+  --agent-custom: #b287d6;
+  --agent-custom-soft: rgba(178, 135, 214, 0.15);
 
   /* Diff 高亮色 (Git Diff Colors) */
-  --diff-add-bg: rgba(34, 197, 94, 0.11);
-  --diff-add-text: #4ade80;
-  --diff-del-bg: rgba(239, 68, 68, 0.12);
-  --diff-del-text: #f87171;
-  --diff-hunk-bg: rgba(56, 189, 248, 0.08);
-  --diff-hunk-text: #7dd3fc;
+  --diff-add-bg: rgba(82, 183, 122, 0.12);
+  --diff-add-text: #73cf96;
+  --diff-del-bg: rgba(226, 109, 109, 0.13);
+  --diff-del-text: #f08e8e;
+  --diff-hunk-bg: rgba(111, 169, 220, 0.1);
+  --diff-hunk-text: #94c2ea;
 
-  /* 阴影与圆角 (Elevation & Radius) */
-  --shadow-panel: 0 12px 32px rgba(0, 0, 0, 0.45);
-  --shadow-toast: 0 16px 40px rgba(0, 0, 0, 0.55);
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  /* 阴影、滚动条与圆角 (Soft Elevation & Radius) */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-panel: 0 14px 36px rgba(0, 0, 0, 0.42);
+  --shadow-toast: 0 16px 40px rgba(0, 0, 0, 0.48);
+  --scrollbar-thumb: rgba(245, 240, 230, 0.14);
+  --scrollbar-thumb-hover: rgba(245, 240, 230, 0.26);
+  --pulse-ring-color: rgba(217, 119, 87, 0.42);
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* 背景层次 (Claude Warm Parchment / Ivory) */
+  --bg-canvas: #f7f5f0;
+  --bg-sidebar: #efece5;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f4f1ea;
+  --bg-hover: #eae6dd;
+  --bg-active: #e4dfd4;
+  --bg-input: #fcfbf8;
+  --bg-code: #f3efe7;
+  --bg-overlay: rgba(26, 25, 23, 0.42);
+
+  /* 边框层次 (Warm Paper Borders) */
+  --border-subtle: rgba(38, 35, 30, 0.08);
+  --border-default: rgba(38, 35, 30, 0.13);
+  --border-strong: rgba(38, 35, 30, 0.23);
+  --border-focus: #c96442;
+
+  /* 文字层次 (Deep Warm Ink) */
+  --text-primary: #1f1e1b;
+  --text-secondary: #57534a;
+  --text-muted: #827d73;
+  --text-disabled: #aba59b;
+  --text-inverse: #ffffff;
+
+  /* 主控制色调 (Richer Terracotta on Warm Paper) */
+  --accent-primary: #c96442;
+  --accent-primary-hover: #b55636;
+  --accent-primary-soft: rgba(201, 100, 66, 0.11);
+
+  /* 状态语义色 (High-Contrast Ink Tones) */
+  --status-success: #237a4b;
+  --status-success-soft: rgba(35, 122, 75, 0.1);
+  --status-warning: #b3680e;
+  --status-warning-soft: rgba(179, 104, 14, 0.11);
+  --status-danger: #c03a3a;
+  --status-danger-soft: rgba(192, 58, 58, 0.1);
+  --status-info: #2c6ca3;
+  --status-info-soft: rgba(44, 108, 163, 0.1);
+  --status-neutral: #6b665d;
+  --status-neutral-soft: rgba(107, 102, 93, 0.11);
+
+  /* 内置 Agent 标识色 (Readable on Light Paper) */
+  --agent-antigravity: #4f5db8;
+  --agent-antigravity-soft: rgba(79, 93, 184, 0.1);
+  --agent-claude: #c96442;
+  --agent-claude-soft: rgba(201, 100, 66, 0.1);
+  --agent-codex: #1f8553;
+  --agent-codex-soft: rgba(31, 133, 83, 0.1);
+  --agent-deepseek: #1d7b91;
+  --agent-deepseek-soft: rgba(29, 123, 145, 0.1);
+  --agent-custom: #7d52ab;
+  --agent-custom-soft: rgba(125, 82, 171, 0.1);
+
+  /* Diff 高亮色 */
+  --diff-add-bg: rgba(35, 122, 75, 0.1);
+  --diff-add-text: #1e6b41;
+  --diff-del-bg: rgba(192, 58, 58, 0.1);
+  --diff-del-text: #b23131;
+  --diff-hunk-bg: rgba(44, 108, 163, 0.08);
+  --diff-hunk-text: #286294;
+
+  /* 阴影、滚动条与圆角 */
+  --shadow-card: 0 1px 2px rgba(31, 30, 27, 0.05);
+  --shadow-panel: 0 12px 32px rgba(31, 30, 27, 0.12);
+  --shadow-toast: 0 12px 32px rgba(31, 30, 27, 0.14);
+  --scrollbar-thumb: rgba(38, 35, 30, 0.16);
+  --scrollbar-thumb-hover: rgba(38, 35, 30, 0.28);
+  --pulse-ring-color: rgba(201, 100, 66, 0.32);
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
 }

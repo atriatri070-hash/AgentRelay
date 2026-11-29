@@ -155,7 +155,7 @@ export class HubManager {
   private checkHubPaths(workspacePath: string): void {
     const hub = this.getHubDir(workspacePath);
     const entries = ['', 'public', 'direct', 'INDEX.md', 'state.json', 'state.json.tmp',
-      'public/rules.md', 'public/plan.md', 'public/feed.jsonl'];
+      'public/rules.md', 'public/plan.md', 'public/feed.jsonl', 'public/feed.jsonl.tmp'];
     for (const relPath of entries) {
       if (fs.lstatSync(path.join(hub, relPath), { throwIfNoEntry: false })?.isSymbolicLink()) {
         throw new Error('.agent-hub 的存储路径不能使用符号链接');
@@ -294,6 +294,82 @@ export class HubManager {
     state.updatedAt = new Date().toISOString();
     this.writeState(workspacePath, state);
     return next;
+  }
+
+  public clearPublicMessages(
+    workspacePath: string,
+    options?: {
+      keepPinned?: boolean;
+      onlyRunMessages?: boolean;
+      excludeRunIds?: ReadonlySet<string>;
+    },
+  ): { removedCount: number; remainingCount: number; overview: HubOverview } {
+    this.ensureInitialized(workspacePath);
+    const state = this.readState(workspacePath);
+    const existing = this.getPublicMessages(workspacePath);
+    const maxExistingSeq = existing.reduce((max, m) => Math.max(max, m.seq || 0), 0);
+    const keepPinned = Boolean(options?.keepPinned);
+    const onlyRunMessages = Boolean(options?.onlyRunMessages);
+    const excludeRunIds = options?.excludeRunIds;
+
+    const kept = existing.filter((msg) => {
+      if (keepPinned && msg.pinned) return true;
+      if (onlyRunMessages) {
+        if (!msg.runId) return true;
+        if (excludeRunIds?.has(msg.runId)) return true;
+        return false;
+      }
+      return false;
+    });
+
+    const removedCount = existing.length - kept.length;
+    const feedPath = path.join(this.getHubDir(workspacePath), 'public', 'feed.jsonl');
+    const tmpPath = `${feedPath}.tmp`;
+    const serialized = kept.length > 0 ? `${kept.map((m) => JSON.stringify(m)).join('\n')}\n` : '';
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    fs.renameSync(tmpPath, feedPath);
+
+    // Keep lastSeq strictly monotonic so future messages never collide with prior watermarks
+    state.lastSeq = Math.max(state.lastSeq, maxExistingSeq);
+    for (const agentId of Object.keys(state.watermarks)) {
+      const prevWm = state.watermarks[agentId] ?? 0;
+      const hasKeptUnread = kept.some((m) => m.seq > prevWm);
+      if (!hasKeptUnread) {
+        state.watermarks[agentId] = Math.max(prevWm, state.lastSeq);
+      }
+    }
+    state.updatedAt = new Date().toISOString();
+    this.writeState(workspacePath, state);
+    this.refreshIndex(workspacePath);
+
+    return {
+      removedCount,
+      remainingCount: kept.length,
+      overview: this.getOverview(workspacePath),
+    };
+  }
+
+  public deletePublicMessage(
+    workspacePath: string,
+    messageId: string,
+  ): { id: string; overview: HubOverview } {
+    this.ensureInitialized(workspacePath);
+    const existing = this.getPublicMessages(workspacePath);
+    const next = existing.filter((m) => m.id !== messageId);
+    if (next.length === existing.length) {
+      throw new Error(`未找到公共区消息 "${messageId}"`);
+    }
+    const feedPath = path.join(this.getHubDir(workspacePath), 'public', 'feed.jsonl');
+    const tmpPath = `${feedPath}.tmp`;
+    const serialized = next.length > 0 ? `${next.map((m) => JSON.stringify(m)).join('\n')}\n` : '';
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    fs.renameSync(tmpPath, feedPath);
+
+    this.refreshIndex(workspacePath);
+    return {
+      id: messageId,
+      overview: this.getOverview(workspacePath),
+    };
   }
 
   private publicHandoff({ claimToken: _token, idempotencyKey: _key, ...task }: StoredHandoff): HandoffTask {

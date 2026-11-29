@@ -3795,6 +3795,149 @@ describe('GPT 审查回归测试 (5 P1 + 3 P2)', () => {
   });
 });
 
+describe('公共区广场消息清理 (DELETE /api/hub/public)', () => {
+  it('支持仅清已结束任务、保留置顶、清空全部与单条删除，同时保持 seq 单调递增且不影响 rules.md', async (t) => {
+    const dataDir = createTempDir('agent-relay-clear-pub-data-');
+    const workspace = createTempDir('agent-relay-clear-pub-ws-');
+    const appInstance = createServerApp({ dataDir, repoRoot: workspace, simCooldownMs: 0, simDelayMs: 5 });
+    t.after(() => appInstance.close());
+
+    await new Promise<void>((resolve) => appInstance.server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = appInstance.server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const sessRes = await fetch(`${baseUrl}/api/session`, {
+      method: 'POST',
+      headers: { 'Sec-Fetch-Site': 'same-origin', 'X-AgentRelay-Session': '1' },
+    });
+    const cookie = sessRes.headers.get('set-cookie')?.split(';')[0] ?? '';
+
+    appInstance.hubManager.updateRules(workspace, '# 重要共识\n严禁删除此文件');
+
+    // Seed: 1 completed run message, 1 active run message, 1 pinned broadcast, 1 regular broadcast
+    const now = new Date().toISOString();
+    appInstance.store.saveRun({
+      id: 'run_done_1',
+      workspacePath: workspace,
+      mode: 'pipeline',
+      pipelineName: 'done',
+      prompt: 'done',
+      simulationMode: true,
+      autoApprove: true,
+      status: 'completed',
+      currentStepIndex: 0,
+      steps: [],
+      events: [],
+      hopsUsed: 0,
+      maxHops: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+    appInstance.store.saveRun({
+      id: 'run_active_1',
+      workspacePath: workspace,
+      mode: 'pipeline',
+      pipelineName: 'active',
+      prompt: 'active',
+      simulationMode: true,
+      autoApprove: true,
+      status: 'running',
+      currentStepIndex: 0,
+      steps: [],
+      events: [],
+      hopsUsed: 0,
+      maxHops: 5,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const mDone = appInstance.hubManager.appendPublicMessage(workspace, {
+      authorId: 'codex',
+      authorName: 'Codex',
+      kind: 'report',
+      content: '已完成任务战报',
+      runId: 'run_done_1',
+    });
+    const mActive = appInstance.hubManager.appendPublicMessage(workspace, {
+      authorId: 'claude',
+      authorName: 'Claude',
+      kind: 'report',
+      content: '进行中任务战报',
+      runId: 'run_active_1',
+    });
+    const mPinned = appInstance.hubManager.appendPublicMessage(workspace, {
+      authorId: 'human',
+      authorName: '人类指挥官',
+      kind: 'broadcast',
+      content: '置顶公告',
+      pinned: true,
+    });
+    const mNormal = appInstance.hubManager.appendPublicMessage(workspace, {
+      authorId: 'human',
+      authorName: '人类指挥官',
+      kind: 'broadcast',
+      content: '普通广播',
+    });
+    appInstance.hubManager.markPublicRead(workspace, 'codex', mDone.seq);
+
+    // 1. Clear only completed runs -> removes mDone, keeps mActive + mPinned + mNormal
+    const resCompleted = await fetch(`${baseUrl}/api/hub/public`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ onlyCompletedRuns: true, keepPinned: true }),
+    });
+    assert.equal(resCompleted.status, 200);
+    const body1 = (await resCompleted.json()) as { removedCount: number; remainingCount: number; overview: { publicMessages: Array<{ id: string }> } };
+    assert.equal(body1.removedCount, 1);
+    assert.equal(body1.remainingCount, 3);
+    assert.deepEqual(body1.overview.publicMessages.map((m) => m.id), [mActive.id, mPinned.id, mNormal.id]);
+
+    // 2. Single message delete -> removes mNormal
+    const resDelOne = await fetch(`${baseUrl}/api/hub/public/${encodeURIComponent(mNormal.id)}`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(resDelOne.status, 200);
+    const resDelMissing = await fetch(`${baseUrl}/api/hub/public/pub_not_found`, {
+      method: 'DELETE',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(resDelMissing.status, 404);
+
+    // 3. Clear all with keepPinned=true -> keeps only mPinned
+    const resKeepPin = await fetch(`${baseUrl}/api/hub/public`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ keepPinned: true }),
+    });
+    assert.equal(resKeepPin.status, 200);
+    const body3 = (await resKeepPin.json()) as { removedCount: number; remainingCount: number; overview: { publicMessages: Array<{ id: string }> } };
+    assert.equal(body3.removedCount, 1);
+    assert.deepEqual(body3.overview.publicMessages.map((m) => m.id), [mPinned.id]);
+
+    // 4. Clear all (keepPinned=false) -> 0 messages, rules.md preserved, next seq strictly monotonic!
+    const resAll = await fetch(`${baseUrl}/api/hub/public`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ keepPinned: false }),
+    });
+    assert.equal(resAll.status, 200);
+    assert.equal(appInstance.hubManager.getPublicMessages(workspace).length, 0);
+    assert.match(appInstance.hubManager.getRules(workspace), /严禁删除此文件/);
+
+    const mAfter = appInstance.hubManager.appendPublicMessage(workspace, {
+      authorId: 'codex',
+      authorName: 'Codex',
+      kind: 'report',
+      content: '清空后新战报',
+    });
+    assert.ok(mAfter.seq > mNormal.seq, '清空后新消息 seq 必须严格单调递增');
+    const unreadForCodex = appInstance.hubManager.getUnreadPublicDelta(workspace, 'codex');
+    assert.deepEqual(unreadForCodex.map((m) => m.id), [mAfter.id], '清空后新消息应准确作为未读增量送达');
+  });
+});
+
 describe('Phase 1: 同轮提示词去重、轻量上下文、API 上限拦截与上下文构成统计', () => {
   it('轻量上下文模式：单 Agent hello 仅调用一次且无无关项目历史；两棒独立 hello 两位均执行，且含门禁/审查的步骤自动保留完整上下文', async () => {
     const dataDir = createTempDir('agent-relay-p1-light-data-');

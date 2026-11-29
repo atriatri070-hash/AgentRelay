@@ -381,6 +381,41 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     res.status(201).json(msg);
   });
 
+  router.delete('/hub/public', (req, res) => {
+    const body = (req.body ?? {}) as { keepPinned?: unknown; onlyCompletedRuns?: unknown };
+    const keepPinned = body.keepPinned === true || req.query.keepPinned === 'true';
+    const onlyCompletedRuns = body.onlyCompletedRuns === true || req.query.onlyCompletedRuns === 'true';
+    const ws = store.getWorkspaceState().currentPath;
+    const activeRunIds = onlyCompletedRuns
+      ? new Set(
+          store
+            .getRuns()
+            .filter((r) => !['completed', 'failed', 'cancelled'].includes(r.status))
+            .map((r) => r.id),
+        )
+      : undefined;
+    const result = hubManager.clearPublicMessages(ws, {
+      keepPinned,
+      onlyRunMessages: onlyCompletedRuns,
+      excludeRunIds: activeRunIds,
+    });
+    broadcast('hub:index_updated', result.overview);
+    res.json({ ok: true, ...result });
+  });
+
+  router.delete('/hub/public/:id', (req, res) => {
+    const id = paramStr(req.params.id);
+    const ws = store.getWorkspaceState().currentPath;
+    try {
+      const result = hubManager.deletePublicMessage(ws, id);
+      broadcast('hub:index_updated', result.overview);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new HttpError(msg.includes('未找到') ? 404 : 400, msg);
+    }
+  });
+
   router.get('/hub/direct/:channelId', (req, res) => {
     const channelId = paramStr(req.params.channelId);
     const ws = store.getWorkspaceState().currentPath;

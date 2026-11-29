@@ -510,6 +510,36 @@ export function useRelayStore() {
     [],
   );
 
+  const clearPublicMessages = useCallback(
+    async (options?: { keepPinned?: boolean; onlyCompletedRuns?: boolean }) => {
+      const res = await apiClient.clearPublicMessages(options);
+      setHub(res.overview);
+      pushToast({
+        level: 'info',
+        title: '公共区广场已清理',
+        message:
+          res.removedCount > 0
+            ? `已清除 ${res.removedCount} 条消息，剩余 ${res.remainingCount} 条（rules.md 与历史任务原文未受影响）`
+            : '当前没有符合清理条件的消息',
+      });
+      return res;
+    },
+    [pushToast],
+  );
+
+  const deletePublicMessage = useCallback(
+    async (id: string) => {
+      const res = await apiClient.deletePublicMessage(id);
+      setHub(res.overview);
+      pushToast({
+        level: 'info',
+        title: '已删除公共区消息',
+        message: '该条公共区消息已移除',
+      });
+    },
+    [pushToast],
+  );
+
   const updateAgent = useCallback(
     async (id: string, patch: Partial<AgentConfig>) => {
       const updated = await apiClient.updateAgent(id, patch);
@@ -635,6 +665,8 @@ export function useRelayStore() {
     refreshHub,
     saveHubRules,
     sendPublicBroadcast,
+    clearPublicMessages,
+    deletePublicMessage,
     directMessages,
     activeDirectChannelId,
     setActiveDirectChannelId,

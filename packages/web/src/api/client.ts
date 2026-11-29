@@ -240,6 +240,15 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify({ content, pin }),
     }),
+  clearPublicMessages: (options?: { keepPinned?: boolean; onlyCompletedRuns?: boolean }) =>
+    request<{ ok: boolean; removedCount: number; remainingCount: number; overview: HubOverview }>('/api/hub/public', {
+      method: 'DELETE',
+      body: JSON.stringify(options ?? {}),
+    }),
+  deletePublicMessage: (id: string) =>
+    request<{ ok: boolean; id: string; overview: HubOverview }>(`/api/hub/public/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   getDirectChannel: async (channelId: string): Promise<DirectMessage[]> => {
     const res = await request<DirectMessage[] | { messages?: DirectMessage[] }>(
       `/api/hub/direct/${encodeURIComponent(channelId)}`,

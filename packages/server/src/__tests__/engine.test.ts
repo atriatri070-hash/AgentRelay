@@ -18,7 +18,9 @@ import { parseCodexCliLine } from '../adapters/codex.js';
 import { buildCliArgs, extractSessionIdFromLine, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
+import { pruneGateLogOutput } from '../engine/acceptance.js';
 import { Orchestrator } from '../engine/orchestrator.js';
+import { evaluateSessionWaterline } from '../engine/promptBuilder.js';
 import { detectGenericSafetyFluff, parseProtocolTags } from '../engine/protocol.js';
 import { GitManager } from '../hub/gitManager.js';
 import { HubManager } from '../hub/hubManager.js';
@@ -4903,5 +4905,329 @@ describe('Phase 2: 同一步已验证会话续接增量与兜底完整重装', (
         '大小写不同的接口路径（/api/v1/Orders vs /api/v1/orders）绝不能被大小写折叠误去重',
       );
     }
+  });
+});
+
+describe('Context Guardrails V2: 门禁日志智能裁剪与同步骤续接水位熔断', () => {
+  it('pruneGateLogOutput 智能保留头部、Error/Fail 堆栈与尾部汇总并给出完整日志路径', () => {
+    const shortOut = 'PASS 3 tests in 12ms';
+    const shortRes = pruneGateLogOutput(shortOut, { command: 'npm test' });
+    assert.equal(shortRes.wasPruned, false);
+    assert.equal(shortRes.pruned, shortOut);
+
+    const lines: string[] = [
+      '> agent-relay@0.1.0 test',
+      '> tsx --test src/**/*.test.ts',
+      'HEAD_BANNER_MARKER',
+    ];
+    for (let i = 1; i <= 180; i += 1) {
+      lines.push(`  ✔ passing test case #${i} (${i}ms) - filler log padding payload ${'x'.repeat(40)}`);
+    }
+    lines.push('  ✖ failed test: order calculation mismatch');
+    lines.push('    AssertionError [ERR_ASSERTION]: EXPECTED_EXACT_TOTAL_42 !== 41');
+    lines.push('      at calcOrder (src/order.ts:88:11)');
+    for (let i = 181; i <= 360; i += 1) {
+      lines.push(`  ✔ passing test case #${i} (${i}ms) - trailing filler padding payload ${'y'.repeat(40)}`);
+    }
+    lines.push('ℹ tests 361');
+    lines.push('ℹ pass 360');
+    lines.push('ℹ fail 1');
+    lines.push('TAIL_SUMMARY_MARKER');
+
+    const raw = lines.join('\n');
+    const res = pruneGateLogOutput(raw, {
+      command: 'npm test',
+      logFilePath: 'runs/run_1/gates/01-impl-r1.log',
+      maxChars: 2400,
+    });
+    assert.equal(res.wasPruned, true);
+    assert.ok(res.originalChars > 20_000);
+    assert.ok(res.prunedChars <= 2400, `裁剪后应受 maxChars 上限约束，实际=${res.prunedChars}`);
+    assert.ok(res.pruned.includes('$ npm test'), '应包含头部命令');
+    assert.ok(res.pruned.includes('HEAD_BANNER_MARKER'), '应保留头部环境信息');
+    assert.ok(res.pruned.includes('EXPECTED_EXACT_TOTAL_42'), '应精准保留中段关键 Error 堆栈');
+    assert.ok(res.pruned.includes('TAIL_SUMMARY_MARKER'), '应保留尾部测试汇总');
+    assert.ok(
+      res.pruned.includes('.agent-hub/runs/run_1/gates/01-impl-r1.log'),
+      '应附带完整门禁日志文件路径',
+    );
+  });
+
+  it('端到端：超长失败门禁日志完整落盘 .agent-hub/runs/<runId>/gates/，返工 Prompt 仅注入裁剪后堆栈与路径', async () => {
+    const dataDir = createTempDir('agent-relay-v2-gate-data-');
+    const ws = createTempDir('agent-relay-v2-gate-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: ws });
+    store.setCurrentWorkspace(ws);
+    const hub = new HubManager();
+    const git = new GitManager();
+    hub.initHub(ws);
+
+    const gateScriptPath = path.join(ws, 'noisy-gate.cjs');
+    const fixedFlagPath = path.join(ws, 'gate-fixed.flag');
+    fs.writeFileSync(
+      gateScriptPath,
+      [
+        "const fs = require('node:fs');",
+        `if (fs.existsSync(${JSON.stringify(fixedFlagPath)})) {`,
+        "  console.log('ALL_TESTS_PASSED_CLEANLY');",
+        '  process.exit(0);',
+        '}',
+        "console.log('GATE_HEAD_START_MARKER');",
+        "for (let i = 1; i <= 140; i++) console.log('  ok filler line #' + i + ' ' + 'a'.repeat(50));",
+        "console.error('AssertionError: BURIED_GATE_BUG_LINE_99');",
+        "console.error('    at verifyInvoice (src/invoice.ts:99:5)');",
+        "for (let i = 141; i <= 280; i++) console.log('  ok trailing filler #' + i + ' ' + 'b'.repeat(50));",
+        "console.log('GATE_TAIL_FAIL_SUMMARY: 1 failed / 280 passed');",
+        'process.exit(1);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const reg = new AdapterRegistry(hub, { simDelayMs: 5 });
+    const orch = new Orchestrator({
+      store,
+      hubManager: hub,
+      gitManager: git,
+      registry: reg,
+      simCooldownMs: 0,
+    });
+
+    const prompts: string[] = [];
+    reg.execute = async (ctx) => {
+      prompts.push(ctx.prompt);
+      if (prompts.length === 1) {
+        return {
+          output: '[INTENT: 初次实现]\n[DID: 写入初始代码]\n[DONE]',
+          sessionId: 'sess_gate_1',
+          exitCode: 0,
+        };
+      }
+      fs.writeFileSync(fixedFlagPath, 'fixed', 'utf8');
+      return {
+        output: '[INTENT: 根据门禁日志修复]\n[DID: 已修复 invoice.ts:99]\n[DONE]',
+        sessionId: 'sess_gate_1',
+        exitCode: 0,
+      };
+    };
+
+    const run = await orch.startRun({
+      mode: 'pipeline',
+      prompt: '验证超长门禁日志裁剪与落盘',
+      workspacePath: ws,
+      simulationMode: false,
+      customSteps: [
+        {
+          id: 'impl',
+          name: '实现并过门禁',
+          kind: 'handoff',
+          agentId: 'claude',
+          maxRounds: 3,
+          instruction: '实现并通过测试门禁',
+          gateCommand: `node "${gateScriptPath}"`,
+          acceptance: { requireGatePass: true },
+        },
+      ],
+    });
+
+    const paused = await orch.waitForRunCompletion(run.id);
+    assert.equal(paused?.status, 'waiting_human', '第 1 轮门禁失败应暂停');
+    const stepAfterR1 = paused?.steps[0];
+    assert.ok(stepAfterR1?.gateLogFilePath, '应保存完整门禁日志相对路径');
+    assert.ok(
+      (stepAfterR1?.gateOutputOriginalChars ?? 0) > 15_000,
+      '应记录裁剪前原始门禁日志字符数',
+    );
+    assert.ok(
+      (stepAfterR1?.gateOutput?.length ?? 0) <= 2_900,
+      'step.gateOutput 应已按预算智能裁剪',
+    );
+    assert.ok(stepAfterR1?.gateOutput?.includes('BURIED_GATE_BUG_LINE_99'), '裁剪结果必须包含埋在中段的真实报错');
+    assert.ok(stepAfterR1?.gateOutput?.includes('GATE_TAIL_FAIL_SUMMARY'), '裁剪结果必须包含尾部汇总');
+
+    const fullLogDiskPath = path.join(ws, '.agent-hub', stepAfterR1!.gateLogFilePath!);
+    assert.ok(fs.existsSync(fullLogDiskPath), '完整门禁日志原件必须落盘存在');
+    const fullLogContent = fs.readFileSync(fullLogDiskPath, 'utf8');
+    assert.ok(fullLogContent.includes('ok filler line #100'), '磁盘完整日志应原样保留所有细节');
+    assert.ok(fullLogContent.includes('BURIED_GATE_BUG_LINE_99'));
+
+    const gateEv = stepAfterR1?.evidences?.find((e) => e.source === 'gate_command');
+    assert.equal(gateEv?.logFilePath, stepAfterR1?.gateLogFilePath, '验收证据应关联完整门禁日志路径');
+
+    // Trigger rework on the same step via inject feedback
+    await orch.resumeRun(run.id, { action: 'inject', feedback: '请按门禁报错修复' });
+    const done = await orch.waitForRunCompletion(run.id);
+    assert.equal(done?.status, 'completed', done?.humanPrompt);
+    assert.equal(prompts.length, 2);
+
+    const reworkPrompt = prompts[1];
+    assert.ok(reworkPrompt.includes('BURIED_GATE_BUG_LINE_99'), '返工 Prompt 必须带入裁剪后的关键报错堆栈');
+    assert.ok(
+      reworkPrompt.includes(`.agent-hub/${stepAfterR1!.gateLogFilePath}`),
+      '返工 Prompt 必须提供完整门禁日志路径供按需读取',
+    );
+    assert.ok(!reworkPrompt.includes('ok filler line #100'), '返工 Prompt 不得塞入数百行无关噪声日志');
+
+    const turn2 = (done?.turns ?? [])[1];
+    assert.ok(turn2?.contextBreakdown?.gateLogTrimmed, '第 2 回合应记录门禁日志裁剪统计');
+    assert.ok(
+      (turn2?.contextBreakdown?.gateLogTrimmed?.originalChars ?? 0) >
+        (turn2?.contextBreakdown?.gateLogTrimmed?.trimmedChars ?? 0),
+    );
+  });
+
+  it('同步骤续接水位熔断：超 Token 阈值或闲置超 TTL 时自动放弃 resume 并带最新交接指针新开干净会话', async () => {
+    // 1. Pure unit check for evaluateSessionWaterline
+    const now = Date.parse('2026-12-09T01:00:00Z');
+    const baseBinding = {
+      sessionId: 'sess_u1',
+      runId: 'run_u1',
+      stepId: 'step_u1',
+      agentId: 'claude',
+      workspacePath: '/tmp/ws',
+      driver: 'claude-cli' as const,
+      lastDeliveredRound: 1,
+      lastActivityAt: '2026-12-09T00:55:00Z',
+      latestInputTokens: 95_000,
+      accumulatedPromptChars: 12_000,
+      sessionTurnCount: 2,
+    };
+    const warnEval = evaluateSessionWaterline({
+      binding: baseBinding,
+      maxSessionInputTokens: 120_000,
+      sessionIdleTtlMs: 30 * 60_000,
+      nowMs: now,
+    });
+    assert.equal(warnEval?.shouldRotate, false);
+    assert.equal(warnEval?.waterline.status, 'warning');
+
+    const tokenRotateEval = evaluateSessionWaterline({
+      binding: { ...baseBinding, latestInputTokens: 125_000 },
+      maxSessionInputTokens: 120_000,
+      sessionIdleTtlMs: 30 * 60_000,
+      nowMs: now,
+    });
+    assert.equal(tokenRotateEval?.shouldRotate, true);
+    assert.equal(tokenRotateEval?.waterline.status, 'rotated');
+    assert.equal(tokenRotateEval?.waterline.rotatedReason, 'token_waterline');
+
+    const idleRotateEval = evaluateSessionWaterline({
+      binding: {
+        ...baseBinding,
+        latestInputTokens: 20_000,
+        lastActivityAt: '2026-12-09T00:10:00Z', // 50 mins idle > 30 mins TTL
+      },
+      maxSessionInputTokens: 120_000,
+      sessionIdleTtlMs: 30 * 60_000,
+      nowMs: now,
+    });
+    assert.equal(idleRotateEval?.shouldRotate, true);
+    assert.equal(idleRotateEval?.waterline.status, 'rotated');
+    assert.equal(idleRotateEval?.waterline.rotatedReason, 'idle_ttl');
+
+    // 2. End-to-end Orchestrator test: token waterline triggers fresh clean session on round 2
+    const dataDir = createTempDir('agent-relay-v2-wl-data-');
+    const ws = createTempDir('agent-relay-v2-wl-ws-');
+    const store = new ConfigStore({ dataDir, repoRoot: ws });
+    store.setCurrentWorkspace(ws);
+    const hub = new HubManager();
+    const git = new GitManager();
+    hub.initHub(ws);
+    hub.updateRules(ws, '# 水位测试规范\nFRESH_SESSION_MUST_SEE_THIS_RULE');
+
+    const reg = new AdapterRegistry(hub, { simDelayMs: 5 });
+    const orch = new Orchestrator({
+      store,
+      hubManager: hub,
+      gitManager: git,
+      registry: reg,
+      simCooldownMs: 0,
+      maxSessionInputTokens: 1_000,
+    });
+
+    const claudeCalls: Array<{ resumeSessionId?: string; prompt: string }> = [];
+    let revCalls = 0;
+    reg.execute = async (ctx) => {
+      if (ctx.agent.id === 'claude') {
+        claudeCalls.push({ resumeSessionId: ctx.resumeSessionId, prompt: ctx.prompt });
+        if (claudeCalls.length === 1) {
+          return {
+            output: '[DID: 首轮大上下文实现]\n[DONE]',
+            sessionId: 'sess_heavy_r1',
+            usage: {
+              inputTokens: 1_450,
+              outputTokens: 300,
+              totalTokens: 1_750,
+              cachedInputSemantics: 'included_in_input',
+            },
+            exitCode: 0,
+          };
+        }
+        return {
+          output: '[DID: 新干净会话返工完成]\n[DONE]',
+          sessionId: 'sess_clean_r2',
+          usage: {
+            inputTokens: 420,
+            outputTokens: 120,
+            totalTokens: 540,
+            cachedInputSemantics: 'included_in_input',
+          },
+          exitCode: 0,
+        };
+      }
+      revCalls += 1;
+      if (revCalls === 1) {
+        return {
+          output: '[DID: 发现一处边界问题]\nFIX_BOUNDARY_AFTER_ROTATION\n[CHANGES_REQUESTED]',
+          exitCode: 0,
+        };
+      }
+      return { output: '[DID: 复审通过]\n[LGTM]', exitCode: 0 };
+    };
+
+    const run = await orch.startRun({
+      mode: 'pipeline',
+      prompt: '验证同步骤水位熔断自动换新会话',
+      workspacePath: ws,
+      simulationMode: false,
+      customSteps: [
+        { id: 'impl', name: '实现', kind: 'handoff', agentId: 'claude', instruction: '实现功能' },
+        {
+          id: 'rev',
+          name: '审查',
+          kind: 'review',
+          agentId: 'codex',
+          partnerAgentId: 'claude',
+          maxRounds: 3,
+          rejectTargetStepId: 'impl',
+          instruction: '审查实现',
+        },
+      ],
+    });
+    const done = await orch.waitForRunCompletion(run.id);
+    assert.equal(done?.status, 'completed', done?.humanPrompt);
+    assert.equal(claudeCalls.length, 2);
+
+    // Round 2 MUST have rotated away from sess_heavy_r1!
+    assert.equal(claudeCalls[1].resumeSessionId, undefined, '触发水位熔断后不得再传旧 sessionId');
+    assert.ok(
+      claudeCalls[1].prompt.includes('FRESH_SESSION_MUST_SEE_THIS_RULE'),
+      '自动换新会话必须携带完整 rules.md',
+    );
+    assert.ok(
+      claudeCalls[1].prompt.includes('FIX_BOUNDARY_AFTER_ROTATION'),
+      '自动换新会话必须携带最新审查交接内容与文件路径',
+    );
+
+    const claudeTurns = (done?.turns ?? []).filter((t) => t.agentId === 'claude');
+    assert.equal(claudeTurns[1]?.contextBreakdown?.mode, 'full');
+    assert.equal(claudeTurns[1]?.contextBreakdown?.sessionWaterline?.status, 'rotated');
+    assert.equal(claudeTurns[1]?.contextBreakdown?.sessionWaterline?.rotatedReason, 'token_waterline');
+    assert.equal(done?.steps[0]?.cliSessionId, 'sess_clean_r2');
+    assert.equal(done?.steps[0]?.latestContextWaterline?.rotatedReason, 'token_waterline');
+    assert.equal(done?.steps[0]?.latestContextWaterline?.currentTokens, 420);
+    assert.ok(
+      (done?.events ?? []).some((e) => e.meta?.waterlineRotated === true),
+      '事件流应记录水位熔断换新会话日志',
+    );
   });
 });

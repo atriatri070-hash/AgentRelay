@@ -136,6 +136,25 @@ export type ContextMode = 'standard' | 'lightweight';
 
 export type PromptDeliveryMode = 'full' | 'lightweight' | 'resume_delta';
 
+export interface SessionContextWaterline {
+  /** Latest known or estimated context occupancy in tokens for the active step session */
+  currentTokens: number;
+  /** Configured token threshold before automatic fresh-session rotation */
+  maxTokens: number;
+  /** Occupancy ratio (currentTokens / maxTokens), rounded to 3 decimals */
+  ratio: number;
+  /** Whether currentTokens came from real provider usage or prompt-char estimation */
+  source: 'actual' | 'estimated';
+  /** Current waterline health state */
+  status: 'healthy' | 'warning' | 'rotated';
+  /** Why automatic fresh-session rotation was triggered, if status === 'rotated' */
+  rotatedReason?: 'token_waterline' | 'idle_ttl';
+  /** Human-readable explanation when rotated */
+  rotatedMessage?: string;
+  /** Number of consecutive turns executed within the current CLI session */
+  sessionTurnCount?: number;
+}
+
 /**
  * Character-count breakdown of the exact prompt sent for a single Agent turn.
  * Only counts are persisted (never raw prompt bodies).
@@ -159,6 +178,14 @@ export interface TurnContextBreakdown {
   dedupedItems?: number;
   /** How upstream handoff was delivered for this turn */
   handoffDelivery?: 'none' | 'inline' | 'file_ref';
+  /** Session context waterline snapshot & auto-rotation state for this turn */
+  sessionWaterline?: SessionContextWaterline;
+  /** Metadata when a long gate/error log was programmatically pruned before prompt injection */
+  gateLogTrimmed?: {
+    originalChars: number;
+    trimmedChars: number;
+    logFilePath?: string;
+  };
 }
 
 export interface StepSessionBinding {
@@ -185,6 +212,14 @@ export interface StepSessionBinding {
   deliveredVerifications?: string[];
   roleId?: string;
   contextMode?: ContextMode;
+  /** ISO timestamp of the latest completed turn in this session (for idle cache-TTL check) */
+  lastActivityAt?: string;
+  /** Latest real inputTokens reported by the provider for this session */
+  latestInputTokens?: number;
+  /** Cumulative prompt characters delivered into this session (fallback estimator when usage is unavailable) */
+  accumulatedPromptChars?: number;
+  /** Number of consecutive turns executed in this session */
+  sessionTurnCount?: number;
 }
 
 export type TurnOutcomeStatus = 'running' | 'completed' | 'failed' | 'unknown' | 'aborted';
@@ -418,6 +453,8 @@ export interface AcceptanceEvidence {
   required: boolean;
   changedFiles?: string[];
   handoffFilePath?: string;
+  /** Relative path under .agent-hub/ to the full persisted gate/error log file */
+  logFilePath?: string;
   outputExcerpt?: string;
   createdAt: string;
 }
@@ -552,6 +589,12 @@ export interface StepExecution {
   outputHandoffFilePath?: string;
   channelId?: string;
   gateOutput?: string;
+  /** Relative path under .agent-hub/ to the latest full gate command log */
+  gateLogFilePath?: string;
+  /** Original character count of the latest gate output before pruning */
+  gateOutputOriginalChars?: number;
+  /** Latest session context waterline & auto-rotation state */
+  latestContextWaterline?: SessionContextWaterline;
   /** Latest gate execution status for this step */
   latestGateStatus?: 'not_run' | 'passed' | 'failed' | 'timeout';
   /** Latest gate command exit code (null when timed out or killed) */

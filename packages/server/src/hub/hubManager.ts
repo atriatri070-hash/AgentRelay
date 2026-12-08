@@ -867,6 +867,53 @@ export class HubManager {
     };
   }
 
+  public writeRunGateLog(
+    workspacePath: string,
+    runId: string,
+    input: {
+      stepDefId: string;
+      stepName: string;
+      round: number;
+      command: string;
+      status: 'passed' | 'failed' | 'timeout';
+      exitCode: number | null;
+      durationMs: number;
+      rawOutput: string;
+    },
+  ): { relPath: string; fileName: string } {
+    this.ensureInitialized(workspacePath);
+    const safeRunId = this.sanitizeChannelId(runId);
+    const gatesDir = this.resolveSafeRunPath(workspacePath, safeRunId, 'gates');
+    fs.mkdirSync(gatesDir, { recursive: true });
+
+    const existingCount = fs
+      .readdirSync(gatesDir)
+      .filter((name) => name.endsWith('.log')).length;
+    const seq = String(existingCount + 1).padStart(2, '0');
+    const safeStep = this.sanitizeChannelId(input.stepDefId).slice(0, 40);
+    const fileName = `${seq}-${safeStep}-r${input.round}.log`;
+
+    const targetPath = this.resolveSafeRunPath(workspacePath, safeRunId, 'gates', fileName);
+    const tmpPath = this.resolveSafeRunPath(workspacePath, safeRunId, 'gates', `${fileName}.tmp`);
+
+    const header = [
+      `# Gate Command Log`,
+      `# Run: ${safeRunId} | Step: ${input.stepName} (${input.stepDefId}) | Round: ${input.round}`,
+      `# Command: ${input.command}`,
+      `# Status: ${input.status} | ExitCode: ${input.exitCode ?? 'null'} | DurationMs: ${input.durationMs}`,
+      `# Timestamp: ${new Date().toISOString()}`,
+      `--------------------------------------------------------------------------------`,
+      '',
+    ].join('\n');
+
+    fs.writeFileSync(tmpPath, `${header}${input.rawOutput}\n`, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+    return {
+      relPath: `runs/${safeRunId}/gates/${fileName}`,
+      fileName,
+    };
+  }
+
   public updateRunRecord(
     workspacePath: string,
     runId: string,

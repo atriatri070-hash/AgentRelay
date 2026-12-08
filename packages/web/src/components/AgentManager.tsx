@@ -29,6 +29,7 @@ import { getAgentVisual } from '../utils/agentStyle';
 import { AntigravityStandbyControls } from './AntigravityStandbyControls';
 import { CustomSelect } from './ui/Select';
 import { ModelCombobox } from './ui/Combobox';
+import { ROLE_ICON_OPTIONS, RoleIcon, normalizeRoleIconKey } from './ui/RoleIcon';
 
 interface AgentManagerProps {
   agents: AgentConfig[];
@@ -147,7 +148,7 @@ export const AgentManager: React.FC<AgentManagerProps> = ({
                 暂无角色帽子，点击右上角「新增帽子」创建。
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 @3xl:grid-cols-2">
                 {roles.map((role) => (
                   <RolePresetCard
                     key={role.id}
@@ -346,7 +347,11 @@ const AgentEditorCard: React.FC<{
               </span>
               {matchedDefaultRole && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
-                  <span>{matchedDefaultRole.icon}</span>
+                  <RoleIcon
+                    icon={matchedDefaultRole.icon}
+                    roleId={matchedDefaultRole.id}
+                    className="h-3 w-3 shrink-0"
+                  />
                   <span>{matchedDefaultRole.name}</span>
                 </span>
               )}
@@ -394,7 +399,7 @@ const AgentEditorCard: React.FC<{
       </div>
 
       {/* 高频核心配置 */}
-      <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-3">
+      <div className="mt-4 grid grid-cols-1 gap-3.5 @2xl:grid-cols-3">
         <div>
           <div className="mb-1.5 flex items-center justify-between gap-2">
             <label className="text-xs font-medium text-[var(--text-secondary)]">
@@ -437,7 +442,7 @@ const AgentEditorCard: React.FC<{
               ...roles.map((r) => ({
                 value: r.id,
                 label: r.name,
-                icon: r.icon || undefined,
+                icon: <RoleIcon icon={r.icon} roleId={r.id} className="h-3.5 w-3.5 opacity-80" />,
               })),
             ]}
           />
@@ -546,7 +551,7 @@ const AgentEditorCard: React.FC<{
                     未找到匹配的模型
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-1.5 @lg:grid-cols-2 @3xl:grid-cols-3">
                     {visibleModels.map((item) => {
                       const isSelected = model.trim() === item.id;
                       const primaryLabel = item.name || item.id;
@@ -652,7 +657,7 @@ const AgentEditorCard: React.FC<{
 
         {advancedOpen && (
           <div className="mt-3.5 space-y-3.5">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2 @4xl:grid-cols-4">
               <div>
                 <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
                   {agent.driver === 'openai-compat' ? '标识命令名' : 'CLI 命令 / 路径'}
@@ -708,7 +713,7 @@ const AgentEditorCard: React.FC<{
             </div>
 
             {agent.driver === 'openai-compat' && (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
                     API Base URL
@@ -1075,8 +1080,6 @@ const CreateAgentModal: React.FC<{
   );
 };
 
-const QUICK_ROLE_ICONS = ['🎭', '🗣️', '🏗️', '⚙️', '🎨', '💻', '✂️', '🛡️', '🧪', '🚀', '🔍', '📝'];
-
 function parseTagsInput(raw: string): string[] {
   return raw
     .split(/[,，\s]+/)
@@ -1091,7 +1094,7 @@ const RolePresetCard: React.FC<{
 }> = ({ role, onSave, onDelete }) => {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(role.name);
-  const [icon, setIcon] = useState(role.icon);
+  const [icon, setIcon] = useState(() => normalizeRoleIconKey(role.icon, role.id));
   const [summary, setSummary] = useState(role.summary);
   const [tagsText, setTagsText] = useState(role.tags.join(', '));
   const [prompt, setPrompt] = useState(role.prompt);
@@ -1100,7 +1103,7 @@ const RolePresetCard: React.FC<{
 
   useEffect(() => {
     setName(role.name);
-    setIcon(role.icon);
+    setIcon(normalizeRoleIconKey(role.icon, role.id));
     setSummary(role.summary);
     setTagsText(role.tags.join(', '));
     setPrompt(role.prompt);
@@ -1113,7 +1116,7 @@ const RolePresetCard: React.FC<{
     try {
       await onSave(role.id, {
         name: name.trim(),
-        icon: icon.trim() || '🎭',
+        icon,
         summary: summary.trim(),
         tags: parseTagsInput(tagsText),
         prompt,
@@ -1141,8 +1144,8 @@ const RolePresetCard: React.FC<{
           <div>
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-elevated)] text-lg">
-                  {role.icon || '🎭'}
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
+                  <RoleIcon icon={role.icon} roleId={role.id} className="h-4 w-4" />
                 </span>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1220,42 +1223,36 @@ const RolePresetCard: React.FC<{
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[80px_1fr]">
-            <div>
-              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">图标</label>
-              <input
-                type="text"
-                value={icon}
-                onChange={(e) => setIcon(e.target.value)}
-                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1.5 text-center text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">帽子名称</label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-              />
-            </div>
+          <div>
+            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">帽子名称</label>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            />
           </div>
 
-          <div className="flex flex-wrap gap-1">
-            {QUICK_ROLE_ICONS.map((emoji) => (
-              <button
-                key={emoji}
-                type="button"
-                onClick={() => setIcon(emoji)}
-                className={`rounded px-1.5 py-0.5 text-sm transition ${
-                  icon === emoji
-                    ? 'bg-[var(--accent-primary-soft)] ring-1 ring-[var(--accent-primary)]'
-                    : 'bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)]'
-                }`}
-              >
-                {emoji}
-              </button>
-            ))}
+          <div>
+            <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">图标</label>
+            <div className="flex flex-wrap gap-1.5">
+              {ROLE_ICON_OPTIONS.map(({ key, label, Icon }) => (
+                <button
+                  key={key}
+                  type="button"
+                  title={label}
+                  aria-label={label}
+                  onClick={() => setIcon(key)}
+                  className={`flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] border transition ${
+                    icon === key
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" strokeWidth={1.65} />
+                </button>
+              ))}
+            </div>
           </div>
 
           <div>
@@ -1323,7 +1320,7 @@ const CreateRoleModal: React.FC<{
 }> = ({ open, onClose, onCreate }) => {
   const [id, setId] = useState('');
   const [name, setName] = useState('');
-  const [icon, setIcon] = useState('🎭');
+  const [icon, setIcon] = useState(() => normalizeRoleIconKey('sparkles'));
   const [summary, setSummary] = useState('');
   const [tagsText, setTagsText] = useState('自定义, 协作');
   const [prompt, setPrompt] = useState(
@@ -1350,7 +1347,7 @@ const CreateRoleModal: React.FC<{
       await onCreate({
         id: id.trim() || undefined,
         name: name.trim(),
-        icon: icon.trim() || '🎭',
+        icon,
         summary: summary.trim() || `${name.trim()} 专项角色帽子`,
         tags: parseTagsInput(tagsText),
         prompt: prompt.trim(),
@@ -1386,16 +1383,7 @@ const CreateRoleModal: React.FC<{
         </div>
 
         <div className="space-y-3.5 overflow-y-auto p-5 text-xs">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[80px_1fr_140px]">
-            <div>
-              <label className="mb-1 block text-[var(--text-secondary)]">图标 *</label>
-              <input
-                type="text"
-                value={icon}
-                onChange={(e) => setIcon(e.target.value)}
-                className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-1.5 text-center text-sm text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
-              />
-            </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_160px]">
             <div>
               <label className="mb-1 block text-[var(--text-secondary)]">帽子名称 *</label>
               <input
@@ -1418,21 +1406,26 @@ const CreateRoleModal: React.FC<{
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {QUICK_ROLE_ICONS.map((emoji) => (
-              <button
-                key={emoji}
-                type="button"
-                onClick={() => setIcon(emoji)}
-                className={`rounded px-2 py-1 text-sm transition ${
-                  icon === emoji
-                    ? 'bg-[var(--accent-primary-soft)] ring-1 ring-[var(--accent-primary)]'
-                    : 'bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)]'
-                }`}
-              >
-                {emoji}
-              </button>
-            ))}
+          <div>
+            <label className="mb-1.5 block text-[var(--text-secondary)]">图标</label>
+            <div className="flex flex-wrap gap-1.5">
+              {ROLE_ICON_OPTIONS.map(({ key, label, Icon }) => (
+                <button
+                  key={key}
+                  type="button"
+                  title={label}
+                  aria-label={label}
+                  onClick={() => setIcon(key)}
+                  className={`flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] border transition ${
+                    icon === key
+                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" strokeWidth={1.65} />
+                </button>
+              ))}
+            </div>
           </div>
 
           <div>

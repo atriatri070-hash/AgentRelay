@@ -17,6 +17,7 @@ import type { McpBridgeConfig } from '../api/client';
 import { getAgentVisual } from '../utils/agentStyle';
 import { CustomSelect } from './ui/Select';
 import { ModelCombobox } from './ui/Combobox';
+import { RoleIcon } from './ui/RoleIcon';
 
 interface McpBridgePanelProps {
   config: McpBridgeConfig | null;
@@ -106,7 +107,7 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
   const effectivePromptSnippet = useMemo(() => {
     if (!activeClient) return '';
     const roleSection = effectiveRole
-      ? `\n\n【本轮所戴角色帽子：${effectiveRole.icon} ${effectiveRole.name}】\n${effectiveRole.prompt}`
+      ? `\n\n【本轮所戴角色帽子：${effectiveRole.name}】\n${effectiveRole.prompt}`
       : '';
     const governanceSection =
       '\n\n【协作规范与行动简报要求】\n1. 请严格遵循公共区 .agent-hub/public/rules.md 中的项目代码规范与协作公约；\n2. 开始与结束时请清晰汇报「打算干什么（[INTENT: ...]）」和「实际干了什么（[DID: ...]：改了哪些文件、关键取舍与注意事项）」，方便控制塔人类指挥官与下一棒 Agent 无缝衔接。';
@@ -303,12 +304,24 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
                               label: activeAgentDefaultRole
                                 ? `默认（${activeAgentDefaultRole.name}）`
                                 : '默认',
-                              icon: activeAgentDefaultRole?.icon || undefined,
+                              icon: activeAgentDefaultRole ? (
+                                <RoleIcon
+                                  icon={activeAgentDefaultRole.icon}
+                                  roleId={activeAgentDefaultRole.id}
+                                  className="h-3.5 w-3.5 opacity-80"
+                                />
+                              ) : undefined,
                             },
                             ...availableRoles.map((role) => ({
                               value: role.id,
                               label: role.name,
-                              icon: role.icon || undefined,
+                              icon: (
+                                <RoleIcon
+                                  icon={role.icon}
+                                  roleId={role.id}
+                                  className="h-3.5 w-3.5 opacity-80"
+                                />
+                              ),
                               sublabel: role.summary || undefined,
                             })),
                           ]}
@@ -353,7 +366,7 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
                 <Wrench className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                 <span>已向桌面软件暴露的本地 MCP 工具（{config.tools.length} 个）</span>
               </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2 @4xl:grid-cols-3">
                 {config.tools.map((tool) => (
                   <div
                     key={tool.name}

@@ -588,7 +588,7 @@ export function useRelayStore() {
       pushToast({
         level: 'success',
         title: '已新增角色帽子',
-        message: `${created.icon} ${created.name} 已加入帽子库`,
+        message: `「${created.name}」已加入帽子库`,
       });
       return created;
     },
@@ -602,7 +602,7 @@ export function useRelayStore() {
       pushToast({
         level: 'success',
         title: '角色帽子已更新',
-        message: `${updated.icon} ${updated.name} 已保存`,
+        message: `「${updated.name}」已保存`,
       });
       return updated;
     },

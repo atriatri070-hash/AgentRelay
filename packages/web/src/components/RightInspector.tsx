@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Check,
@@ -10,12 +10,58 @@ import {
   FolderOpen,
   GitBranch,
   GitCompare,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   RefreshCw,
+  WrapText,
 } from 'lucide-react';
 import type { GitDiffResponse, HubFileNode } from '@agent-relay/shared';
 import { apiClient } from '../api/client';
 import { formatDateTime } from '../utils/agentStyle';
+
+const WIDTH_STORAGE_KEY = 'agent-relay:inspector-width';
+const WRAP_STORAGE_KEY = 'agent-relay:diff-wrap';
+const DEFAULT_WIDTH = 400;
+const MIN_WIDTH = 320;
+const SIDEBAR_WIDTH = 256;
+const MIN_MAIN_WIDTH = 320;
+const WIDE_RATIO = 0.58;
+
+function getMaxWidth(): number {
+  if (typeof window === 'undefined') return 960;
+  const available = window.innerWidth - SIDEBAR_WIDTH - MIN_MAIN_WIDTH;
+  return Math.max(MIN_WIDTH, Math.min(Math.floor(window.innerWidth * 0.72), available));
+}
+
+function clampWidth(w: number): number {
+  return Math.max(MIN_WIDTH, Math.min(Math.round(w), getMaxWidth()));
+}
+
+function loadSavedWidth(): number {
+  if (typeof window === 'undefined') return DEFAULT_WIDTH;
+  try {
+    const raw = window.localStorage.getItem(WIDTH_STORAGE_KEY);
+    if (raw) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= MIN_WIDTH) {
+        return clampWidth(parsed);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_WIDTH;
+}
+
+function loadSavedWrap(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(WRAP_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 interface RightInspectorProps {
   open: boolean;
@@ -42,6 +88,96 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   const [loadingFile, setLoadingFile] = useState(false);
   const [copied, setCopied] = useState(false);
   const [snapshotting, setSnapshotting] = useState(false);
+  const [width, setWidth] = useState<number>(loadSavedWidth);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isWide, setIsWide] = useState<boolean>(
+    () => typeof window !== 'undefined' && loadSavedWidth() >= Math.floor(window.innerWidth * 0.55),
+  );
+  const [wrapDiff, setWrapDiff] = useState<boolean>(loadSavedWrap);
+  const previousWidthRef = useRef<number>(
+    typeof window !== 'undefined' && width >= Math.floor(window.innerWidth * 0.55)
+      ? DEFAULT_WIDTH
+      : width,
+  );
+  const diffContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      setWidth((prev) => clampWidth(prev));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    if (!isDragging) {
+      try {
+        window.localStorage.setItem(WIDTH_STORAGE_KEY, String(width));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [width, isDragging]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(WRAP_STORAGE_KEY, wrapDiff ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [wrapDiff]);
+
+  const handleToggleWide = () => {
+    if (isWide) {
+      const restored = clampWidth(previousWidthRef.current || DEFAULT_WIDTH);
+      setWidth(restored);
+      setIsWide(false);
+    } else {
+      previousWidthRef.current = width;
+      const targetWide = clampWidth(Math.floor(window.innerWidth * WIDE_RATIO));
+      setWidth(targetWide);
+      setIsWide(true);
+    }
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDragging(true);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    const nextWidth = clampWidth(window.innerWidth - e.clientX);
+    setWidth(nextWidth);
+    const wideThreshold = Math.floor(window.innerWidth * 0.55);
+    setIsWide(nextWidth >= wideThreshold);
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isDragging) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setIsDragging(false);
+  };
+
+  const handleResetWidth = () => {
+    setWidth(DEFAULT_WIDTH);
+    setIsWide(false);
+  };
+
+  const handleScrollToDiffFile = (filePath: string) => {
+    const container = diffContainerRef.current;
+    if (!container) return;
+    const normalized = filePath.replace(/\\/g, '/');
+    const target = container.querySelector<HTMLElement>(
+      `[data-diff-file="${CSS.escape(normalized)}"]`,
+    );
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const diffTotals = useMemo(() => {
     if (!gitDiff) return { additions: 0, deletions: 0 };
@@ -88,10 +224,37 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   };
 
   return (
-    <aside className="flex h-full w-88 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] xl:w-96">
-      {/* Tab 栏与收起按钮 */}
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2.5">
-        <div className="flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--bg-input)] p-0.5">
+    <aside
+      style={{ width: `${width}px` }}
+      className={`relative flex h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] ${
+        isDragging ? 'select-none' : 'transition-[width] duration-150 ease-out'
+      }`}
+    >
+      {/* 左侧拖拽调宽手柄（支持鼠标与触控拖拽，双击恢复默认宽度） */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖拽调节检查器宽度"
+        title="拖拽调节宽度（双击恢复默认）"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDoubleClick={handleResetWidth}
+        className="group absolute inset-y-0 -left-1.5 z-20 flex w-3 cursor-col-resize touch-none items-center justify-center"
+      >
+        <div
+          className={`h-full w-0.5 transition-colors ${
+            isDragging
+              ? 'bg-[var(--accent-primary)]'
+              : 'bg-transparent group-hover:bg-[var(--accent-primary)]/70'
+          }`}
+        />
+      </div>
+
+      {/* Tab 栏与宽屏/收起按钮 */}
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
+        <div className="flex min-w-0 items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--bg-input)] p-0.5">
           <button
             type="button"
             onClick={() => setTab('hub')}
@@ -123,14 +286,30 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          title="收起检查器"
-          className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <PanelRightClose className="h-4 w-4" />
-        </button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={handleToggleWide}
+            title={isWide ? '恢复常规宽度' : '加宽面板（方便查看 Diff）'}
+            aria-label={isWide ? '恢复常规宽度' : '加宽面板'}
+            className={`rounded p-1 transition ${
+              isWide
+                ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {isWide ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            title="收起检查器"
+            aria-label="收起检查器"
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <PanelRightClose className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Tab 1: .agent-hub 文件树与只读预览 */}
@@ -215,6 +394,19 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => setWrapDiff((v) => !v)}
+                  title={wrapDiff ? '关闭自动换行（横向滚动）' : '开启自动换行（免左右滑动）'}
+                  className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] transition ${
+                    wrapDiff
+                      ? 'border-[var(--accent-primary)]/50 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <WrapText className="h-3 w-3" />
+                  换行
+                </button>
+                <button
+                  type="button"
                   onClick={() => void onRefreshGitDiff()}
                   className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 >
@@ -258,9 +450,11 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           {gitDiff?.files && gitDiff.files.length > 0 && (
             <div className="max-h-36 shrink-0 space-y-1 overflow-y-auto border-b border-[var(--border-subtle)] p-2">
               {gitDiff.files.map((f) => (
-                <div
+                <button
                   key={f.path}
-                  className="flex items-center justify-between gap-2 rounded px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                  type="button"
+                  onClick={() => handleScrollToDiffFile(f.path)}
+                  className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition hover:bg-[var(--bg-hover)]"
                 >
                   <span className="flex min-w-0 items-center gap-1.5 font-mono text-[var(--text-secondary)]">
                     <span className="rounded bg-[var(--bg-active)] px-1 text-[10px] text-[var(--text-primary)]">
@@ -274,13 +468,16 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                     <span className="text-[var(--diff-add-text)]">+{f.additions}</span>{' '}
                     <span className="text-[var(--diff-del-text)]">-{f.deletions}</span>
                   </span>
-                </div>
+                </button>
               ))}
             </div>
           )}
 
           {/* 红绿高亮 Diff 代码块 */}
-          <div className="flex-1 overflow-auto bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-5">
+          <div
+            ref={diffContainerRef}
+            className="flex-1 overflow-auto bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-5"
+          >
             {!gitDiff?.isGitRepo ? (
               <div className="py-10 text-center text-xs text-[var(--text-muted)]">
                 当前工作区未初始化 Git 仓库
@@ -290,27 +487,42 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                 工作区干净，暂无未提交变更
               </div>
             ) : (
-              gitDiff.rawDiff.split(/\r?\n/).map((line, idx) => {
-                let cls = 'text-[var(--text-secondary)]';
-                let bg = '';
-                if (line.startsWith('+') && !line.startsWith('+++')) {
-                  cls = 'text-[var(--diff-add-text)]';
-                  bg = 'bg-[var(--diff-add-bg)]';
-                } else if (line.startsWith('-') && !line.startsWith('---')) {
-                  cls = 'text-[var(--diff-del-text)]';
-                  bg = 'bg-[var(--diff-del-bg)]';
-                } else if (line.startsWith('@@')) {
-                  cls = 'text-[var(--diff-hunk-text)]';
-                  bg = 'bg-[var(--diff-hunk-bg)]';
-                } else if (line.startsWith('diff --git') || line.startsWith('index ')) {
-                  cls = 'font-semibold text-[var(--text-primary)]';
-                }
-                return (
-                  <div key={idx} className={`whitespace-pre px-1.5 ${cls} ${bg}`}>
-                    {line || ' '}
-                  </div>
-                );
-              })
+              <div className={wrapDiff ? 'w-full' : 'w-max min-w-full'}>
+                {gitDiff.rawDiff.split(/\r?\n/).map((line, idx) => {
+                  let cls = 'text-[var(--text-secondary)]';
+                  let bg = '';
+                  let diffFileAttr: string | undefined;
+                  if (line.startsWith('+') && !line.startsWith('+++')) {
+                    cls = 'text-[var(--diff-add-text)]';
+                    bg = 'bg-[var(--diff-add-bg)]';
+                  } else if (line.startsWith('-') && !line.startsWith('---')) {
+                    cls = 'text-[var(--diff-del-text)]';
+                    bg = 'bg-[var(--diff-del-bg)]';
+                  } else if (line.startsWith('@@')) {
+                    cls = 'text-[var(--diff-hunk-text)]';
+                    bg = 'bg-[var(--diff-hunk-bg)]';
+                  } else if (line.startsWith('diff --git ')) {
+                    cls = 'mt-2 font-semibold text-[var(--text-primary)]';
+                    const match = line.match(/^diff --git a\/.+ b\/(.+)$/);
+                    if (match) {
+                      diffFileAttr = match[1].replace(/^"|"$/g, '');
+                    }
+                  } else if (line.startsWith('index ')) {
+                    cls = 'font-semibold text-[var(--text-primary)]';
+                  }
+                  return (
+                    <div
+                      key={idx}
+                      data-diff-file={diffFileAttr}
+                      className={`${
+                        wrapDiff ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
+                      } px-1.5 ${cls} ${bg}`}
+                    >
+                      {line || ' '}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         </div>

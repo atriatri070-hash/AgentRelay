@@ -255,10 +255,12 @@ export const PublicSquare: React.FC<PublicSquareProps> = ({
         </div>
       )}
 
+      {/* 主内容统一滚动区：顶部规则面板 + 公共区消息流 */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
       {/* 顶部可编辑置顶共识 rules.md + 轻索引 INDEX.md + Token 节省与游标面板 */}
       {topPanelOpen && (
-        <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-5 py-3.5">
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-5 py-3.5">
+          <div className="grid grid-cols-1 gap-4 @3xl:grid-cols-2">
             {/* 左：置顶项目共识 rules.md */}
             <div className="flex flex-col rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)] p-3">
               <div className="mb-2 flex items-center justify-between">
@@ -354,9 +356,9 @@ export const PublicSquare: React.FC<PublicSquareProps> = ({
       )}
 
       {/* 中间公共区战报与广播流 */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto px-5 py-4">
+      <div className="space-y-2.5 px-5 py-4">
         {sortedMessages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center py-10 text-center text-xs text-[var(--text-muted)]">
+          <div className="flex min-h-[240px] flex-col items-center justify-center py-10 text-center text-xs text-[var(--text-muted)]">
             <Megaphone className="mb-2 h-8 w-8 opacity-40" />
             <p>公共区暂无战报或广播消息</p>
             <p className="mt-1">可以在下方发送一条全局置顶广播，或发起协同任务由 Agent 自动汇报。</p>
@@ -373,13 +375,14 @@ export const PublicSquare: React.FC<PublicSquareProps> = ({
           ))
         )}
       </div>
+      </div>
 
       {/* 底部全局广播输入框 */}
       <form
         onSubmit={handleSendBroadcast}
         className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3"
       >
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="flex flex-col gap-2 @lg:flex-row @lg:items-center">
           <input
             type="text"
             value={broadcastInput}

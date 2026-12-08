@@ -22,6 +22,7 @@ import {
   STEP_STATUS_META,
 } from '../utils/agentStyle';
 import { CustomSelect } from './ui/Select';
+import { RoleIcon } from './ui/RoleIcon';
 
 interface PipelineHeaderProps {
   runs: RunRecord[];
@@ -66,10 +67,10 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
     <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-3">
       {/* 顶部控制栏：历史任务切换 + 状态 + 暂停/继续/急停 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
           <History className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
 
-          <div className="w-72 max-w-[60vw]">
+          <div className="min-w-0 flex-1 max-w-72">
             <CustomSelect
               ariaLabel="切换历史任务"
               value={activeRun?.id ?? ''}
@@ -105,7 +106,7 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
           )}
 
           {activeRun && (
-            <span className="hidden items-center gap-2 text-[11px] text-[var(--text-muted)] xl:inline-flex">
+            <span className="hidden items-center gap-2 text-[11px] text-[var(--text-muted)] @3xl:inline-flex">
               {activeRun.mode === 'dynamic' && (
                 <span className="font-mono">
                   动态 {activeRun.hopsUsed}/{activeRun.maxHops} 跳
@@ -250,8 +251,10 @@ const StepNodePill: React.FC<{
           <span>{visual.label}</span>
           {partnerVisual && <span>⇄ {partnerVisual.short}</span>}
           {(roleIcon || roleName) && (
-            <span className="inline-flex items-center gap-0.5 rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
-              {roleIcon && <span>{roleIcon}</span>}
+            <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
+              {(roleIcon || step.roleId) && (
+                <RoleIcon icon={roleIcon} roleId={step.roleId} className="h-2.5 w-2.5 shrink-0" />
+              )}
               {roleName && <span className="max-w-[100px] truncate">{roleName}</span>}
             </span>
           )}

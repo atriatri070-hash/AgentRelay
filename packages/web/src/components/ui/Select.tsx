@@ -151,7 +151,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         disabled={disabled}
         onClick={() => !disabled && setOpen((prev) => !prev)}
         onKeyDown={handleKeyDown}
-        className={`flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] outline-none transition hover:border-[var(--border-strong)] focus:border-[var(--border-focus)] disabled:cursor-not-allowed disabled:opacity-50 ${
+        className={`flex w-full min-w-0 items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] outline-none transition hover:border-[var(--border-strong)] focus:border-[var(--border-focus)] disabled:cursor-not-allowed disabled:opacity-50 ${
           open ? 'border-[var(--border-focus)]' : ''
         } ${className}`}
       >

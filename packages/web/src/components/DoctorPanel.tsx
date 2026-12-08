@@ -160,7 +160,7 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
 
       <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
         {/* Node & Git 基础设施状态 */}
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 @2xl:grid-cols-3">
           <div className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5">
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
@@ -206,7 +206,7 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
         </div>
 
         {/* Agent 环境检测卡片 */}
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 @3xl:grid-cols-2">
           {(report?.checks ?? []).map((check) => (
             <DoctorCheckCard
               key={check.agentId}

@@ -223,7 +223,7 @@ export const App: React.FC = () => {
       />
 
       {/* 中间主工作区 */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <main className="@container flex min-w-0 flex-1 flex-col overflow-hidden">
         {store.navSection === 'mission' && (
           <PipelineHeader
             runs={store.runs}

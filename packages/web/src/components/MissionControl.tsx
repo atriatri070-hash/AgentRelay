@@ -45,6 +45,7 @@ import { RoleIcon } from './ui/RoleIcon';
 import { EventRow } from './mission/EventRow';
 import { ModelInput, StepRoleBadge, ToggleSwitch } from './mission/MissionWidgets';
 import { PipelineStepEditor } from './mission/PipelineStepEditor';
+import { PreflightPanel } from './mission/PreflightPanel';
 import { StepBriefCard } from './mission/StepBriefCard';
 import {
   areStepsEqual,
@@ -62,7 +63,9 @@ interface MissionControlProps {
   activeRun: RunRecord | null;
   workspacePath?: string;
   launcherExpanded: boolean;
+  focusPromptSignal?: number;
   onToggleLauncher: (open: boolean) => void;
+  onCloseRun?: () => void;
   onLaunchRun: (payload: CreateRunRequest) => Promise<RunRecord>;
   onResumeRun: (runId: string, payload: ResumeRunRequest) => Promise<RunRecord>;
   onSavePipeline?: (template: Omit<PipelineTemplate, 'builtin'>) => Promise<PipelineTemplate>;
@@ -76,7 +79,9 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   activeRun,
   workspacePath,
   launcherExpanded,
+  focusPromptSignal = 0,
   onToggleLauncher,
+  onCloseRun,
   onLaunchRun,
   onResumeRun,
   onSavePipeline,
@@ -112,7 +117,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [preflightRefreshTick, setPreflightRefreshTick] = useState<number>(0);
 
   const [eventFilter, setEventFilter] = useState<'all' | AgentEventType>('all');
-  const [rawLogsExpanded, setRawLogsExpanded] = useState<boolean>(false);
+  const [runDetailTab, setRunDetailTab] = useState<'overview' | 'logs'>('overview');
   const [earlierLog, setEarlierLog] = useState<{ runId: string; events: AgentEvent[]; before?: number }>();
   const [logLoading, setLogLoading] = useState(false);
   const [logError, setLogError] = useState<string | null>(null);
@@ -138,6 +143,16 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   };
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (focusPromptSignal <= 0) return;
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    window.requestAnimationFrame(() => {
+      promptTextareaRef.current?.focus();
+    });
+  }, [focusPromptSignal]);
 
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.id === selectedPipelineId) ?? null,
@@ -557,7 +572,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     modelFallbackPolicy !== 'strict';
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto bg-[var(--bg-canvas)]">
+    <div ref={scrollContainerRef} className="flex h-full flex-col overflow-y-auto bg-[var(--bg-canvas)]">
       {/* 可折叠任务发起台 */}
       <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
         <button
@@ -887,170 +902,22 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               </div>
             )}
 
-            {/* 发车预检 */}
-            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-xs shadow-[var(--shadow-card)]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-[var(--text-primary)]">发车预检</span>
-                  {preflight && (
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        preflight.canLaunch
-                          ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
-                          : 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
-                      }`}
-                    >
-                      {preflight.canLaunch ? '可以发车' : `存在 ${preflight.blockingReasons.length} 项阻塞`}
-                    </span>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={preflightLoading}
-                  onClick={() => setPreflightRefreshTick((t) => t + 1)}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                >
-                  <RotateCcw className={`h-3 w-3 ${preflightLoading ? 'animate-spin' : ''}`} />
-                  {preflightLoading ? '预检中…' : '刷新预检'}
-                </button>
-              </div>
-
-              {preflightError && (
-                <div className="mt-2 text-[11px] text-[var(--status-danger)]">{preflightError}</div>
-              )}
-
-              {preflight?.dynamicNote && (
-                <div className="mt-2 rounded bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
-                  {preflight.dynamicNote}
-                </div>
-              )}
-
-              {preflight && preflight.steps.length > 0 && (
-                <div className="mt-2 space-y-1.5">
-                  {preflight.steps.map((sc) => {
-                    const currentRes = preflightResolutions[sc.stepId];
-                    const isSkipped = currentRes?.action === 'skip' || sc.status === 'skipped';
-                    return (
-                      <div
-                        key={sc.stepId}
-                        className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-[11px]"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-[var(--text-primary)]">{sc.stepName}</span>
-                            <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                              {sc.effectiveAgentName}
-                              {sc.effectiveAgentId !== sc.originalAgentId ? `（替换自 ${sc.originalAgentId}）` : ''}
-                            </span>
-                            {sc.requestedModel && (
-                              <span className="rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--accent-primary)]">
-                                {sc.requestedModel}
-                                {sc.strictModel ? ' · 严格' : ''}
-                              </span>
-                            )}
-                            {sc.readiness && !isSkipped && !simulationMode && (
-                              <span className="text-[10px] text-[var(--text-muted)]">
-                                账户：{sc.readiness.accountExecution.status === 'verified' ? '已验证' : sc.readiness.accountExecution.status === 'failed' ? '验证失败' : '未验证'}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {sc.optional && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setPreflightResolutions((prev) => {
-                                    const next = { ...prev };
-                                    if (isSkipped) {
-                                      delete next[sc.stepId];
-                                    } else {
-                                      next[sc.stepId] = { stepId: sc.stepId, action: 'skip' };
-                                    }
-                                    return next;
-                                  })
-                                }
-                                className="rounded border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                              >
-                                {isSkipped ? '恢复执行' : '跳过可选步骤'}
-                              </button>
-                            )}
-                            {!isSkipped && sc.allowAgentSubstitution && sc.suggestedSubstituteAgentIds.length > 0 && (sc.status === 'blocked' || currentRes?.action === 'substitute') && (
-                              <div className="w-40">
-                                <CustomSelect
-                                  ariaLabel={`替换 ${sc.stepName} 的 Agent`}
-                                  value={currentRes?.action === 'substitute' ? currentRes.agentId ?? '' : ''}
-                                  onChange={(nextId) => {
-                                    setPreflightResolutions((prev) => {
-                                      const next = { ...prev };
-                                      if (!nextId) {
-                                        delete next[sc.stepId];
-                                      } else {
-                                        next[sc.stepId] = { stepId: sc.stepId, action: 'substitute', agentId: nextId };
-                                      }
-                                      return next;
-                                    });
-                                  }}
-                                  className="py-0.5 text-[11px]"
-                                  options={[
-                                    { value: '', label: '选择备选 Agent…' },
-                                    ...sc.suggestedSubstituteAgentIds.map((aid) => {
-                                      const ag = agents.find((a) => a.id === aid);
-                                      return {
-                                        value: aid,
-                                        label: `替换为 ${ag?.name ?? aid}`,
-                                      };
-                                    }),
-                                  ]}
-                                />
-                              </div>
-                            )}
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                sc.status === 'ready'
-                                  ? 'bg-[var(--status-success-soft)] text-[var(--status-success)]'
-                                  : sc.status === 'skipped'
-                                    ? 'bg-[var(--bg-active)] text-[var(--text-secondary)]'
-                                    : sc.status === 'warning'
-                                      ? 'bg-[var(--status-warning-soft)] text-[var(--status-warning)]'
-                                      : 'bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
-                              }`}
-                            >
-                              {sc.status === 'ready'
-                                ? '就绪'
-                                : sc.status === 'skipped'
-                                  ? '已跳过'
-                                  : sc.status === 'warning'
-                                    ? '可运行（有提示）'
-                                    : '阻塞'}
-                            </span>
-                          </div>
-                        </div>
-
-                        {sc.blockingReasons.length > 0 && (
-                          <div className="mt-1 space-y-0.5 text-[10px] text-[var(--status-danger)]">
-                            {sc.blockingReasons.map((r, i) => (
-                              <div key={i}>• {r}</div>
-                            ))}
-                          </div>
-                        )}
-                        {sc.blockingReasons.length === 0 && sc.warnings.length > 0 && (
-                          <div className="mt-1 space-y-0.5 text-[10px] text-[var(--status-warning)]">
-                            {sc.warnings.map((w, i) => (
-                              <div key={i}>• {w}</div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            {/* 发车预检（精简异常优先模式） */}
+            <PreflightPanel
+              preflight={preflight}
+              loading={preflightLoading}
+              error={preflightError}
+              simulationMode={simulationMode}
+              agents={agents}
+              resolutions={preflightResolutions}
+              onChangeResolutions={setPreflightResolutions}
+              onRefresh={() => setPreflightRefreshTick((t) => t + 1)}
+            />
 
             {/* Claude 风格任务输入卡 */}
             <div className="rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)] transition focus-within:border-[var(--border-focus)]">
               <textarea
+                ref={promptTextareaRef}
                 rows={2}
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
@@ -1094,56 +961,8 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         )}
       </div>
 
-      {/* 实时事件流过滤栏 */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-2">
-        <div className="flex items-center gap-1.5 overflow-x-auto text-xs">
-          {(
-            [
-              ['all', '全部日志'],
-              ['activity', '行动简报'],
-              ['reconnect', `重连 (${runTelemetry?.reconnectCount ?? reconnectEvents.length})`],
-              ['message', '对话消息'],
-              ['tool_call', '工具调用'],
-              ['file_changed', '文件变更'],
-              ['need_human', '人工介入'],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => {
-                setEventFilter(key);
-                setRawLogsExpanded(true);
-              }}
-              className={`rounded-full px-2.5 py-1 text-[11px] transition ${
-                eventFilter === key
-                  ? 'bg-[var(--bg-active)] font-medium text-[var(--text-primary)]'
-                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        {activeRun && (
-          <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
-            <button
-              type="button"
-              onClick={() => setRawLogsExpanded((v) => !v)}
-              className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-            >
-              {rawLogsExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-              {rawLogsExpanded ? '收起原始日志' : `展开原始日志 (${Math.max(runTelemetry?.logEventCount ?? 0, logEvents.length)})`}
-            </button>
-            <span>
-              已加载：{filteredEvents.length} / {logEvents.length}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* 实时执行事件流 + 人工介入审批卡 */}
+      {/* 任务执行详情（总览卡 + 原地双 Tab：步骤概览 / 原始日志 + 人工介入审批卡） */}
+      {(activeRun || !launcherExpanded) && (
       <div className="flex-1 space-y-3 px-5 py-4">
         {!activeRun ? (
           <div className="flex min-h-[240px] flex-col items-center justify-center py-12 text-center">
@@ -1151,10 +970,10 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               <Bot className="h-6 w-6" />
             </div>
             <h3 className="mt-3 text-sm font-semibold text-[var(--text-primary)]">
-              控制塔已就绪，等待发起首个协同任务
+              控制塔已就绪，等待发起新任务
             </h3>
             <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-muted)]">
-              上方可选择「预设流水线」或「AI 动态委派」，开启演练模式即可零成本体验多 Agent 接力、打回与外交官纠偏。
+              点击上方「+ 新任务」或展开「发起任务」即可开始；历史运行记录可随时在左上角下拉框切换查看。
             </p>
           </div>
         ) : (
@@ -1183,7 +1002,20 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     任务级统计（套餐余额见账户面板）
                   </span>
                 </div>
-                <span>{formatTime(activeRun.createdAt)}</span>
+                <div className="flex items-center gap-2">
+                  <span>{formatTime(activeRun.createdAt)}</span>
+                  {onCloseRun && (
+                    <button
+                      type="button"
+                      onClick={onCloseRun}
+                      title="关闭当前任务详情（可在左上角历史下拉框随时重新打开）"
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                    >
+                      <XCircle className="h-3 w-3" />
+                      关闭
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="mt-1.5 text-xs leading-relaxed text-[var(--text-primary)]">
                 <span className="mr-2 rounded bg-[var(--accent-primary-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
@@ -1211,9 +1043,10 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setEventFilter('reconnect');
-                        setRawLogsExpanded(true);
+                        setEventFilter(runTelemetry.reconnectCount > 0 ? 'reconnect' : 'all');
+                        setRunDetailTab('logs');
                       }}
+                      title="切换到原始日志标签页"
                       className="rounded bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 text-left transition hover:bg-[var(--bg-hover)]"
                     >
                       <div className="text-[10px] text-[var(--text-muted)]">底层重连 / 原始日志</div>
@@ -1255,103 +1088,136 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               })()}
             </div>
 
-            {/* 步骤执行与帽子/行动简报概览卡片（默认主视图） */}
-            {activeRun.steps.length > 0 && (
-              <div className="grid grid-cols-1 gap-2 @2xl:grid-cols-2">
-                {activeRun.steps.map((step) => (
-                  <StepBriefCard
-                    key={step.id}
-                    step={step}
-                    turns={(activeRun.turns ?? []).filter((t) => t.stepId === step.id)}
-                    agents={agents}
-                    roles={roles}
-                    onOpenHubFile={(relPath) => void openHubFilePreview(relPath)}
-                  />
-                ))}
-              </div>
-            )}
-
-            {viewerFile && (
-              <div className="rounded-[var(--radius-md)] border border-[var(--accent-primary)]/45 bg-[var(--bg-surface)] p-3.5 text-xs">
-                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <span className="truncate font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
-                    .agent-hub/{viewerFile.relPath}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setViewerFile(null)}
-                    className="rounded border border-[var(--border-default)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  >
-                    关闭原文
-                  </button>
-                </div>
-                {viewerFile.loading ? (
-                  <div className="py-4 text-center text-[var(--text-muted)]">正在加载完整交接原文…</div>
-                ) : viewerFile.error ? (
-                  <div className="py-3 text-[var(--status-danger)]">{viewerFile.error}</div>
-                ) : (
-                  <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
-                    {viewerFile.content}
-                  </pre>
-                )}
-              </div>
-            )}
-
-            {activeRun.status === 'waiting_worker' && activeRun.humanPrompt && (
-              <p role="status" className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-xs">
-                {activeRun.humanPrompt}
-              </p>
-            )}
-
-            {/* 可折叠原始日志与重连明细区 */}
-            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/50">
-              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
+            {/* 任务详情原地切换 Tab：步骤概览 / 原始日志 */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 text-xs">
                 <button
                   type="button"
-                  onClick={() => setRawLogsExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]"
+                  onClick={() => setRunDetailTab('overview')}
+                  className={`inline-flex items-center gap-1.5 rounded px-3 py-1 font-medium transition ${
+                    runDetailTab === 'overview'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
                 >
-                  {rawLogsExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                  <span>
-                    原始日志与事件流（{eventFilter === 'reconnect' ? `重连 ${filteredEvents.length} 条` : `${Math.max(runTelemetry?.logEventCount ?? 0, logEvents.length)} 条`}）
+                  <span>步骤概览</span>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                    {activeRun.steps.length}
                   </span>
                 </button>
-                <div className="flex items-center gap-2 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEventFilter('reconnect');
-                      setRawLogsExpanded(true);
-                    }}
-                    className="rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  >
-                    仅看重连 ({runTelemetry?.reconnectCount ?? reconnectEvents.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEventFilter('all');
-                      setRawLogsExpanded((v) => !v);
-                    }}
-                    className="rounded border border-[var(--border-default)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  >
-                    {rawLogsExpanded ? '收起日志' : '展开全部日志'}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setRunDetailTab('logs')}
+                  className={`inline-flex items-center gap-1.5 rounded px-3 py-1 font-medium transition ${
+                    runDetailTab === 'logs'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-[var(--shadow-card)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <span>原始日志</span>
+                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                    {Math.max(runTelemetry?.logEventCount ?? 0, logEvents.length)}
+                  </span>
+                </button>
               </div>
+              {runDetailTab === 'logs' && (
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  匹配 {filteredEvents.length} / 已加载 {logEvents.length} 条
+                </span>
+              )}
+            </div>
 
-              {rawLogsExpanded && (
-                <div className="space-y-2 border-t border-[var(--border-subtle)] p-3">
+            {runDetailTab === 'overview' ? (
+              <>
+                {/* 步骤执行与帽子/行动简报概览卡片 */}
+                {activeRun.steps.length > 0 && (
+                  <div className="grid grid-cols-1 gap-2 @2xl:grid-cols-2">
+                    {activeRun.steps.map((step) => (
+                      <StepBriefCard
+                        key={step.id}
+                        step={step}
+                        turns={(activeRun.turns ?? []).filter((t) => t.stepId === step.id)}
+                        agents={agents}
+                        roles={roles}
+                        onOpenHubFile={(relPath) => void openHubFilePreview(relPath)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {viewerFile && (
+                  <div className="rounded-[var(--radius-md)] border border-[var(--accent-primary)]/45 bg-[var(--bg-surface)] p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+                      <span className="truncate font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
+                        .agent-hub/{viewerFile.relPath}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setViewerFile(null)}
+                        className="rounded border border-[var(--border-default)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      >
+                        关闭原文
+                      </button>
+                    </div>
+                    {viewerFile.loading ? (
+                      <div className="py-4 text-center text-[var(--text-muted)]">正在加载完整交接原文…</div>
+                    ) : viewerFile.error ? (
+                      <div className="py-3 text-[var(--status-danger)]">{viewerFile.error}</div>
+                    ) : (
+                      <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded bg-[var(--bg-code)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+                        {viewerFile.content}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              /* 原始日志面板：筛选条紧贴列表正上方，点击原地实时反馈 */
+              <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-1 text-xs">
+                    {(
+                      [
+                        ['all', '全部日志'],
+                        ['activity', '行动简报'],
+                        ['reconnect', `重连 (${runTelemetry?.reconnectCount ?? reconnectEvents.length})`],
+                        ['message', '对话消息'],
+                        ['tool_call', '工具调用'],
+                        ['file_changed', '文件变更'],
+                        ['need_human', '人工介入'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setEventFilter(key)}
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] transition ${
+                          eventFilter === key
+                            ? 'bg-[var(--accent-primary-soft)] font-medium text-[var(--accent-primary)]'
+                            : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                   {canLoadEarlier && (
-                    <button type="button" onClick={() => void loadEarlier()} disabled={logLoading}
-                      className="rounded border border-[var(--border-default)] px-3 py-1 text-xs disabled:opacity-50">
-                      {logLoading ? '加载中' : '加载更早的日志'}
+                    <button
+                      type="button"
+                      onClick={() => void loadEarlier()}
+                      disabled={logLoading}
+                      className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:text-[var(--text-primary)] disabled:opacity-50"
+                    >
+                      {logLoading ? '加载中…' : '加载更早日志'}
                     </button>
                   )}
+                </div>
+
+                <div className="space-y-2 p-3">
                   {logError && <p role="alert" className="text-xs text-[var(--status-danger)]">{logError}</p>}
                   {filteredEvents.length === 0 ? (
-                    <div className="rounded-[var(--radius-md)] border border-dashed border-[var(--border-default)] py-6 text-center text-xs text-[var(--text-muted)]">
-                      暂无匹配的日志事件
+                    <div className="rounded-[var(--radius-sm)] border border-dashed border-[var(--border-default)] py-8 text-center text-xs text-[var(--text-muted)]">
+                      当前筛选条件下暂无日志事件
                     </div>
                   ) : (
                     filteredEvents.map((ev) => {
@@ -1368,8 +1234,14 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     })
                   )}
                 </div>
-              )}
-            </div>
+              </div>
+            )}
+
+            {activeRun.status === 'waiting_worker' && activeRun.humanPrompt && (
+              <p role="status" className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-xs">
+                {activeRun.humanPrompt}
+              </p>
+            )}
 
             {/* 人工介入审批卡片（waiting_human） */}
             {activeRun.status === 'waiting_human' && (
@@ -1508,6 +1380,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
           </>
         )}
       </div>
+      )}
     </div>
   );
 };

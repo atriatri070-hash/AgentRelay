@@ -23,6 +23,7 @@ export const App: React.FC = () => {
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
+  const [newTaskSignal, setNewTaskSignal] = useState(0);
   const [shutdownSubmitting, setShutdownSubmitting] = useState(false);
   const [shutdownState, setShutdownState] = useState<ShutdownState>('idle');
 
@@ -231,7 +232,11 @@ export const App: React.FC = () => {
             agents={store.agents}
             roles={store.roles}
             onSelectRun={(id) => store.setActiveRunId(id)}
-            onNewTaskClick={() => setLauncherExpanded(true)}
+            onNewTaskClick={() => {
+              store.setActiveRunId(null);
+              setLauncherExpanded(true);
+              setNewTaskSignal((n) => n + 1);
+            }}
             onPauseRun={store.pauseRun}
             onResumeRun={(id) => store.resumeRun(id, { action: 'approve' })}
             onCancelRun={store.cancelRun}
@@ -247,7 +252,9 @@ export const App: React.FC = () => {
               activeRun={store.activeRun}
               workspacePath={store.workspace?.currentPath}
               launcherExpanded={launcherExpanded}
+              focusPromptSignal={newTaskSignal}
               onToggleLauncher={setLauncherExpanded}
+              onCloseRun={() => store.setActiveRunId(null)}
               onLaunchRun={store.launchRun}
               onResumeRun={store.resumeRun}
               onSavePipeline={store.savePipeline}

@@ -88,7 +88,17 @@ export function useRelayStore() {
   const [pipelines, setPipelines] = useState<PipelineTemplate[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [standbyWorkers, setStandbyWorkers] = useState<StandbyWorkerInfo[]>([]);
-  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeRunId, setActiveRunIdState] = useState<string | null>(null);
+  const runSelectionInitializedRef = useRef(false);
+  const userClearedRunRef = useRef(false);
+
+  const setActiveRunId = useCallback((next: string | null | ((prev: string | null) => string | null)) => {
+    setActiveRunIdState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      userClearedRunRef.current = resolved === null;
+      return resolved;
+    });
+  }, []);
   const [hub, setHub] = useState<HubOverview | null>(null);
   const [directMessages, setDirectMessages] = useState<Record<string, DirectMessage[]>>({});
   const [activeDirectChannelId, setActiveDirectChannelId] = useState<string | null>(null);
@@ -233,7 +243,22 @@ export function useRelayStore() {
             return live && live.updatedAt > snapshot.updatedAt ? live : snapshot;
           });
         });
-        setActiveRunId((prev) => (prev && runList.some((r) => r.id === prev) ? prev : runList[0]?.id ?? null));
+        setActiveRunIdState((prev) => {
+          if (prev && runList.some((r) => r.id === prev)) return prev;
+          if (!runSelectionInitializedRef.current) {
+            runSelectionInitializedRef.current = true;
+            const live = runList.find(
+              (r) =>
+                r.status === 'running' ||
+                r.status === 'waiting_human' ||
+                r.status === 'waiting_worker' ||
+                r.status === 'paused' ||
+                r.status === 'pausing',
+            );
+            return live?.id ?? null;
+          }
+          return null;
+        });
       }
       if (hubOverview) {
         setHub(hubOverview);
@@ -303,8 +328,11 @@ export function useRelayStore() {
           case 'run:updated': {
             const run = envelope.payload as RunRecord;
             setRuns((prev) => upsertRun(prev, run));
-            if (run.status === 'running' || run.status === 'waiting_worker' || run.status === 'waiting_human') {
-              setActiveRunId((prev) => prev || run.id);
+            if (
+              !userClearedRunRef.current &&
+              (run.status === 'running' || run.status === 'waiting_worker' || run.status === 'waiting_human')
+            ) {
+              setActiveRunIdState((prev) => prev || run.id);
             }
             if (run.status === 'completed' || run.status === 'waiting_human' || run.status === 'failed') {
               void refreshGitDiff();
@@ -425,7 +453,7 @@ export function useRelayStore() {
   }, [activeDirectChannelId, loadDirectChannel]);
 
   const activeRun = useMemo(
-    () => runs.find((r) => r.id === activeRunId) ?? runs[0] ?? null,
+    () => (activeRunId ? runs.find((r) => r.id === activeRunId) ?? null : null),
     [runs, activeRunId],
   );
 

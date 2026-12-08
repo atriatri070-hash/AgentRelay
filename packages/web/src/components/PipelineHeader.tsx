@@ -75,7 +75,7 @@ export const PipelineHeader: React.FC<PipelineHeaderProps> = ({
               ariaLabel="切换历史任务"
               value={activeRun?.id ?? ''}
               onChange={(val) => val && onSelectRun(val)}
-              placeholder="暂无运行记录"
+              placeholder={runs.length === 0 ? '暂无运行记录' : `历史任务（共 ${runs.length} 条）`}
               disabled={runs.length === 0}
               menuMinWidth={320}
               className="bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"

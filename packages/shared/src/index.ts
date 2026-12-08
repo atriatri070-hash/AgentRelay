@@ -26,6 +26,15 @@ export interface RunHandoffRecord {
   updatedAt: string;
 }
 
+export type AgentPermissionLevel = 'full' | 'workspace' | 'readonly' | 'default';
+
+export const DEFAULT_AGENT_SYSTEM_PROMPT = [
+  '【跨任务通用底线】',
+  '1. 优先阅读 `.agent-hub/INDEX.md` 与公共区增量消息，按需读取详情文件，遵守 `.agent-hub/public/rules.md`。',
+  '2. 具体职责与输出风格以本轮所戴「角色帽子」为准；所有结论与改动需落到具体文件与可执行事实，禁止空话套话。',
+  '3. 回复中按需附带行动简报与协议标记：[INTENT: ...]、[DID: ...]、[DONE]、[LGTM]、[CHANGES_REQUESTED]、[HANDOFF @agentId: 原因] 或 [NEED_HUMAN: 问题]。',
+].join('\n');
+
 export interface AgentConfig {
   id: AgentId;
   name: string;
@@ -40,6 +49,8 @@ export interface AgentConfig {
   command: string;
   /** Extra CLI args template; supports {{prompt}}, {{workspace}}, {{model}} */
   argsTemplate: string[];
+  /** CLI execution permission / sandbox level (defaults to 'full' for built-in CLI agents) */
+  permissionLevel?: AgentPermissionLevel;
   /** Optional API endpoint for openai-compat driver */
   apiBaseUrl?: string;
   /** Optional API key environment variable name */

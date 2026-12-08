@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
-import { isModelId } from '@agent-relay/shared';
+import { DEFAULT_AGENT_SYSTEM_PROMPT, isModelId } from '@agent-relay/shared';
 import type { AgentEvent, RunEventPage } from '@agent-relay/shared';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
   AgentConfig,
   AgentId,
+  AgentPermissionLevel,
   BuiltinAgentId,
   PipelineTemplate,
   RolePreset,
@@ -183,16 +184,12 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     badge: 'AGY',
     command: 'agy',
     argsTemplate: ['-p', '{{prompt}}', '--output-format', 'stream-json'],
+    permissionLevel: 'full',
     cooldownMs: 1500,
     timeoutMs: 180_000,
     defaultRoleId: 'translator',
     mode: 'real',
-    systemPrompt: [
-      '【跨任务通用底线】',
-      '1. 优先阅读 `.agent-hub/INDEX.md` 与公共区增量消息，按需读取详情，节省上下文 Token。',
-      '2. 用直白清晰的中文沟通；与 Codex / GPT 对线时拦截泛泛安全套话，要求落到具体文件与行号的可执行改动。',
-      '3. 输出结尾按需附带协议标记：[DONE]、[LGTM]、[CHANGES_REQUESTED]、[HANDOFF @agentId: 原因] 或 [NEED_HUMAN: 问题]。',
-    ].join('\n'),
+    systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
   {
     id: 'claude',
@@ -207,16 +204,12 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     badge: 'CLD',
     command: 'claude',
     argsTemplate: ['-p', '{{prompt}}', '--output-format', 'stream-json'],
+    permissionLevel: 'full',
     cooldownMs: 2500,
     timeoutMs: 300_000,
     defaultRoleId: 'frontend-aesthetic',
     mode: 'real',
-    systemPrompt: [
-      '【跨任务通用底线】',
-      '1. 先查看 `.agent-hub/INDEX.md` 与未读公共区消息，再按需读取目标源码与相关文档。',
-      '2. 保持最小且完整的变更集，遵守既有类型契约与代码风格，具体任务职责以当前所戴角色帽子为准。',
-      '3. 输出结尾附带协议标记：[DONE]、[LGTM]、[CHANGES_REQUESTED]、[HANDOFF @agentId: 原因] 或 [NEED_HUMAN: 问题]。',
-    ].join('\n'),
+    systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
   {
     id: 'codex',
@@ -231,16 +224,12 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     badge: 'CDX',
     command: 'codex',
     argsTemplate: ['exec', '{{prompt}}'],
+    permissionLevel: 'full',
     cooldownMs: 3000,
     timeoutMs: 240_000,
     defaultRoleId: 'backend',
     mode: 'real',
-    systemPrompt: [
-      '【跨任务通用底线】',
-      '1. 严禁输出泛泛安全空话或免责套话，所有结论与建议必须具体到文件路径、符号/行号与可执行代码。',
-      '2. 具体任务职责以本轮所戴角色帽子为准（如后端工程 / 务实审查 / 安全审计），不要擅自偏离。',
-      '3. 输出结尾附带协议标记：[DONE]、[LGTM]、[CHANGES_REQUESTED]、[HANDOFF @agentId: 原因] 或 [NEED_HUMAN: 问题]。',
-    ].join('\n'),
+    systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
   {
     id: 'deepseek',
@@ -255,15 +244,12 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     badge: 'DSK',
     command: 'deepseek',
     argsTemplate: ['--prompt', '{{prompt}}'],
+    permissionLevel: 'full',
     cooldownMs: 2000,
     timeoutMs: 240_000,
     defaultRoleId: 'test-refactor',
     mode: 'real',
-    systemPrompt: [
-      '【跨任务通用底线】',
-      '1. 基于 `.agent-hub/INDEX.md` 与当前 Git Diff 定位上下文，结论与测试均需可重复验证。',
-      '2. 具体任务职责以本轮所戴角色帽子为准；输出结尾附带 [DONE]、[LGTM]、[CHANGES_REQUESTED] 或 [NEED_HUMAN: 问题]。',
-    ].join('\n'),
+    systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
 ];
 
@@ -744,6 +730,13 @@ export class ConfigStore {
     return BUILTIN_IDS.has(id);
   }
 
+  private static parsePermissionLevel(value: unknown, fallback?: AgentPermissionLevel): AgentPermissionLevel | undefined {
+    if (value === 'full' || value === 'workspace' || value === 'readonly' || value === 'default') {
+      return value;
+    }
+    return fallback;
+  }
+
   public createAgent(input: Partial<AgentConfig> & { id?: string; name: string }): AgentConfig {
     const rawId = input.id?.trim();
     const slugFromName = input.name
@@ -769,15 +762,17 @@ export class ConfigStore {
       badge: (input.badge || id.slice(0, 3)).toUpperCase(),
       command: input.command?.trim() || (driver === 'openai-compat' ? 'http' : id),
       argsTemplate: Array.isArray(input.argsTemplate) ? [...input.argsTemplate] : ['{{prompt}}'],
+      permissionLevel: ConfigStore.parsePermissionLevel(
+        input.permissionLevel,
+        driver === 'openai-compat' || driver === 'standby-bridge' ? undefined : 'full',
+      ),
       apiBaseUrl: input.apiBaseUrl,
       apiKeyEnv: ConfigStore.parseApiKeyEnv(input.apiKeyEnv),
       model: ConfigStore.parseModel(input.model),
       availableModels: ConfigStore.parseModels(input.availableModels),
       cooldownMs: typeof input.cooldownMs === 'number' && input.cooldownMs >= 0 ? input.cooldownMs : 1500,
       timeoutMs: typeof input.timeoutMs === 'number' && input.timeoutMs >= 1000 ? input.timeoutMs : 180_000,
-      systemPrompt:
-        input.systemPrompt?.trim() ||
-        '请先阅读 .agent-hub/INDEX.md 与未读公共区消息，完成任务后在末尾输出 [DONE] 或 [HANDOFF @agentId: 原因]。',
+      systemPrompt: input.systemPrompt?.trim() || DEFAULT_AGENT_SYSTEM_PROMPT,
       defaultRoleId: input.defaultRoleId?.trim() || undefined,
       mode: input.mode ?? 'real',
     };
@@ -796,6 +791,10 @@ export class ConfigStore {
     const updated: AgentConfig = {
       ...current,
       ...patch,
+      permissionLevel:
+        'permissionLevel' in patch
+          ? ConfigStore.parsePermissionLevel(patch.permissionLevel, current.permissionLevel)
+          : current.permissionLevel,
       model: 'model' in patch ? ConfigStore.parseModel(patch.model) : current.model,
       availableModels: 'availableModels' in patch ? ConfigStore.parseModels(patch.availableModels) : current.availableModels,
       apiKeyEnv: 'apiKeyEnv' in patch ? ConfigStore.parseApiKeyEnv(patch.apiKeyEnv) : current.apiKeyEnv,

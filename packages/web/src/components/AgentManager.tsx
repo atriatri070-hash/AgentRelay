@@ -5,11 +5,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Edit3,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
+  Shield,
   SlidersHorizontal,
   Sparkles,
   Tag,
@@ -17,12 +20,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type {
-  AgentConfig,
-  AgentExecutionMode,
-  AgentModelDiscoveryResponse,
-  RolePreset,
-  StandbyWorkerInfo,
+import {
+  DEFAULT_AGENT_SYSTEM_PROMPT,
+  type AgentConfig,
+  type AgentExecutionMode,
+  type AgentModelDiscoveryResponse,
+  type AgentPermissionLevel,
+  type RolePreset,
+  type StandbyWorkerInfo,
 } from '@agent-relay/shared';
 import { apiClient, type CreateAgentPayload, type CreateRolePayload } from '../api/client';
 import { getAgentVisual } from '../utils/agentStyle';
@@ -178,6 +183,24 @@ export const AgentManager: React.FC<AgentManagerProps> = ({
   );
 };
 
+const PERMISSION_OPTIONS: Array<{
+  value: AgentPermissionLevel;
+  label: string;
+  hint: string;
+}> = [
+  { value: 'full', label: '最高权限', hint: '免审批跳过沙箱，自由读写文件、执行命令与联网（推荐自动化接力）' },
+  { value: 'workspace', label: '工作区可写', hint: '自动放行工作区内文件编辑与常见命令' },
+  { value: 'readonly', label: '安全只读', hint: '仅允许读取与分析规划，不直接改写文件' },
+  { value: 'default', label: '跟随 CLI 默认', hint: '不额外注入权限参数，完全按本机 CLI 配置执行' },
+];
+
+const PERMISSION_LABEL: Record<AgentPermissionLevel, string> = {
+  full: '最高权限',
+  workspace: '工作区可写',
+  readonly: '安全只读',
+  default: '跟随默认',
+};
+
 const AgentEditorCard: React.FC<{
   agent: AgentConfig;
   roles: RolePreset[];
@@ -188,6 +211,9 @@ const AgentEditorCard: React.FC<{
 }> = ({ agent, roles, workspacePath, standbyWorkers, onSave, onDelete }) => {
   const [command, setCommand] = useState(agent.command);
   const [argsText, setArgsText] = useState(agent.argsTemplate.join(' '));
+  const [permissionLevel, setPermissionLevel] = useState<AgentPermissionLevel>(
+    agent.permissionLevel ?? 'full',
+  );
   const [mode, setMode] = useState<AgentExecutionMode>(agent.mode);
   const [defaultRoleId, setDefaultRoleId] = useState(agent.defaultRoleId ?? '');
   const [cooldownMs, setCooldownMs] = useState(agent.cooldownMs);
@@ -207,10 +233,12 @@ const AgentEditorCard: React.FC<{
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
   const [modelFilter, setModelFilter] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState(false);
 
   useEffect(() => {
     setCommand(agent.command);
     setArgsText(agent.argsTemplate.join(' '));
+    setPermissionLevel(agent.permissionLevel ?? 'full');
     setMode(agent.mode);
     setDefaultRoleId(agent.defaultRoleId ?? '');
     setCooldownMs(agent.cooldownMs);
@@ -225,12 +253,18 @@ const AgentEditorCard: React.FC<{
   }, [agent]);
 
   const visual = getAgentVisual(agent.id, [agent]);
+  const supportsCliPermissions =
+    !standby &&
+    (agent.driver === 'antigravity-cli' ||
+      agent.driver === 'claude-cli' ||
+      agent.driver === 'codex-cli');
 
   const saveConfiguration = async (activateDesktop = false) => {
     await onSave(agent.id, {
       driver: activateDesktop || standby ? 'standby-bridge' : agent.id === 'antigravity' && agent.driver === 'standby-bridge' ? 'antigravity-cli' : agent.driver,
       command: command.trim(),
       argsTemplate: argsText.trim().split(/\s+/).filter(Boolean),
+      permissionLevel,
       mode: activateDesktop ? 'real' : mode,
       defaultRoleId: defaultRoleId || undefined,
       cooldownMs: Number(cooldownMs) || 0,
@@ -633,25 +667,59 @@ const AgentEditorCard: React.FC<{
         </p>
       )}
 
+      {/* CLI 权限级别一键选择（适用于 agy / claude / codex 原生 CLI） */}
+      {supportsCliPermissions && (
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 px-3 py-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
+            <Shield className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>CLI 权限</span>
+          </div>
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--bg-input)] p-0.5">
+            {PERMISSION_OPTIONS.map((opt) => {
+              const active = permissionLevel === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.hint}
+                  onClick={() => setPermissionLevel(opt.value)}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? 'bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* 低频参数折叠区 */}
       <div className="mt-3.5 border-t border-[var(--border-subtle)] pt-3">
         <button
           type="button"
           onClick={() => setAdvancedOpen((v) => !v)}
-          className="flex w-full items-center justify-between text-left text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+          className="flex w-full items-center justify-between gap-3 text-left text-xs text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
         >
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">
             {advancedOpen ? (
-              <ChevronDown className="h-3.5 w-3.5" />
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5" />
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
             )}
-            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
             <span>高级参数</span>
           </span>
-          <span className="truncate pl-4 font-mono text-[11px] text-[var(--text-muted)]">
-            {command} · {Math.round(timeoutMs / 1000)}s
-            {systemPrompt.trim() ? ` · 约束 ${systemPrompt.trim().length} 字` : ''}
+          <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-[var(--text-muted)]">
+            {supportsCliPermissions && (
+              <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 font-sans text-[10px] text-[var(--text-secondary)]">
+                {PERMISSION_LABEL[permissionLevel]}
+              </span>
+            )}
+            <span>超时 {Math.round(timeoutMs / 1000)}s</span>
           </span>
         </button>
 
@@ -659,9 +727,35 @@ const AgentEditorCard: React.FC<{
           <div className="mt-3.5 space-y-3.5">
             <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2 @4xl:grid-cols-4">
               <div>
-                <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-                  {agent.driver === 'openai-compat' ? '标识命令名' : 'CLI 命令 / 路径'}
-                </label>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <label className="text-[11px] text-[var(--text-secondary)]">
+                    {agent.driver === 'openai-compat' ? '标识命令名' : 'CLI 命令 / 路径'}
+                  </label>
+                  {command.trim() && (
+                    <button
+                      type="button"
+                      title="复制完整命令路径"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(command.trim());
+                        setCopiedCommand(true);
+                        window.setTimeout(() => setCopiedCommand(false), 1500);
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[10px] text-[var(--text-muted)] transition hover:text-[var(--text-primary)]"
+                    >
+                      {copiedCommand ? (
+                        <>
+                          <Check className="h-2.5 w-2.5 text-[var(--status-success)]" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-2.5 w-2.5" />
+                          复制
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   value={command}
@@ -754,14 +848,26 @@ const AgentEditorCard: React.FC<{
             </div>
 
             <div>
-              <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
-                通用约束（可选）
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-[11px] text-[var(--text-secondary)]">
+                  通用约束（所有成员统一默认，专项职责由「角色帽子」定义）
+                </label>
+                {systemPrompt.trim() !== DEFAULT_AGENT_SYSTEM_PROMPT && (
+                  <button
+                    type="button"
+                    onClick={() => setSystemPrompt(DEFAULT_AGENT_SYSTEM_PROMPT)}
+                    className="inline-flex items-center gap-1 text-[10px] text-[var(--accent-primary)] transition hover:underline"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    恢复统一默认
+                  </button>
+                )}
+              </div>
               <textarea
-                rows={3}
+                rows={4}
                 value={systemPrompt}
                 onChange={(e) => setSystemPrompt(e.target.value)}
-                placeholder="填写跨任务生效的通用习惯或底线，具体角色职责由「角色帽子」定义"
+                placeholder="填写跨任务生效的通用底线，具体角色职责由「角色帽子」定义"
                 className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 text-xs leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
               />
             </div>
@@ -792,9 +898,7 @@ const CreateAgentModal: React.FC<{
   const [cooldownMs, setCooldownMs] = useState(2000);
   const [timeoutMs, setTimeoutMs] = useState(180000);
   const [mode, setMode] = useState<AgentExecutionMode>('real');
-  const [systemPrompt, setSystemPrompt] = useState(
-    '你是协同开发团队成员。请严格遵守工作区规则，输出末尾附带 [DONE] 或 [NEED_HUMAN: 问题]。',
-  );
+  const [systemPrompt, setSystemPrompt] = useState(DEFAULT_AGENT_SYSTEM_PROMPT);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

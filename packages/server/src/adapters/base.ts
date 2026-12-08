@@ -128,6 +128,49 @@ export async function resolveCommandPath(command: string): Promise<string | unde
   }
 }
 
+const CODEX_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  '-c', '--config', '--enable', '--disable', '--remote', '--remote-auth-token-env', '--env',
+  '-i', '--image', '-m', '--model', '--local-provider', '-p', '--profile', '-s', '--sandbox',
+  '-C', '--cd', '--add-dir', '-a', '--ask-for-approval',
+]);
+
+function findCodexExecIndex(args: string[]): number {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--' || arg === '-') return -1;
+    if (!arg.startsWith('-')) return arg === 'exec' || arg === 'e' ? i : -1;
+    if (CODEX_GLOBAL_OPTIONS_WITH_VALUE.has(arg)) i += 1;
+  }
+  return -1;
+}
+
+function codexConfigOverride(arg: string, nextArg: string | undefined): string | undefined {
+  if (arg === '-c' || arg === '--config') return nextArg;
+  return arg.match(/^(?:--config=|-c=?)([^=].*)$/)?.[1];
+}
+
+function isCodexSandboxConfigArg(value: string | undefined): boolean {
+  return value !== undefined && /^\s*(sandbox_mode|approval_policy)\s*=/.test(value);
+}
+
+function stripBeforeDoubleDash(
+  template: string[],
+  shouldStrip: (arg: string, nextArg: string | undefined) => number,
+): string[] {
+  const separator = template.indexOf('--');
+  const limit = separator < 0 ? template.length : separator;
+  const kept: string[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    const skipCount = shouldStrip(template[i], i + 1 < limit ? template[i + 1] : undefined);
+    if (skipCount > 0) {
+      i += skipCount - 1;
+    } else {
+      kept.push(template[i]);
+    }
+  }
+  return separator < 0 ? kept : [...kept, ...template.slice(separator)];
+}
+
 export function buildCliArgs(
   agent: AgentConfig,
   prompt: string,
@@ -137,12 +180,14 @@ export function buildCliArgs(
 ): { args: string[]; passPromptViaStdin: boolean } {
   const rawTemplate = Array.isArray(agent.argsTemplate) ? agent.argsTemplate : [];
 
+  const permissionLevel = agent.permissionLevel;
+  const hasExplicitPermission = Boolean(permissionLevel && permissionLevel !== 'default');
+
   // Codex explicit session resume: codex exec resume [OPTIONS] <SESSION_ID> <PROMPT>
   if (resumeSessionId && agent.driver === 'codex-cli') {
     const resumeArgs: string[] = ['exec', 'resume'];
     const preserveFlags = new Set([
       '--skip-git-repo-check',
-      '--dangerously-bypass-approvals-and-sandbox',
       '--dangerously-bypass-hook-trust',
       '--trust',
       '--all',
@@ -150,14 +195,55 @@ export function buildCliArgs(
       '--ignore-user-config',
       '--ignore-rules',
     ]);
+    let manualSandboxMode: string | undefined;
+    let hasManualSandboxConfig = false;
+    let hasManualFullBypass = false;
+
     for (let i = 0; i < rawTemplate.length; i += 1) {
       const arg = rawTemplate[i];
+      if (arg === '--') break;
+      const configValue = codexConfigOverride(arg, rawTemplate[i + 1]);
       if (preserveFlags.has(arg)) {
         resumeArgs.push(arg);
-      } else if ((arg === '-c' || arg === '--config') && rawTemplate[i + 1]) {
-        resumeArgs.push(arg, rawTemplate[++i]);
+      } else if (arg === '--dangerously-bypass-approvals-and-sandbox') {
+        if (!hasExplicitPermission) {
+          resumeArgs.push(arg);
+          hasManualFullBypass = true;
+        }
+      } else if (configValue !== undefined) {
+        if (arg === '-c' || arg === '--config') i += 1;
+        if (hasExplicitPermission && isCodexSandboxConfigArg(configValue)) {
+          continue;
+        }
+        if (/^\s*sandbox_mode\s*=/.test(configValue)) {
+          hasManualSandboxConfig = true;
+        }
+        resumeArgs.push('-c', configValue);
+      } else if (!hasExplicitPermission) {
+        if ((arg === '-s' || arg === '--sandbox') && rawTemplate[i + 1]) {
+          manualSandboxMode = rawTemplate[++i];
+        } else if (arg.startsWith('--sandbox=')) {
+          manualSandboxMode = arg.slice('--sandbox='.length);
+        } else if (arg.startsWith('-s') && arg.length > 2) {
+          manualSandboxMode = arg.slice(arg.startsWith('-s=') ? 3 : 2);
+        } else if (arg === '--full-auto' || arg === '--approve-for-me') {
+          if (!manualSandboxMode) manualSandboxMode = 'workspace-write';
+        }
       }
     }
+
+    if (hasExplicitPermission) {
+      if (permissionLevel === 'full') {
+        resumeArgs.push('--dangerously-bypass-approvals-and-sandbox');
+      } else if (permissionLevel === 'workspace') {
+        resumeArgs.push('-c', 'sandbox_mode="workspace-write"');
+      } else if (permissionLevel === 'readonly') {
+        resumeArgs.push('-c', 'sandbox_mode="read-only"');
+      }
+    } else if (!hasManualFullBypass && !hasManualSandboxConfig && manualSandboxMode) {
+      resumeArgs.push('-c', `sandbox_mode=${JSON.stringify(manualSandboxMode)}`);
+    }
+
     resumeArgs.push('--json');
     if (model) {
       resumeArgs.push('-m', model);
@@ -170,9 +256,100 @@ export function buildCliArgs(
   }
 
   let template = [...rawTemplate];
-  // For codex-cli new sessions using `exec`, ensure `--json` so we can capture thread_id
-  if (agent.driver === 'codex-cli' && template[0] === 'exec' && !template.includes('--json')) {
-    template.splice(1, 0, '--json');
+  let codexExecIndex = agent.driver === 'codex-cli' ? findCodexExecIndex(template) : -1;
+
+  // When an explicit permissionLevel is selected (full / workspace / readonly), strip conflicting
+  // permission/sandbox flags from argsTemplate so stale flags never silently override the chosen level.
+  // Only `permissionLevel === 'default'` (or undefined) leaves argsTemplate permission flags untouched.
+  if (hasExplicitPermission) {
+    if (codexExecIndex >= 0) {
+      template = stripBeforeDoubleDash(template, (arg, nextArg) => {
+        if (
+          arg === '--dangerously-bypass-approvals-and-sandbox' ||
+          arg === '--full-auto' ||
+          arg === '--approve-for-me' ||
+          arg.startsWith('--sandbox=') ||
+          (arg.startsWith('-s') && arg.length > 2)
+        ) {
+          return 1;
+        }
+        if ((arg === '--sandbox' || arg === '-s') && nextArg !== undefined) {
+          return 2;
+        }
+        if (isCodexSandboxConfigArg(codexConfigOverride(arg, nextArg))) {
+          return arg === '-c' || arg === '--config' ? 2 : 1;
+        }
+        return 0;
+      });
+      codexExecIndex = findCodexExecIndex(template);
+      if (permissionLevel === 'full') {
+        template.splice(codexExecIndex + 1, 0, '--dangerously-bypass-approvals-and-sandbox');
+      } else if (permissionLevel === 'workspace') {
+        template.splice(codexExecIndex + 1, 0, '-s', 'workspace-write');
+      } else if (permissionLevel === 'readonly') {
+        template.splice(codexExecIndex + 1, 0, '-s', 'read-only');
+      }
+    } else if (agent.driver === 'claude-cli') {
+      template = stripBeforeDoubleDash(template, (arg, nextArg) => {
+        if (
+          arg === '--dangerously-skip-permissions' ||
+          arg === '--allow-dangerously-skip-permissions' ||
+          arg.startsWith('--permission-mode=')
+        ) {
+          return 1;
+        }
+        if (arg === '--permission-mode' && nextArg !== undefined) {
+          return 2;
+        }
+        return 0;
+      });
+      const separator = template.indexOf('--');
+      const limit = separator < 0 ? template.length : separator;
+      const permFlags =
+        permissionLevel === 'full'
+          ? ['--dangerously-skip-permissions']
+          : permissionLevel === 'workspace'
+            ? ['--permission-mode', 'acceptEdits']
+            : permissionLevel === 'readonly'
+              ? ['--permission-mode', 'plan']
+              : [];
+      if (permFlags.length > 0) {
+        template = [...template.slice(0, limit), ...permFlags, ...template.slice(limit)];
+      }
+    } else if (agent.driver === 'antigravity-cli') {
+      template = stripBeforeDoubleDash(template, (arg, nextArg) => {
+        if (
+          arg === '--dangerously-skip-permissions' ||
+          arg === '--sandbox' ||
+          arg.startsWith('--mode=')
+        ) {
+          return 1;
+        }
+        if (arg === '--mode' && nextArg !== undefined) {
+          return 2;
+        }
+        return 0;
+      });
+      const separator = template.indexOf('--');
+      const limit = separator < 0 ? template.length : separator;
+      const permFlags =
+        permissionLevel === 'full'
+          ? ['--dangerously-skip-permissions']
+          : permissionLevel === 'workspace'
+            ? ['--mode', 'accept-edits']
+            : permissionLevel === 'readonly'
+              ? ['--mode', 'plan', '--sandbox']
+              : [];
+      if (permFlags.length > 0) {
+        template = [...template.slice(0, limit), ...permFlags, ...template.slice(limit)];
+      }
+    }
+  }
+  // Capture thread IDs from Codex exec even when global options come before it.
+  if (codexExecIndex >= 0) {
+    const separator = template.indexOf('--');
+    const options = separator < 0 ? template : template.slice(0, separator);
+    if (!options.includes('--json')) template.splice(codexExecIndex + 1, 0, '--json');
   }
   // For claude-cli explicit resume, inject `--resume <sessionId>`
   if (resumeSessionId && agent.driver === 'claude-cli') {

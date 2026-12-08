@@ -923,20 +923,144 @@ describe('REST API 与 WebSocket 契约集成测试', () => {
 });
 
 describe('运行交接决策记录与同步骤会话续接策略', () => {
-  it('buildCliArgs 为 Codex 与 Claude 正确构造显式 sessionId 续接参数', () => {
+  it('buildCliArgs 为 Codex、Claude 与 Antigravity 正确构造显式 sessionId 续接与权限参数', () => {
     const store = new ConfigStore({ dataDir: createTempDir('relay-data-args-') });
+    const agy = store.getAgent('antigravity')!;
     const codex = store.getAgent('codex')!;
     const claude = store.getAgent('claude')!;
+    const deepseek = store.getAgent('deepseek')!;
+
+    // All 4 built-in agents share the exact same unified default systemPrompt and default full permission
+    assert.equal(agy.systemPrompt, claude.systemPrompt);
+    assert.equal(claude.systemPrompt, codex.systemPrompt);
+    assert.equal(codex.systemPrompt, deepseek.systemPrompt);
+    assert.equal(agy.permissionLevel, 'full');
+    assert.equal(codex.permissionLevel, 'full');
+    assert.equal(claude.permissionLevel, 'full');
 
     const codexResume = buildCliArgs(codex, '继续修复', 'E:\\proj', 'gpt-6.2-sol', 'thread-uuid-123');
-    assert.deepEqual(codexResume.args, ['exec', 'resume', '--json', '-m', 'gpt-6.2-sol', 'thread-uuid-123', '继续修复']);
+    assert.deepEqual(codexResume.args, [
+      'exec',
+      'resume',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--json',
+      '-m',
+      'gpt-6.2-sol',
+      'thread-uuid-123',
+      '继续修复',
+    ]);
     assert.equal(codexResume.passPromptViaStdin, false);
+
+    const codexDefault = buildCliArgs(
+      { ...codex, permissionLevel: 'default' },
+      '继续修复',
+      'E:\\proj',
+      'gpt-6.2-sol',
+      'thread-uuid-123',
+    );
+    assert.deepEqual(codexDefault.args, ['exec', 'resume', '--json', '-m', 'gpt-6.2-sol', 'thread-uuid-123', '继续修复']);
+
+    const codexWorkspaceFresh = buildCliArgs({ ...codex, permissionLevel: 'workspace' }, '修 bug', 'E:\\proj');
+    assert.ok(codexWorkspaceFresh.args.includes('-s') && codexWorkspaceFresh.args.includes('workspace-write'));
+
+    // Codex default mode preserves manual -s / --sandbox on resume via -c sandbox_mode="..."
+    const codexManualSandboxResume = buildCliArgs(
+      { ...codex, permissionLevel: 'default', argsTemplate: ['exec', '-s', 'workspace-write', '{{prompt}}'] },
+      '继续修',
+      'E:\\proj',
+      undefined,
+      'thread-uuid-456',
+    );
+    assert.ok(codexManualSandboxResume.args.includes('-c'));
+    assert.ok(codexManualSandboxResume.args.includes('sandbox_mode="workspace-write"'));
+    assert.ok(!codexManualSandboxResume.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+
+    // Explicit readonly strips legacy bypass flags from argsTemplate on Codex, Claude, and Antigravity
+    const codexReadonlyOverride = buildCliArgs(
+      {
+        ...codex,
+        permissionLevel: 'readonly',
+        argsTemplate: ['exec', '--dangerously-bypass-approvals-and-sandbox', '{{prompt}}'],
+      },
+      '仅审查',
+      'E:\\proj',
+    );
+    assert.ok(!codexReadonlyOverride.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+    assert.ok(codexReadonlyOverride.args.includes('-s') && codexReadonlyOverride.args.includes('read-only'));
+
+    const codexReadonlyResumeOverride = buildCliArgs(
+      {
+        ...codex,
+        permissionLevel: 'readonly',
+        argsTemplate: ['exec', '--dangerously-bypass-approvals-and-sandbox', '{{prompt}}'],
+      },
+      '继续只读审查',
+      'E:\\proj',
+      undefined,
+      'thread-uuid-789',
+    );
+    assert.ok(!codexReadonlyResumeOverride.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+    assert.ok(codexReadonlyResumeOverride.args.includes('sandbox_mode="read-only"'));
 
     const claudeResume = buildCliArgs(claude, '继续修改', 'E:\\proj', 'sonnet', 'sess-abc-999');
     assert.equal(claudeResume.args[0], '--resume');
     assert.equal(claudeResume.args[1], 'sess-abc-999');
+    assert.ok(claudeResume.args.includes('--dangerously-skip-permissions'));
     assert.ok(claudeResume.args.includes('--model'));
     assert.ok(claudeResume.args.includes('sonnet'));
+
+    const claudeReadonlyOverride = buildCliArgs(
+      {
+        ...claude,
+        permissionLevel: 'readonly',
+        argsTemplate: ['-p', '{{prompt}}', '--dangerously-skip-permissions', '--output-format', 'stream-json'],
+      },
+      '只读分析',
+      'E:\\proj',
+    );
+    assert.ok(!claudeReadonlyOverride.args.includes('--dangerously-skip-permissions'));
+    assert.ok(claudeReadonlyOverride.args.includes('--permission-mode'));
+    assert.ok(claudeReadonlyOverride.args.includes('plan'));
+
+    const agyFull = buildCliArgs(agy, '做规划', 'E:\\proj');
+    assert.ok(agyFull.args.includes('--dangerously-skip-permissions'));
+    const agyReadonly = buildCliArgs(
+      {
+        ...agy,
+        permissionLevel: 'readonly',
+        argsTemplate: ['-p', '{{prompt}}', '--dangerously-skip-permissions', '--output-format', 'stream-json'],
+      },
+      '做规划',
+      'E:\\proj',
+    );
+    assert.ok(agyReadonly.args.includes('--mode') && agyReadonly.args.includes('plan'));
+    assert.ok(agyReadonly.args.includes('--sandbox'));
+    assert.ok(!agyReadonly.args.includes('--dangerously-skip-permissions'));
+  });
+
+  it('Codex 的全局参数在 exec 前时也正确应用显式只读权限', () => {
+    const store = new ConfigStore({ dataDir: createTempDir('relay-data-global-args-') });
+    const codex = store.getAgent('codex')!;
+    const argsTemplate = [
+      '-C', 'exec',
+      '--sandbox', 'workspace-write',
+      '--config=sandbox_mode="workspace-write"',
+      '--config=model_reasoning_effort="low"',
+      'exec', '-sworkspace-write', '--', '{{prompt}}',
+    ];
+    const agent = { ...codex, permissionLevel: 'readonly' as const, argsTemplate };
+
+    const fresh = buildCliArgs(agent, '仅审查', 'E:\\proj');
+    assert.deepEqual(fresh.args, [
+      '-C', 'exec', '--config=model_reasoning_effort="low"',
+      'exec', '--json', '-s', 'read-only', '--', '仅审查',
+    ]);
+
+    const resumed = buildCliArgs(agent, '继续审查', 'E:\\proj', undefined, 'test-session');
+    assert.deepEqual(resumed.args, [
+      'exec', 'resume', '-c', 'model_reasoning_effort="low"',
+      '-c', 'sandbox_mode="read-only"', '--json', 'test-session', '继续审查',
+    ]);
   });
 
   it('按运行生成 .agent-hub/runs/<runId>.md 记录决策、排除方案与人类限制，并验证续接失败双策略', async () => {

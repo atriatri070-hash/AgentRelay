@@ -3,8 +3,14 @@ import type {
   AgentExecutionVerifyResponse,
   AgentModelDiscoveryResponse,
   AntigravityStandbyResult,
+  CreateDiscussionRequest,
   CreateRunRequest,
   DirectMessage,
+  DiscussionMessage,
+  DiscussionRoom,
+  DiscussionRoomSummary,
+  DistillDiscussionRequest,
+  DistillDiscussionResponse,
   DoctorReport,
   GitDiffResponse,
   HubOverview,
@@ -15,7 +21,11 @@ import type {
   RunPreflightResponse,
   RunRecord,
   RunEventPage,
+  SaveWorkspaceDocRequest,
+  SaveWorkspaceDocResponse,
+  SendDiscussionMessageRequest,
   StandbyWorkerInfo,
+  UpdateDiscussionConfigRequest,
   WorkspaceInfo,
 } from '@agent-relay/shared';
 
@@ -234,6 +244,52 @@ export const apiClient = {
     request<{ ok?: boolean; rulesContent?: string }>('/api/hub/rules', {
       method: 'PUT',
       body: JSON.stringify({ content }),
+    }),
+  getHubPlan: () => request<{ targetPath: string; content: string }>('/api/hub/plan'),
+  saveHubPlan: (content: string) =>
+    request<SaveWorkspaceDocResponse>('/api/hub/plan', {
+      method: 'PUT',
+      body: JSON.stringify({ content }),
+    }),
+  saveWorkspaceDoc: (payload: SaveWorkspaceDocRequest) =>
+    request<SaveWorkspaceDocResponse>('/api/hub/workspace-doc', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getDiscussions: () => request<DiscussionRoomSummary[]>('/api/discussions'),
+  createDiscussion: (payload?: CreateDiscussionRequest) =>
+    request<DiscussionRoom>('/api/discussions', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+  getDiscussion: (id: string) =>
+    request<DiscussionRoom>(`/api/discussions/${encodeURIComponent(id)}`),
+  updateDiscussion: (id: string, payload: UpdateDiscussionConfigRequest) =>
+    request<DiscussionRoom>(`/api/discussions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteDiscussion: (id: string) =>
+    request<{ ok: boolean }>(`/api/discussions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  sendDiscussionMessage: (id: string, payload: SendDiscussionMessageRequest) =>
+    request<{ room: DiscussionRoom; userMessage: DiscussionMessage }>(
+      `/api/discussions/${encodeURIComponent(id)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  stopDiscussion: (id: string) =>
+    request<DiscussionRoom>(`/api/discussions/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+  distillDiscussion: (id: string, payload: DistillDiscussionRequest) =>
+    request<DistillDiscussionResponse>(`/api/discussions/${encodeURIComponent(id)}/distill`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   broadcastPublicMessage: (content: string, pin?: boolean) =>
     request<PublicMessage>('/api/hub/broadcast', {

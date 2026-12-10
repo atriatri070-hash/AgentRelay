@@ -6,7 +6,7 @@ import { useTheme } from './hooks/useTheme';
 import { Sidebar } from './components/Sidebar';
 import { PipelineHeader } from './components/PipelineHeader';
 import { MissionControl } from './components/MissionControl';
-import { PublicSquare } from './components/PublicSquare';
+import { DiscussionWorkspace } from './components/discussion/DiscussionWorkspace';
 import { DirectChannel } from './components/DirectChannel';
 import { RightInspector } from './components/RightInspector';
 import { McpBridgePanel } from './components/McpBridgePanel';
@@ -24,6 +24,7 @@ export const App: React.FC = () => {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
   const [newTaskSignal, setNewTaskSignal] = useState(0);
+  const [missionPrefill, setMissionPrefill] = useState<{ id: number; text: string } | null>(null);
   const [shutdownSubmitting, setShutdownSubmitting] = useState(false);
   const [shutdownState, setShutdownState] = useState<ShutdownState>('idle');
 
@@ -192,6 +193,26 @@ export const App: React.FC = () => {
     );
   }
 
+  const activeDiscussionRunning = store.discussions.some(
+    (d) => d.status === 'running' || d.status === 'stopping',
+  );
+
+  const handleStartMissionWithPlan = (planText: string, docPath: string) => {
+    const firstHeading = planText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.startsWith('#'))
+      ?.replace(/^#+\s*/, '');
+    const promptText = firstHeading
+      ? `请严格按照已落盘的技术方案 ${docPath}（主题：${firstHeading}）与 .agent-hub/public/rules.md 开始实施开发与验收。`
+      : `请严格按照已落盘的技术方案 ${docPath} 与 .agent-hub/public/rules.md 开始实施开发与验收。`;
+    store.setActiveRunId(null);
+    setLauncherExpanded(true);
+    setMissionPrefill({ id: Date.now(), text: promptText });
+    setNewTaskSignal((n) => n + 1);
+    store.setNavSection('mission');
+  };
+
   const activeDirectMessages = store.activeDirectChannelId
     ? store.directMessages[store.activeDirectChannelId] ?? []
     : [];
@@ -205,7 +226,8 @@ export const App: React.FC = () => {
         navSection={store.navSection}
         onSelectNav={store.setNavSection}
         activeRun={store.activeRun}
-        publicMessageCount={store.hub?.publicMessages.length ?? 0}
+        activeDiscussionRunning={activeDiscussionRunning}
+        discussionCount={store.discussions.length}
         directChannels={store.hub?.directChannels ?? []}
         activeDirectChannelId={store.activeDirectChannelId}
         onSelectDirectChannel={(id) => store.setActiveDirectChannelId(id)}
@@ -244,6 +266,37 @@ export const App: React.FC = () => {
         )}
 
         <div className="min-h-0 flex-1 overflow-hidden">
+          {store.navSection === 'discussion' && (
+            <DiscussionWorkspace
+              agents={store.agents}
+              roles={store.roles}
+              doctorReport={store.doctorReport}
+              hub={store.hub}
+              planContent={store.planContent}
+              discussions={store.discussions}
+              activeDiscussionId={store.activeDiscussionId}
+              activeDiscussion={store.activeDiscussion}
+              discussionLoading={store.discussionLoading}
+              discussionStream={store.discussionStream}
+              onUpdateAgent={store.updateAgent}
+              onSelectDiscussion={store.setActiveDiscussionId}
+              onCreateDiscussion={store.createDiscussion}
+              onUpdateDiscussion={store.updateDiscussion}
+              onDeleteDiscussion={store.deleteDiscussion}
+              onSendMessage={store.sendDiscussionMessage}
+              onStopDiscussion={store.stopDiscussion}
+              onDistillDiscussion={store.distillDiscussion}
+              onRefreshHub={store.refreshHub}
+              onRefreshPlan={store.refreshHubPlan}
+              onSaveWorkspaceDoc={store.saveWorkspaceDoc}
+              onBroadcastPublic={store.sendPublicBroadcast}
+              onClearPublicMessages={store.clearPublicMessages}
+              onDeletePublicMessage={store.deletePublicMessage}
+              onStartMissionWithPlan={handleStartMissionWithPlan}
+              onGoToMission={() => store.setNavSection('mission')}
+            />
+          )}
+
           {store.navSection === 'mission' && (
             <MissionControl
               agents={store.agents}
@@ -253,24 +306,13 @@ export const App: React.FC = () => {
               workspacePath={store.workspace?.currentPath}
               launcherExpanded={launcherExpanded}
               focusPromptSignal={newTaskSignal}
+              prefillPrompt={missionPrefill}
               onToggleLauncher={setLauncherExpanded}
               onCloseRun={() => store.setActiveRunId(null)}
               onLaunchRun={store.launchRun}
               onResumeRun={store.resumeRun}
               onSavePipeline={store.savePipeline}
               onDeletePipeline={store.deletePipeline}
-            />
-          )}
-
-          {store.navSection === 'public' && (
-            <PublicSquare
-              hub={store.hub}
-              agents={store.agents}
-              onRefreshHub={store.refreshHub}
-              onSaveRules={store.saveHubRules}
-              onBroadcast={store.sendPublicBroadcast}
-              onClearPublicMessages={store.clearPublicMessages}
-              onDeletePublicMessage={store.deletePublicMessage}
             />
           )}
 

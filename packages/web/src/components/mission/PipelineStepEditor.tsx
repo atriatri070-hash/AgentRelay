@@ -1,5 +1,11 @@
 import { ArrowDown, ArrowUp, Check, FileText, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
-import type { AgentConfig, PipelineStepDef, PipelineStepKind, RolePreset } from '@agent-relay/shared';
+import type {
+  AgentConfig,
+  CodexReasoningEffort,
+  PipelineStepDef,
+  PipelineStepKind,
+  RolePreset,
+} from '@agent-relay/shared';
 import { getAgentVisual } from '../../utils/agentStyle';
 import { RoleIcon } from '../ui/RoleIcon';
 import { CustomSelect } from '../ui/Select';
@@ -311,45 +317,106 @@ export function PipelineStepEditor({
                   }
                 />
 
-                {s.kind === 'negotiate' && (
-                  <>
-                    <div className="min-w-[150px] text-[11px] text-[var(--text-secondary)]">
-                      <div className="mb-1">对端 Agent</div>
-                      <CustomSelect
-                        ariaLabel="对端 Agent"
-                        value={s.partnerAgentId || 'codex'}
-                        onChange={(nextId) =>
-                          onUpdateStep(s.id, (step) => ({
-                            ...step,
-                            partnerAgentId: nextId,
-                            partnerModel: undefined,
-                          }))
-                        }
-                        options={partnerSelectableAgents.map((ag) => ({
-                          value: ag.id,
-                          label: `${ag.name}${!ag.enabled ? ' (未启用)' : ''}`,
-                          icon: (
-                            <span
-                              className="inline-block h-2 w-2 rounded-full"
-                              style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
-                            />
-                          ),
-                        }))}
-                      />
-                    </div>
-                    <ModelInput
-                      agent={agents.find((item) => item.id === (s.partnerAgentId || 'codex'))}
-                      label="对端模型"
-                      value={s.partnerModel ?? ''}
-                      onChange={(model) =>
+                {effectiveAgent?.driver === 'codex-cli' && (
+                  <div className="min-w-[130px] text-[11px] text-[var(--text-secondary)]">
+                    <div className="mb-1">思考强度</div>
+                    <CustomSelect
+                      ariaLabel={`${s.name || `第 ${idx + 1} 步`} 思考强度`}
+                      value={s.reasoningEffort ?? ''}
+                      onChange={(next) =>
                         onUpdateStep(s.id, (step) => ({
                           ...step,
-                          partnerModel: model || undefined,
+                          reasoningEffort: (next || undefined) as CodexReasoningEffort | undefined,
                         }))
                       }
+                      options={[
+                        {
+                          value: '',
+                          label: effectiveAgent.reasoningEffort
+                            ? `默认 (${effectiveAgent.reasoningEffort})`
+                            : '跟随配置',
+                        },
+                        { value: 'low', label: 'Low' },
+                        { value: 'medium', label: 'Medium' },
+                        { value: 'high', label: 'High' },
+                        { value: 'xhigh', label: 'XHigh' },
+                      ]}
                     />
-                  </>
+                  </div>
                 )}
+
+                {s.kind === 'negotiate' && (() => {
+                  const partnerAgent = agents.find(
+                    (item) => item.id === (s.partnerAgentId || 'codex'),
+                  );
+                  return (
+                    <>
+                      <div className="min-w-[150px] text-[11px] text-[var(--text-secondary)]">
+                        <div className="mb-1">对端 Agent</div>
+                        <CustomSelect
+                          ariaLabel="对端 Agent"
+                          value={s.partnerAgentId || 'codex'}
+                          onChange={(nextId) =>
+                            onUpdateStep(s.id, (step) => ({
+                              ...step,
+                              partnerAgentId: nextId,
+                              partnerModel: undefined,
+                              partnerReasoningEffort: undefined,
+                            }))
+                          }
+                          options={partnerSelectableAgents.map((ag) => ({
+                            value: ag.id,
+                            label: `${ag.name}${!ag.enabled ? ' (未启用)' : ''}`,
+                            icon: (
+                              <span
+                                className="inline-block h-2 w-2 rounded-full"
+                                style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
+                              />
+                            ),
+                          }))}
+                        />
+                      </div>
+                      <ModelInput
+                        agent={partnerAgent}
+                        label="对端模型"
+                        value={s.partnerModel ?? ''}
+                        onChange={(model) =>
+                          onUpdateStep(s.id, (step) => ({
+                            ...step,
+                            partnerModel: model || undefined,
+                          }))
+                        }
+                      />
+                      {partnerAgent?.driver === 'codex-cli' && (
+                        <div className="min-w-[130px] text-[11px] text-[var(--text-secondary)]">
+                          <div className="mb-1">对端思考强度</div>
+                          <CustomSelect
+                            ariaLabel="对端思考强度"
+                            value={s.partnerReasoningEffort ?? ''}
+                            onChange={(next) =>
+                              onUpdateStep(s.id, (step) => ({
+                                ...step,
+                                partnerReasoningEffort: (next || undefined) as CodexReasoningEffort | undefined,
+                              }))
+                            }
+                            options={[
+                              {
+                                value: '',
+                                label: partnerAgent.reasoningEffort
+                                  ? `默认 (${partnerAgent.reasoningEffort})`
+                                  : '跟随配置',
+                              },
+                              { value: 'low', label: 'Low' },
+                              { value: 'medium', label: 'Medium' },
+                              { value: 'high', label: 'High' },
+                              { value: 'xhigh', label: 'XHigh' },
+                            ]}
+                          />
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
 
                 {s.kind === 'review' && (
                   <div className="min-w-[190px] text-[11px] text-[var(--text-secondary)]">

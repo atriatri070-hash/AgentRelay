@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { AgentConfig, AgentEvent, RolePreset, StepExecution } from '@agent-relay/shared';
 import { formatTime, getAgentVisual } from '../../utils/agentStyle';
+import { AgentAvatar } from '../ui/AgentAvatar';
 import { StepRoleBadge } from './MissionWidgets';
 import { PROTOCOL_TAG_REGEX } from './missionUtils';
 
@@ -213,12 +214,7 @@ export const EventRow: React.FC<{
     <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
       <div className="flex items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span
-            className="flex h-5 w-5 items-center justify-center rounded-md text-[10px] font-bold text-white"
-            style={{ backgroundColor: visual.color }}
-          >
-            {visual.short}
-          </span>
+          <AgentAvatar agentId={event.agentId} agents={agents} size="sm" />
           <span className="text-xs font-semibold text-[var(--text-primary)]">
             {visual.label}
           </span>

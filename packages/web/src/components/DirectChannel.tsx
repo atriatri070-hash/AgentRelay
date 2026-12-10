@@ -16,6 +16,7 @@ import {
   formatTime,
   getAgentVisual,
 } from '../utils/agentStyle';
+import { AgentAvatar } from './ui/AgentAvatar';
 
 interface DirectChannelProps {
   channels: DirectChannelSummary[];
@@ -170,12 +171,7 @@ const DirectMessageBubble: React.FC<{
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span
-            className="flex h-5 w-5 items-center justify-center rounded text-[10px] font-bold text-white"
-            style={{ backgroundColor: fromVis.color }}
-          >
-            {fromVis.short}
-          </span>
+          <AgentAvatar agentId={message.fromAgentId} agents={agents} size="sm" />
           <span className="text-xs font-semibold text-[var(--text-primary)]">
             {fromVis.label}
           </span>

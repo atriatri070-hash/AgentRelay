@@ -22,7 +22,8 @@ import type {
   DoctorReport,
 } from '@agent-relay/shared';
 import { apiClient, type DoctorTestResult } from '../api/client';
-import { formatDateTime, getAgentVisual } from '../utils/agentStyle';
+import { formatDateTime } from '../utils/agentStyle';
+import { AgentAvatar } from './ui/AgentAvatar';
 
 interface DoctorPanelProps {
   report: DoctorReport | null;
@@ -261,7 +262,6 @@ const DoctorCheckCard: React.FC<{
   onTest,
   onVerifyExecution,
 }) => {
-  const visual = getAgentVisual(check.agentId, agents);
   const meta = STATUS_META[check.status];
   const readiness: AgentReadinessDetail | undefined =
     verifyResult?.readiness ?? discoveryResult?.readiness ?? check.readiness;
@@ -299,12 +299,7 @@ const DoctorCheckCard: React.FC<{
       <div>
         <div className="flex items-start justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <span
-              className="flex h-7 w-7 items-center justify-center rounded-md text-xs font-bold text-white"
-              style={{ backgroundColor: visual.color }}
-            >
-              {visual.short}
-            </span>
+            <AgentAvatar agentId={check.agentId} agents={agents} size="md" />
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-sm font-semibold text-[var(--text-primary)]">

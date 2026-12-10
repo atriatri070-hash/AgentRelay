@@ -26,12 +26,13 @@ import {
   type AgentExecutionMode,
   type AgentModelDiscoveryResponse,
   type AgentPermissionLevel,
+  type CodexReasoningEffort,
   type RolePreset,
   type StandbyWorkerInfo,
 } from '@agent-relay/shared';
 import { apiClient, type CreateAgentPayload, type CreateRolePayload } from '../api/client';
-import { getAgentVisual } from '../utils/agentStyle';
 import { AntigravityStandbyControls } from './AntigravityStandbyControls';
+import { AgentAvatar } from './ui/AgentAvatar';
 import { CustomSelect } from './ui/Select';
 import { ModelCombobox } from './ui/Combobox';
 import { ROLE_ICON_OPTIONS, RoleIcon, normalizeRoleIconKey } from './ui/RoleIcon';
@@ -223,6 +224,9 @@ const AgentEditorCard: React.FC<{
   const [apiBaseUrl, setApiBaseUrl] = useState(agent.apiBaseUrl ?? '');
   const [apiKeyEnv, setApiKeyEnv] = useState(agent.apiKeyEnv ?? '');
   const [model, setModel] = useState(agent.model ?? '');
+  const [reasoningEffort, setReasoningEffort] = useState<CodexReasoningEffort | ''>(
+    agent.reasoningEffort ?? '',
+  );
   const [availableModels, setAvailableModels] = useState(agent.availableModels?.join(', ') ?? '');
   const [standby, setStandby] = useState(agent.driver === 'standby-bridge');
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -248,11 +252,11 @@ const AgentEditorCard: React.FC<{
     setApiBaseUrl(agent.apiBaseUrl ?? '');
     setApiKeyEnv(agent.apiKeyEnv ?? '');
     setModel(agent.model ?? '');
+    setReasoningEffort(agent.reasoningEffort ?? '');
     setAvailableModels(agent.availableModels?.join(', ') ?? '');
     setStandby(agent.driver === 'standby-bridge');
   }, [agent]);
 
-  const visual = getAgentVisual(agent.id, [agent]);
   const supportsCliPermissions =
     !standby &&
     (agent.driver === 'antigravity-cli' ||
@@ -266,16 +270,19 @@ const AgentEditorCard: React.FC<{
       argsTemplate: argsText.trim().split(/\s+/).filter(Boolean),
       permissionLevel,
       mode: activateDesktop ? 'real' : mode,
-      defaultRoleId: defaultRoleId || undefined,
+      defaultRoleId: defaultRoleId.trim(),
       cooldownMs: Number(cooldownMs) || 0,
       timeoutMs: Number(timeoutMs) || 60000,
       enabled: activateDesktop || enabled,
       systemPrompt,
       model: model.trim(),
+      ...(agent.driver === 'codex-cli'
+        ? { reasoningEffort: reasoningEffort as unknown as CodexReasoningEffort }
+        : {}),
       availableModels: availableModels.split(/[,，\r\n]+/).map((item) => item.trim()).filter(Boolean),
       ...(agent.driver === 'openai-compat'
         ? {
-            apiBaseUrl: apiBaseUrl.trim() || undefined,
+            apiBaseUrl: apiBaseUrl.trim(),
             apiKeyEnv: apiKeyEnv.trim(),
           }
         : {}),
@@ -365,12 +372,7 @@ const AgentEditorCard: React.FC<{
       {/* 头部信息：仅展示核心身份与动态状态，不展示写死的角色备注 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-3">
-          <span
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-bold text-white"
-            style={{ backgroundColor: visual.color }}
-          >
-            {visual.short}
-          </span>
+          <AgentAvatar agentId={agent.id} agents={[agent]} size="lg" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)]">
@@ -379,6 +381,11 @@ const AgentEditorCard: React.FC<{
               <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
                 {driverLabel}
               </span>
+              {agent.driver === 'codex-cli' && reasoningEffort && (
+                <span className="rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">
+                  思考: {reasoningEffort}
+                </span>
+              )}
               {matchedDefaultRole && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
                   <RoleIcon
@@ -498,6 +505,45 @@ const AgentEditorCard: React.FC<{
           />
         </div>
       </div>
+
+      {/* Codex 专属思考强度开关 */}
+      {agent.driver === 'codex-cli' && !standby && (
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 px-3 py-2">
+          <div>
+            <div className="text-xs font-medium text-[var(--text-primary)]">默认思考强度</div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              运行时自动注入 <code className="font-mono">-c model_reasoning_effort</code>，留空跟随本机 <code className="font-mono">~/.codex/config.toml</code>
+            </div>
+          </div>
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--bg-surface)] p-0.5 border border-[var(--border-subtle)]">
+            {(
+              [
+                { value: '', label: '跟随配置' },
+                { value: 'low', label: 'Low' },
+                { value: 'medium', label: 'Medium' },
+                { value: 'high', label: 'High' },
+                { value: 'xhigh', label: 'XHigh' },
+              ] as Array<{ value: CodexReasoningEffort | ''; label: string }>
+            ).map((opt) => {
+              const active = reasoningEffort === opt.value;
+              return (
+                <button
+                  key={opt.value || 'default'}
+                  type="button"
+                  onClick={() => setReasoningEffort(opt.value)}
+                  className={`rounded px-2.5 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? 'bg-[var(--accent-primary)] text-white shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 探测结果反馈 */}
       {discoveryError && (

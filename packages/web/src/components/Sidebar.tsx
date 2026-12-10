@@ -2,8 +2,8 @@ import React, { useState } from 'react';
 import {
   Bot,
   FolderGit2,
-  Hash,
   MessageSquareCode,
+  MessagesSquare,
   Moon,
   PanelRight,
   Plug,
@@ -34,7 +34,8 @@ interface SidebarProps {
   navSection: ActiveNavSection;
   onSelectNav: (section: ActiveNavSection) => void;
   activeRun: RunRecord | null;
-  publicMessageCount: number;
+  activeDiscussionRunning?: boolean;
+  discussionCount?: number;
   directChannels: DirectChannelSummary[];
   activeDirectChannelId: string | null;
   onSelectDirectChannel: (channelId: string) => void;
@@ -58,7 +59,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   navSection,
   onSelectNav,
   activeRun,
-  publicMessageCount,
+  activeDiscussionRunning = false,
+  discussionCount = 0,
   directChannels,
   activeDirectChannelId,
   onSelectDirectChannel,
@@ -192,6 +194,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
           <div className="space-y-0.5">
             <NavItem
+              active={navSection === 'discussion'}
+              onClick={() => onSelectNav('discussion')}
+              icon={<MessagesSquare className="h-4 w-4" />}
+              label="圆桌对话"
+              badge={
+                activeDiscussionRunning ? (
+                  <span className="flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
+                    讨论中
+                  </span>
+                ) : discussionCount > 0 ? (
+                  <span className="rounded-full bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                    {discussionCount}
+                  </span>
+                ) : null
+              }
+            />
+
+            <NavItem
               active={navSection === 'mission'}
               onClick={() => onSelectNav('mission')}
               icon={<TerminalSquare className="h-4 w-4" />}
@@ -201,20 +222,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   <span className="flex items-center gap-1 rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
                     <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
                     {activeRun?.status === 'waiting_human' ? '待介入' : '运行中'}
-                  </span>
-                ) : null
-              }
-            />
-
-            <NavItem
-              active={navSection === 'public'}
-              onClick={() => onSelectNav('public')}
-              icon={<Hash className="h-4 w-4" />}
-              label="公共广场"
-              badge={
-                publicMessageCount > 0 ? (
-                  <span className="rounded-full bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
-                    {publicMessageCount}
                   </span>
                 ) : null
               }

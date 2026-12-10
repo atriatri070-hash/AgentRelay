@@ -14,7 +14,7 @@ import {
 import type { AgentConfig, RolePreset } from '@agent-relay/shared';
 import { buildStandbyPrompt, isModelId } from '@agent-relay/shared';
 import type { McpBridgeConfig } from '../api/client';
-import { getAgentVisual } from '../utils/agentStyle';
+import { AgentAvatar } from './ui/AgentAvatar';
 import { CustomSelect } from './ui/Select';
 import { ModelCombobox } from './ui/Combobox';
 import { RoleIcon } from './ui/RoleIcon';
@@ -200,7 +200,6 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
             <section className="rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-surface)]">
               <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-4 py-3">
                 {config.clients.map((client) => {
-                  const vis = getAgentVisual(client.agentId, agents);
                   const active = activeClient?.agentId === client.agentId;
                   return (
                     <button
@@ -213,12 +212,7 @@ export const McpBridgePanel: React.FC<McpBridgePanelProps> = ({
                           : 'border-[var(--border-default)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      <span
-                        className="flex h-4 w-4 items-center justify-center rounded text-[9px] font-bold text-white"
-                        style={{ backgroundColor: vis.color }}
-                      >
-                        {vis.short}
-                      </span>
+                      <AgentAvatar agentId={client.agentId} agents={agents} size="xs" />
                       <span>{client.name}</span>
                     </button>
                   );

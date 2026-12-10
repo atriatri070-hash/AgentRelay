@@ -21,6 +21,7 @@ import {
   RUN_STATUS_META,
   STEP_STATUS_META,
 } from '../utils/agentStyle';
+import { AgentAvatar } from './ui/AgentAvatar';
 import { CustomSelect } from './ui/Select';
 import { RoleIcon } from './ui/RoleIcon';
 
@@ -233,12 +234,7 @@ const StepNodePill: React.FC<{
             : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
       }`}
     >
-      <span
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold text-white"
-        style={{ backgroundColor: visual.color }}
-      >
-        {visual.short}
-      </span>
+      <AgentAvatar agentId={step.agentId} agents={agents} size="sm" />
 
       <div className="min-w-0">
         <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">

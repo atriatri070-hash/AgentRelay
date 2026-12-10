@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 import type { AgentConfig, RolePreset, StepExecution, TurnExecutionRecord } from '@agent-relay/shared';
 import { getAgentVisual, STEP_STATUS_META } from '../../utils/agentStyle';
+import { AgentAvatar } from '../ui/AgentAvatar';
 import { StepRoleBadge } from './MissionWidgets';
 import {
   EVIDENCE_SOURCE_LABEL,
@@ -40,10 +41,7 @@ export const StepBriefCard: React.FC<{
     <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 text-xs shadow-[var(--shadow-card)]">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span
-            className="h-2 w-2 shrink-0 rounded-full"
-            style={{ backgroundColor: visual.color }}
-          />
+          <AgentAvatar agentId={step.agentId} agents={agents} size="xs" />
           <span className="font-semibold text-[var(--text-primary)]">{step.name}</span>
           <span className="text-[11px] font-medium" style={{ color: visual.color }}>
             {visual.label}
@@ -69,13 +67,19 @@ export const StepBriefCard: React.FC<{
       {step.skippedReason && (
         <div className="mt-1.5 text-[11px] text-[var(--text-muted)]">{step.skippedReason}</div>
       )}
-      {(step.requestedModel || step.actualModel || step.partnerModel || step.partnerActualModel) && (
+      {(step.requestedModel || step.actualModel || step.reasoningEffort || step.partnerModel || step.partnerActualModel || step.partnerReasoningEffort) && (
         <div className="mt-2 text-[11px] text-[var(--text-secondary)]">
-          {(step.requestedModel || step.actualModel) && (
-            <div>指定 {step.requestedModel ?? '默认'} · 实际 {step.actualModel ?? '未回报'}</div>
+          {(step.requestedModel || step.actualModel || step.reasoningEffort) && (
+            <div>
+              指定 {step.requestedModel ?? '默认'} · 实际 {step.actualModel ?? '未回报'}
+              {step.reasoningEffort ? ` · 思考 ${step.reasoningEffort}` : ''}
+            </div>
           )}
-          {(step.partnerModel || step.partnerActualModel) && (
-            <div>对端指定 {step.partnerModel ?? '默认'} · 实际 {step.partnerActualModel ?? '未回报'}</div>
+          {(step.partnerModel || step.partnerActualModel || step.partnerReasoningEffort) && (
+            <div>
+              对端指定 {step.partnerModel ?? '默认'} · 实际 {step.partnerActualModel ?? '未回报'}
+              {step.partnerReasoningEffort ? ` · 思考 ${step.partnerReasoningEffort}` : ''}
+            </div>
           )}
         </div>
       )}

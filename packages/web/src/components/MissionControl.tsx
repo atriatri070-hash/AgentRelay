@@ -22,6 +22,7 @@ import type {
   AgentConfig,
   AgentEvent,
   AgentEventType,
+  CodexReasoningEffort,
   ContextMode,
   CreateRunRequest,
   PipelineStepDef,
@@ -64,6 +65,7 @@ interface MissionControlProps {
   workspacePath?: string;
   launcherExpanded: boolean;
   focusPromptSignal?: number;
+  prefillPrompt?: { id: number; text: string } | null;
   onToggleLauncher: (open: boolean) => void;
   onCloseRun?: () => void;
   onLaunchRun: (payload: CreateRunRequest) => Promise<RunRecord>;
@@ -80,6 +82,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   workspacePath,
   launcherExpanded,
   focusPromptSignal = 0,
+  prefillPrompt = null,
   onToggleLauncher,
   onCloseRun,
   onLaunchRun,
@@ -100,6 +103,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [entryAgentId, setEntryAgentId] = useState<string>('antigravity');
   const [entryRoleId, setEntryRoleId] = useState<string>('');
   const [entryModel, setEntryModel] = useState('');
+  const [codexReasoningEffort, setCodexReasoningEffort] = useState<CodexReasoningEffort | ''>('');
   const [modelFallbackPolicy, setModelFallbackPolicy] = useState<ModelFallbackPolicy>('strict');
   const [resumeFallbackPolicy, setResumeFallbackPolicy] = useState<SessionResumeFallbackPolicy>('pause_on_fail');
   const [maxHops, setMaxHops] = useState<number>(6);
@@ -153,6 +157,11 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       promptTextareaRef.current?.focus();
     });
   }, [focusPromptSignal]);
+
+  useEffect(() => {
+    if (!prefillPrompt) return;
+    setPrompt(prefillPrompt.text);
+  }, [prefillPrompt]);
 
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.id === selectedPipelineId) ?? null,
@@ -449,6 +458,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
         entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
         entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
+        codexReasoningEffort: mode === 'dynamic' && codexReasoningEffort ? codexReasoningEffort : undefined,
         modelFallbackPolicy,
         resumeFallbackPolicy,
         contextMode,
@@ -867,6 +877,25 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                     </div>
                     <ModelInput agent={agents.find((item) => item.id === entryAgentId)} label="首棒模型"
                       value={entryModel} onChange={setEntryModel} />
+                    {agents.some((a) => a.enabled && a.driver === 'codex-cli') && (
+                      <div>
+                        <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                          Codex 思考强度（本任务）
+                        </label>
+                        <CustomSelect
+                          ariaLabel="Codex 本任务思考强度"
+                          value={codexReasoningEffort}
+                          onChange={(next) => setCodexReasoningEffort(next as CodexReasoningEffort | '')}
+                          options={[
+                            { value: '', label: '跟随 Codex 默认配置' },
+                            { value: 'low', label: 'Low' },
+                            { value: 'medium', label: 'Medium' },
+                            { value: 'high', label: 'High' },
+                            { value: 'xhigh', label: 'XHigh' },
+                          ]}
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div>

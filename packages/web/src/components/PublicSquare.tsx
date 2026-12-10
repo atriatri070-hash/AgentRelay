@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { AgentConfig, HubOverview, PublicMessage } from '@agent-relay/shared';
 import { formatTime, getAgentVisual } from '../utils/agentStyle';
+import { AgentAvatar } from './ui/AgentAvatar';
 
 interface PublicSquareProps {
   hub: HubOverview | null;
@@ -440,12 +441,7 @@ const PublicMessageCard: React.FC<{
           <span className="font-mono text-[11px] text-[var(--text-muted)]">
             #{message.seq}
           </span>
-          <span
-            className="flex h-5 w-5 items-center justify-center rounded text-[10px] font-bold text-white"
-            style={{ backgroundColor: visual.color }}
-          >
-            {visual.short}
-          </span>
+          <AgentAvatar agentId={message.authorId} agents={agents} size="sm" />
           <span className="text-xs font-semibold text-[var(--text-primary)]">
             {message.authorName || visual.label}
           </span>

@@ -21,6 +21,8 @@ export function normalizeStepForSubmit(step: PipelineStepDef): PipelineStepDef {
     partnerRoleId: step.partnerRoleId?.trim() || undefined,
     defaultModel: step.defaultModel?.trim() || undefined,
     partnerModel: step.partnerModel?.trim() || undefined,
+    reasoningEffort: step.reasoningEffort || undefined,
+    partnerReasoningEffort: step.partnerReasoningEffort || undefined,
     instruction: step.instruction,
     maxRounds: step.maxRounds,
     gateCommand: step.gateCommand?.trim() || undefined,
@@ -49,6 +51,8 @@ export function areStepsEqual(a: PipelineStepDef[], b: PipelineStepDef[]): boole
       (step.partnerRoleId || '') === (other.partnerRoleId || '') &&
       (step.defaultModel || '') === (other.defaultModel || '') &&
       (step.partnerModel || '') === (other.partnerModel || '') &&
+      (step.reasoningEffort || '') === (other.reasoningEffort || '') &&
+      (step.partnerReasoningEffort || '') === (other.partnerReasoningEffort || '') &&
       (step.instruction || '') === (other.instruction || '') &&
       step.maxRounds === other.maxRounds &&
       (step.gateCommand || '') === (other.gateCommand || '') &&

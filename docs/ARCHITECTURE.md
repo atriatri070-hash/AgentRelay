@@ -88,7 +88,8 @@ AgentRelay/
     │       │   ├── acceptance.ts      # 门禁命令执行、变更文件采集与可追溯验收证据评估
     │       │   ├── protocol.ts        # 协议标签解析 ([DONE]/[INTENT]/[DID] 等) 与安全空话检测
     │       │   ├── guardrails.ts      # 冷却间隔、超时与熔断护栏
-    │       │   └── standbyBroker.ts   # 桌面待命会话登记、模型匹配、任务派发与租约管理
+    │       │   ├── standbyBroker.ts   # 桌面待命会话登记、模型匹配、任务派发与租约管理
+    │       │   └── discussionManager.ts # 独立圆桌对话状态机（1v1/多人自动接力、熔断急停、只读约束与文档沉淀）
     │       ├── adapters/
     │       │   ├── registry.ts        # 适配器注册中心
     │       │   ├── base.ts            # CLI 进程管理、参数构建、会话续接参数注入、零 CoT 行解析
@@ -102,10 +103,13 @@ AgentRelay/
     │       │   ├── standbyBridge.ts   # 桌面待命桥接驱动（通过 StandbyBroker 派单）
     │       │   └── simulator.ts       # 免 CLI 零成本演练模拟器
     │       ├── hub/
-    │       │   ├── hubManager.ts      # .agent-hub/ 初始化、防符号链接校验、游标、交接原件与清理
+    │       │   ├── hubManager.ts      # .agent-hub/ 初始化、游标、交接原件与清理
+    │       │   ├── safePath.ts        # 工作区路径规范化与防符号链接逃逸校验
     │       │   └── gitManager.ts      # Git Diff 解析与自动/手动快照
-    │       ├── doctor/doctor.ts       # 环境自检、模型探测 (含 agy models) 与单次真实执行验证
-    │       └── __tests__/engine.test.ts # 全链路集成与回归测试（71+ 用例）
+    │       ├── doctor/doctor.ts       # 环境自检、模型探测 (含 agy models / ~/.codex 缓存) 与真实执行验证
+    │       └── __tests__/
+    │           ├── engine.test.ts     # 全链路集成与回归测试（80+ 用例）
+    │           └── discussion.test.ts # 圆桌对话只读/熔断/中止/沉淀专项测试（9 用例）
     ├── mcp/                           # @agent-relay/mcp：桌面端 stdio MCP Server 与长轮询脚本
     │   └── src/
     │       ├── index.ts               # JSON-RPC stdio MCP 服务器，暴露 10 个 relay_* 工具
@@ -121,28 +125,33 @@ AgentRelay/
             ├── api/client.ts          # 强类型 REST 客户端与会话 Cookie 建立
             ├── utils/agentStyle.ts    # Agent 视觉色标、状态徽章与时间格式化
             └── components/
-                ├── Sidebar.tsx        # 导航栏、工作区切换、待命状态、明暗切换与一键退出服务
+                ├── Sidebar.tsx        # 导航栏（首屏圆桌对话 + 指挥台）、工作区切换、待命状态、明暗切换与一键退出服务
+                ├── discussion/        # 首屏「圆桌对话」工作台（0→1 讨论、沉淀与合并公共广场）
+                │   ├── DiscussionWorkspace.tsx  # 话题列表、居中聊天流、共识/待拍板/停机状态与一键去开工
+                │   ├── DiscussionComposer.tsx   # 品牌图标多选成员、帽子分工开关、Codex 思考强度、熔断上限与急停
+                │   └── WorkspaceDocsDrawer.tsx  # plan.md / rules.md 沉淀编辑、自定义 .md 写入与流水线战报抽屉
                 ├── PipelineHeader.tsx # 顶部任务切换、步骤进度条、暂停/继续/急停控制
-                ├── MissionControl.tsx # 指挥台主容器（发起台、预检卡、审批卡、遥测与事件流）
+                ├── MissionControl.tsx # 指挥台主容器（发起台、预检卡、审批卡、双标签步骤概览/原始日志）
                 ├── mission/           # MissionControl 子模块
                 │   ├── missionUtils.ts        # 步骤克隆/归一化/比对、耗时与用量格式化、标签映射
                 │   ├── MissionWidgets.tsx     # ModelInput、ToggleSwitch、StepRoleBadge
-                │   ├── PipelineStepEditor.tsx # 可视化步骤编辑器（增删改排序、模板保存、容器响应式）
-                │   ├── StepBriefCard.tsx      # 步骤行动简报、验收证据链与上下文构成卡片
+                │   ├── PreflightPanel.tsx     # 异常优先极简发车预检面板（折叠就绪项、高亮阻塞与实质提示）
+                │   ├── PipelineStepEditor.tsx # 可视化步骤编辑器（增删改排序、Codex 思考强度、模板保存）
+                │   ├── StepBriefCard.tsx      # 步骤行动简报、验收证据链、模型/思考强度与会话水位条
                 │   └── EventRow.tsx           # 实时日志条目与协议标签高亮渲染
-                ├── PublicSquare.tsx   # 公共广场（rules.md 编辑、INDEX.md/游标状态、广播与清理）
                 ├── DirectChannel.tsx  # 点对点私聊与外交官对线记录视图
                 ├── McpBridgePanel.tsx # MCP 配置生成、待命唤醒词与角色切换器
                 ├── DoctorPanel.tsx    # 环境自检、连通测试与真实执行验证面板
-                ├── AgentManager.tsx   # Agent 成员配置、模型探测搜索卡片与角色帽子库 CRUD
+                ├── AgentManager.tsx   # Agent 成员配置（CLI 权限分级、Codex 思考强度、模型探测）与角色帽子库 CRUD
                 ├── AntigravityStandbyControls.tsx # Antigravity 桌面端一键拉起待命控件
                 ├── RightInspector.tsx # 可拖拽调宽 / 一键宽屏 / 自动换行的 .agent-hub & Git Diff 检查器
                 ├── WorkspaceModal.tsx # 工作区切换弹窗
                 ├── ToastContainer.tsx # 全局通知气泡
                 └── ui/
-                    ├── Select.tsx     # Claude 风格 Portal 自定义下拉（防裁切、键盘导航）
-                    ├── Combobox.tsx   # 可搜索模型选择器（支持手输与关键词筛选）
-                    └── RoleIcon.tsx   # 极简线性单色角色图标（兼容旧 Emoji 与角色 ID）
+                    ├── AgentAvatar.tsx # 内置 4 家品牌矢量 SVG 图标（OpenAI / Claude / Antigravity / DeepSeek）与自定义回退
+                    ├── Select.tsx      # Claude 风格 Portal 自定义下拉（防裁切、键盘导航）
+                    ├── Combobox.tsx    # 可搜索模型选择器（支持手输与关键词筛选）
+                    └── RoleIcon.tsx    # 极简线性单色角色图标（兼容旧 Emoji 与角色 ID）
 ```
 
 ---
@@ -161,6 +170,9 @@ AgentRelay/
 │   └── feed.jsonl                # 公共广场广播与阶段战报（每行 JSON，单调递增 seq）
 ├── direct/
 │   └── <channelId>.jsonl         # 点对点私聊/对线记录（如 antigravity__codex）
+├── discussions/
+│   ├── index.json                # 圆桌话题摘要索引（按 updatedAt 倒序）
+│   └── <roomId>.json             # 单话题完整圆桌消息与会话续接状态（与 public/feed.jsonl 物理隔离）
 └── runs/
     └── <runId>/
         ├── decisions.json        # 结构化运行决策、排除方案、人类限制与验证记录（滚动保留最新 12 条）
@@ -195,10 +207,10 @@ AgentRelay/
 
 | 驱动 ID | 适用对象 | 调用方式 / 特点 | 会话续接 |
 | :--- | :--- | :--- | :---: |
-| `antigravity-cli` | Antigravity CLI (`agy`) | `agy -p "{{prompt}}" --output-format stream-json`，不传 `--agent` 避免配额倍率坑；支持 `agy models` 实时探测 | `--conversation <id>` |
-| `claude-cli` | Claude Code | `claude -p "{{prompt}}" --output-format stream-json` | `--resume <id>` |
-| `codex-cli` | OpenAI Codex CLI | `codex exec --json "{{prompt}}"` | `exec resume <id>` |
-| `deepseek-cli` | deepseekharness | CLI 子进程流式捕获 | — |
+| `antigravity-cli` | Antigravity CLI (`agy`) | `agy -p "{{prompt}}" --output-format stream-json`，支持权限分级（`--dangerously-skip-permissions` / `--mode accept-edits` / `--mode plan --sandbox`），不传 `--agent` 避免配额倍率坑 | `--conversation <id>` |
+| `claude-cli` | Claude Code | `claude -p "{{prompt}}" --output-format stream-json`，支持权限分级（`--dangerously-skip-permissions` / `--permission-mode acceptEdits` / `--permission-mode plan`） | `--resume <id>` |
+| `codex-cli` | OpenAI Codex CLI | `codex exec --json "{{prompt}}"`，支持权限分级（bypass / `-s workspace-write` / `-s read-only`）与原生思考强度 `-c model_reasoning_effort=<low\|medium\|high\|xhigh>` | `exec resume <id>` |
+| `deepseek-cli` | deepseekharness (`dsh`) | 支持 `--profile headless --json -` 通过 stdin 接收完整指令，提取终态回复 | — |
 | `custom-cli` | 任意本地 CLI 工具 | 自定义命令与 `{{prompt}}` / `{{workspace}}` / `{{model}}` 参数模板 | — |
 | `openai-compat` | 任意 OpenAI 兼容 API | 读取环境变量中的 API Key（不明文落盘），支持流式与输入上限保护 | — |
 | `standby-bridge` | 桌面端在线待命会话 | 通过 `StandbyBroker` + MCP 领单/确认机制派单，支持严格模型匹配或同 Agent 回退 | — |
@@ -265,8 +277,15 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
 | **环境自检** | `GET /api/doctor` | 全面检测 Node、Git 及各 Agent CLI / 桌面端就绪状态 |
 | | `POST /api/doctor/test/:id` | 单 Agent 连通性测试 |
 | | `POST /api/doctor/verify-execution/:id` | 单 Agent 真实端到端执行验证 |
+| **圆桌对话** | `GET / POST /api/discussions` | 获取当前工作区圆桌话题列表 / 新建话题 |
+| | `GET / PATCH / DELETE /api/discussions/:id` | 读取话题详情 / 更新参与者、帽子开关、Codex 思考强度与熔断上限 / 删除话题 |
+| | `POST /api/discussions/:id/messages` | 发送人类消息并异步启动 1v1 或多人自动只读讨论 |
+| | `POST /api/discussions/:id/stop` | 立即中止当前发言 CLI 子进程并清空后续排队 |
+| | `POST /api/discussions/:id/distill` | 只读汇总生成 `plan.md` / `rules.md` / 自定义 `.md` 草稿（不自动覆盖磁盘） |
 | **Hub 公共区** | `GET /api/hub/overview` | 获取 `.agent-hub/` 文件树、`INDEX.md`、`rules.md`、广场消息、私聊频道与游标 |
 | | `GET /api/hub/file?path=<relPath>` | 安全只读读取 `.agent-hub/` 下指定文件 |
+| | `GET / PUT /api/hub/plan` | 读取与显式保存 `.agent-hub/public/plan.md` |
+| | `PUT /api/hub/workspace-doc` | 安全写入 `plan.md`、`rules.md` 或工作区相对 `.md` 文档（防路径穿越与符号链接越界） |
 | | `PUT /api/hub/rules` | 更新置顶项目共识 `rules.md` |
 | | `POST /api/hub/broadcast` | 向公共广场发送全局广播（支持置顶） |
 | | `DELETE /api/hub/public` | 批量清理广场消息（支持仅清已结束任务 / 保留置顶 / 清空全部，保持 `seq` 单调递增） |
@@ -290,12 +309,15 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
 | | `POST /api/mcp/*` | 供 `@agent-relay/mcp` 调用的 10 个中继端点（Bearer 认证） |
 
 ### 7.3 WebSocket（`/ws`）
-服务端向所有已鉴权客户端广播 `WsEnvelope<T>`，包含 7 类事件：
+服务端向所有已鉴权客户端广播 `WsEnvelope<T>`，包含 10 类事件：
 - `run:updated` — 运行状态、步骤进度、遥测或验收证据变更
 - `agent:event` — 实时执行事件（日志、工具调用、文件变更、重连、`need_human` 等）
+- `discussion:updated` — 圆桌话题状态、当前发言人、配置或停机原因变更
+- `discussion:message` — 圆桌新增人类/Agent/系统消息
+- `discussion:stream` — 圆桌当前发言人的实时活动/进度流（严禁透传思维链）
 - `hub:public_message` — 公共广场新增消息
 - `hub:direct_message` — 私聊/对线频道新增消息
-- `hub:index_updated` — `.agent-hub/INDEX.md`、文件树或广场清理后状态刷新
+- `hub:index_updated` — `.agent-hub/INDEX.md`、文档落盘或广场清理后状态刷新
 - `standby:updated` — 在线待命端列表与忙闲状态变更
 - `notification` — 控制塔重要提醒（人工介入、门禁失败、任务完工）
 

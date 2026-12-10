@@ -46,7 +46,7 @@ import {
   GuardrailError,
   WorkspaceLockManager,
 } from './guardrails.js';
-import { checkModelOverride, createStepExecution, preflightRun, resolvePipelineSteps } from './preflight.js';
+import { checkModelOverride, createStepExecution, getStepReasoningEffortOverrides, preflightRun, resolvePipelineSteps } from './preflight.js';
 import {
   assemblePrompt,
   buildHandoffPayload,
@@ -273,7 +273,7 @@ export class Orchestrator {
       const entryStep = createStepExecution(this.store, initialDef, {
         roleId: overrideRoleId || undefined,
         model: confirmedEntryModel,
-      });
+      }, req);
       if (entryCheck && entryCheck.effectiveAgentId !== entryCheck.originalAgentId) {
         entryStep.substitutedFromAgentId = entryCheck.originalAgentId;
       }
@@ -355,6 +355,8 @@ export class Orchestrator {
       preflightSnapshot,
       entryAgentId,
       codexModel: req.codexModel,
+      codexReasoningEffort: req.codexReasoningEffort,
+      stepReasoningEffortOverrides: req.stepReasoningEffortOverrides,
       modelFallbackPolicy: req.modelFallbackPolicy ?? 'strict',
       resumeFallbackPolicy: req.resumeFallbackPolicy ?? 'pause_on_fail',
       contextMode: req.contextMode ?? 'standard',
@@ -851,11 +853,25 @@ export class Orchestrator {
     let capturedDidWhat: string | undefined;
 
     const activeStepDef = control.stepDefs.get(step.stepDefId);
+    const effortOverrides = getStepReasoningEffortOverrides(activeStepDef ?? { id: step.stepDefId }, run);
+    const effortField = role === 'counterpart' ? 'partnerReasoningEffort' : 'reasoningEffort';
+    const usesDefaultField = role === 'counterpart' ? 'partnerReasoningEffortUsesAgentDefault' : 'reasoningEffortUsesAgentDefault';
+    const configuredEffort = (step[usesDefaultField] ? undefined : step[effortField]) ?? effortOverrides[effortField];
+    const reasoningEffort = agent.driver === 'codex-cli' ? configuredEffort ?? agent.reasoningEffort : undefined;
+    step[effortField] = reasoningEffort;
+    step[usesDefaultField] = agent.driver === 'codex-cli' && configuredEffort === undefined ? true : undefined;
     const signal = control.abortController.signal;
     signal.throwIfAborted();
 
     const effectiveDriver =
       run.simulationMode || agent.mode === 'simulate' ? 'simulator' : agent.driver;
+    if (role === 'primary' && step.cliSessionId && step.sessionBinding?.reasoningEffort !== reasoningEffort) {
+      step.cliSessionId = undefined;
+      step.sessionBinding = undefined;
+      step.resumedSession = false;
+      step.latestContextWaterline = undefined;
+      this.saveAndBroadcastRun(this.syncStepIntoRun(run.id, step));
+    }
     const canAttemptResume =
       role === 'primary' &&
       Boolean(step.cliSessionId) &&
@@ -977,6 +993,7 @@ export class Orchestrator {
           prompt: assembled.prompt,
           agent,
           modelOverride: requestedModel,
+          reasoningEffortOverride: reasoningEffort,
           modelFallbackPolicy: effectiveModelFallbackPolicy,
           resumeSessionId,
           onSessionId: (sid) => {
@@ -1319,6 +1336,7 @@ export class Orchestrator {
         agentId: agent.id,
         workspacePath: run.workspacePath,
         driver: effectiveDriver,
+        reasoningEffort,
         lastDeliveredRound: step.round,
         lastDeliveredHandoffFilePath: deliverySnapshot.handoffFilePath,
         lastRulesHash: deliverySnapshot.rulesHash,
@@ -2058,22 +2076,14 @@ export class Orchestrator {
       }
 
       latestRun.hopsUsed = control.circuitBreaker.recordHop();
-      const targetRole = targetAgent.defaultRoleId
-        ? this.store.getRole(targetAgent.defaultRoleId)
-        : undefined;
-      const nextStep: StepExecution = {
-        id: `step_${crypto.randomUUID().slice(0, 8)}`,
-        stepDefId: `dynamic-hop-${latestRun.hopsUsed}`,
+      const nextStep = createStepExecution(this.store, {
+        id: `dynamic-hop-${latestRun.hopsUsed}`,
         name: `动态接力 (${targetAgent.name})`,
         kind: 'handoff',
         agentId: targetId,
-        roleId: targetRole?.id,
-        roleName: targetRole?.name,
-        roleIcon: targetRole?.icon,
-        status: 'pending',
-        round: 0,
+        instruction: '',
         maxRounds: 1,
-      };
+      }, undefined, latestRun);
       this.applyStepHandoff(latestRun, latestStep, nextStep, handoffText, {
         headerLabel: `动态交棒原因: ${parsed.handoff.reason}`,
         artifactPaths: turn.artifactPaths,

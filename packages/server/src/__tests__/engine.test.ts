@@ -9,12 +9,14 @@ import {
   computeRunTelemetrySummary,
   normalizeTokenUsage,
   supportsModelSelection,
+  type CreateRunRequest,
   type RolePreset,
   type RunRecord,
   type WsEnvelope,
 } from '@agent-relay/shared';
 import { parseAntigravityCliLine } from '../adapters/antigravity.js';
 import { parseCodexCliLine } from '../adapters/codex.js';
+import { DeepSeekCliAdapter } from '../adapters/deepseek.js';
 import { buildCliArgs, extractSessionIdFromLine, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
@@ -923,6 +925,49 @@ describe('REST API 与 WebSocket 契约集成测试', () => {
 });
 
 describe('运行交接决策记录与同步骤会话续接策略', () => {
+  it('DeepSeek Harness 通过 stdin 接收完整指令，仅使用 headless 的终态回复交棒', async () => {
+    const workspace = createTempDir('relay-dsh-headless-');
+    const store = new ConfigStore({ dataDir: path.join(workspace, 'data'), repoRoot: workspace });
+    const agent = store.getAgent('deepseek')!;
+    assert.equal(agent.command, 'dsh');
+    assert.deepEqual(agent.argsTemplate, ['--profile', 'headless', '--json', '-']);
+
+    const mock = path.join(workspace, 'mock-dsh.cjs');
+    fs.writeFileSync(mock, [
+      "const prompt = require('node:fs').readFileSync(0, 'utf8');",
+      "const write = (event) => console.log(JSON.stringify(event));",
+      "write({ type: 'session', sessionId: 'session-dsh-test' });",
+      "write({ type: 'thinking', text: 'DSH_INTERNAL_THINKING' });",
+      "write({ type: 'text', text: 'DSH_PARTIAL_ANSWER' });",
+      "if (!process.argv.includes('--missing-final')) write({ type: 'final', text: prompt + '[DONE]' });",
+    ].join('\n'));
+
+    const adapter = new DeepSeekCliAdapter();
+    const events: string[] = [];
+    const prompt = '第一行 & echo TEXT\n第二行 %PATH%\n';
+    const ctx = {
+      runId: 'test-dsh',
+      stepId: 'test-step',
+      workspacePath: workspace,
+      prompt,
+      agent: { ...agent, command: process.execPath, argsTemplate: [mock, ...agent.argsTemplate] },
+      onEvent: (event: { content: string }) => events.push(event.content),
+    };
+
+    const completed = await adapter.execute(ctx);
+    assert.equal(completed.output, `${prompt}[DONE]`);
+    assert.equal(completed.sessionId, 'session-dsh-test');
+    assert.equal(completed.error, undefined);
+
+    const interrupted = await adapter.execute({
+      ...ctx,
+      agent: { ...ctx.agent, argsTemplate: [...ctx.agent.argsTemplate, '--missing-final'] },
+    });
+    assert.equal(interrupted.missingTerminalReceipt, true);
+    assert.equal(interrupted.output, '');
+    assert.ok(events.every((line) => !/DSH_INTERNAL_THINKING|DSH_PARTIAL_ANSWER/.test(line)));
+  });
+
   it('buildCliArgs 为 Codex、Claude 与 Antigravity 正确构造显式 sessionId 续接与权限参数', () => {
     const store = new ConfigStore({ dataDir: createTempDir('relay-data-args-') });
     const agy = store.getAgent('antigravity')!;
@@ -937,6 +982,10 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
     assert.equal(agy.permissionLevel, 'full');
     assert.equal(codex.permissionLevel, 'full');
     assert.equal(claude.permissionLevel, 'full');
+    assert.equal(agy.defaultRoleId, undefined);
+    assert.equal(claude.defaultRoleId, undefined);
+    assert.equal(codex.defaultRoleId, undefined);
+    assert.equal(deepseek.defaultRoleId, undefined);
 
     const codexResume = buildCliArgs(codex, '继续修复', 'E:\\proj', 'gpt-6.2-sol', 'thread-uuid-123');
     assert.deepEqual(codexResume.args, [
@@ -1061,6 +1110,107 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
       'exec', 'resume', '-c', 'model_reasoning_effort="low"',
       '-c', 'sandbox_mode="read-only"', '--json', 'test-session', '继续审查',
     ]);
+  });
+
+  it('Codex 思考强度覆盖首轮和续接模板参数，未设置时保留模板值', () => {
+    const store = new ConfigStore({ dataDir: createTempDir('relay-data-effort-args-') });
+    const codex = store.getAgent('codex')!;
+    const low = 'model_reasoning_effort="low"';
+    const high = 'model_reasoning_effort="high"';
+    const otherConfig = 'check_for_update_on_startup=false';
+    const agent = {
+      ...codex,
+      permissionLevel: 'readonly' as const,
+      argsTemplate: ['-c', otherConfig, '-c', low, 'exec', '--config', low,
+        `--config=${low}`, `-c${low}`, '--', '-c', low, '{{prompt}}'],
+    };
+    const fresh = buildCliArgs(agent, '仅审查', 'E:\\proj', undefined, undefined, 'high');
+    assert.deepEqual(fresh.args, [
+      '-c', otherConfig, 'exec', '--json', '-c', high, '-s', 'read-only', '--', '-c', low, '仅审查',
+    ]);
+    const resumed = buildCliArgs({ ...agent, reasoningEffort: 'medium' }, '继续审查', 'E:\\proj', undefined, 'thread', 'high');
+    assert.deepEqual(resumed.args, [
+      'exec', 'resume', '-c', otherConfig, '-c', 'sandbox_mode="read-only"', '-c', high, '--json', 'thread', '继续审查',
+    ]);
+    const templateOnly = { ...agent, argsTemplate: ['exec', '-c', low, '{{prompt}}'] };
+    assert.deepEqual(buildCliArgs(templateOnly, '审查', 'E:\\proj').args,
+      ['exec', '--json', '-s', 'read-only', '-c', low, '审查']);
+    assert.deepEqual(buildCliArgs(templateOnly, '继续', 'E:\\proj', undefined, 'thread').args,
+      ['exec', 'resume', '-c', low, '-c', 'sandbox_mode="read-only"', '--json', 'thread', '继续']);
+  });
+
+  it('Codex 思考强度可设置、持久化和清空，拒绝无效值', () => {
+    const dataDir = createTempDir('relay-data-effort-config-');
+    const store = new ConfigStore({ dataDir });
+    assert.equal(store.createAgent({ name: 'Custom Codex', driver: 'codex-cli', reasoningEffort: 'low' }).reasoningEffort, 'low');
+    assert.equal(store.updateAgent('codex', { reasoningEffort: 'high' }).reasoningEffort, 'high');
+    assert.throws(() => store.updateAgent('codex', { reasoningEffort: 'invalid' as never }), /思考强度必须为/);
+    assert.equal(new ConfigStore({ dataDir }).getAgent('codex')?.reasoningEffort, 'high');
+    assert.equal(store.updateAgent('codex', { reasoningEffort: '' as never }).reasoningEffort, undefined);
+    assert.equal(new ConfigStore({ dataDir }).getAgent('codex')?.reasoningEffort, undefined);
+  });
+
+  it('流水线 Codex 思考强度按优先级解析，并传给执行步骤和对端', async (t) => {
+    const workspace = createTempDir('relay-ws-effort-pipeline-');
+    const app = createServerApp({ repoRoot: workspace, dataDir: createTempDir('relay-data-effort-pipeline-'), simDelayMs: 1 });
+    t.after(() => app.close());
+    app.store.updateAgent('codex', { reasoningEffort: 'low' });
+    const { id: counterpart } = app.store.createAgent({ name: 'Codex Partner', driver: 'codex-cli', reasoningEffort: 'low' });
+    const calls: string[] = [];
+    app.registry.execute = async ({ role, reasoningEffortOverride }) => {
+      calls.push(`${role}:${reasoningEffortOverride}`);
+      return { output: role === 'primary' ? '完成实现 [DONE]' : '修改 src/app.ts 第 12 行 [LGTM]', exitCode: 0 };
+    };
+    const req: CreateRunRequest = {
+      mode: 'pipeline', prompt: '按配置完成流程', workspacePath: workspace, simulationMode: true,
+      codexReasoningEffort: 'medium', stepReasoningEffortOverrides: { negotiation: 'xhigh' },
+      customSteps: [
+        { id: 'default', name: '使用运行默认', kind: 'handoff', agentId: 'codex', instruction: '' },
+        { id: 'step', name: '使用步骤配置', kind: 'handoff', agentId: 'codex', reasoningEffort: 'high', instruction: '' },
+        { id: 'negotiation', name: '对线', kind: 'negotiate', agentId: 'codex', partnerAgentId: counterpart,
+          reasoningEffort: 'high', partnerReasoningEffort: 'low', instruction: '' },
+      ],
+    };
+    const preview = await app.orchestrator.preflightRun(req);
+    assert.equal(preview.canLaunch, true, preview.blockingReasons.join('\n'));
+    assert.deepEqual(preview.steps.map((step) => step.reasoningEffort), ['medium', 'high', 'xhigh']);
+    assert.equal(preview.steps[2].partnerReasoningEffort, 'low');
+    await assert.rejects(app.orchestrator.preflightRun({ ...req, codexReasoningEffort: 'invalid' as never }), /思考强度必须为/);
+    const launched = await app.orchestrator.startRun(req);
+    assert.deepEqual(launched.steps.map((step) => step.reasoningEffort), ['medium', 'high', 'xhigh']);
+    const done = await app.orchestrator.waitForRunCompletion(launched.id);
+    assert.equal(done?.status, 'completed', done?.humanPrompt);
+    assert.deepEqual(calls, ['primary:medium', 'primary:high', 'diplomat:xhigh', 'counterpart:low', 'diplomat:xhigh']);
+  });
+
+  it('动态 Codex 思考强度支持交棒与同一步骤的会话重置', async (t) => {
+    const workspace = createTempDir('relay-ws-effort-dynamic-');
+    const app = createServerApp({ repoRoot: workspace, dataDir: createTempDir('relay-data-effort-dynamic-'), simDelayMs: 1 });
+    t.after(() => app.close());
+    const { id: targetId } = app.store.createAgent({ id: 'codex-next', name: 'Codex Next', driver: 'codex-cli', reasoningEffort: 'low' });
+    const calls: Array<[string, string | undefined, string | undefined]> = [];
+    app.registry.execute = async ({ agent, reasoningEffortOverride, resumeSessionId }) => {
+      calls.push([agent.id, reasoningEffortOverride, resumeSessionId]);
+      const output = agent.id === 'codex' ? `[HANDOFF @${targetId}: 继续实现]`
+        : calls.length < 4 ? '[NEED_HUMAN: 请补充验收条件]' : '完成实现 [DONE]';
+      return { output, sessionId: resumeSessionId ?? `thread-${calls.length}`, exitCode: 0 };
+    };
+    const launched = await app.orchestrator.startRun({
+      mode: 'dynamic', entryAgentId: 'codex', prompt: '验证动态交棒', workspacePath: workspace, simulationMode: true,
+      stepReasoningEffortOverrides: { 'dynamic-entry': 'high' },
+    });
+    const waiting = await app.orchestrator.waitForRunCompletion(launched.id);
+    assert.equal(waiting?.status, 'waiting_human');
+    assert.equal(waiting.steps[1].sessionBinding?.reasoningEffort, 'low');
+    await app.orchestrator.resumeRun(launched.id, { action: 'inject', feedback: '补充第一项' });
+    assert.equal((await app.orchestrator.waitForRunCompletion(launched.id))?.status, 'waiting_human');
+    app.store.updateAgent(targetId, { reasoningEffort: 'xhigh' });
+    await app.orchestrator.resumeRun(launched.id, { action: 'inject', feedback: '补充第二项' });
+    const done = await app.orchestrator.waitForRunCompletion(launched.id);
+    assert.equal(done?.status, 'completed', done?.humanPrompt);
+    assert.equal(done.steps[1].sessionBinding?.reasoningEffort, 'xhigh');
+    assert.deepEqual(calls, [['codex', 'high', undefined], [targetId, 'low', undefined],
+      [targetId, 'low', 'thread-2'], [targetId, 'xhigh', undefined]]);
   });
 
   it('按运行生成 .agent-hub/runs/<runId>.md 记录决策、排除方案与人类限制，并验证续接失败双策略', async () => {

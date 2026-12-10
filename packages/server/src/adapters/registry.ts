@@ -2,7 +2,7 @@ import type { AdapterDriverType, AgentConfig } from '@agent-relay/shared';
 import type { HubManager } from '../hub/hubManager.js';
 import { StandbyBroker } from '../engine/standbyBroker.js';
 import { AntigravityCliAdapter } from './antigravity.js';
-import type { AdapterRunContext, AdapterRunResult, AgentAdapter } from './base.js';
+import { DiscussionAdapterError, type AdapterRunContext, type AdapterRunResult, type AgentAdapter } from './base.js';
 import { ClaudeCliAdapter } from './claude.js';
 import { CodexCliAdapter } from './codex.js';
 import { CustomCliAdapter } from './customCli.js';
@@ -10,6 +10,10 @@ import { DeepSeekCliAdapter } from './deepseek.js';
 import { OpenAICompatAdapter } from './openaiCompat.js';
 import { SimulatorAdapter } from './simulator.js';
 import { StandbyBridgeAdapter } from './standbyBridge.js';
+
+function stripTaggedReasoning(content: string): string {
+  return content.replace(/<(think|thinking|thought|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+}
 
 export class AdapterRegistry {
   private readonly adapters = new Map<AdapterDriverType, AgentAdapter>();
@@ -47,8 +51,22 @@ export class AdapterRegistry {
     if (simulationMode || ctx.agent.mode === 'simulate') {
       return this.simulator.execute(ctx);
     }
+    if (ctx.discussionMode &&
+      (ctx.agent.permissionLevel !== 'readonly' ||
+        !['codex-cli', 'claude-cli', 'antigravity-cli', 'openai-compat'].includes(ctx.agent.driver))) {
+      throw new DiscussionAdapterError(`Agent ${ctx.agent.id} 的驱动无法保证圆桌所需的只读权限。`);
+    }
     const adapter = this.getAdapter(ctx.agent.driver);
-    return adapter.execute(ctx);
+    if (!ctx.discussionMode) return adapter.execute(ctx);
+    const result = await adapter.execute({
+      ...ctx,
+      onEvent: (event) => {
+        if (event.type === 'thinking') return;
+        const content = stripTaggedReasoning(event.content);
+        if (content.trim()) ctx.onEvent({ ...event, content });
+      },
+    });
+    return { ...result, output: stripTaggedReasoning(result.output) };
   }
 
   public async testConnectivity(agent: AgentConfig) {

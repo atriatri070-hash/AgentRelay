@@ -96,6 +96,14 @@ export class SimulatorAdapter {
     const { agent, kind, role, mode, userPrompt = '' } = ctx;
     const rolePrefix = this.formatRolePrefix(ctx);
 
+    if (ctx.discussionMode) {
+      const output = ctx.discussionMode === 'distill'
+        ? '# 圆桌沉淀草稿（演练）\n\n请根据讨论确认目标、待决定事项与验收标准。'
+        : `${rolePrefix}建议先明确预期结果和验收标准，再逐项验证「${userPrompt.slice(0, 60)}」。`;
+      await this.emitAndPause(ctx, 'message', output);
+      return { output, exitCode: 0 };
+    }
+
     if (userPrompt.includes('[SIM_NEED_HUMAN]') && round === 1 && agent.id === 'antigravity') {
       const intent = `${rolePrefix}检查敏感变更标识并决定是否需要人类指挥官确认。`;
       const didWhat = '已扫描用户指令并检测到敏感变更标记 [SIM_NEED_HUMAN]，暂停流水线等待人工拍板。';

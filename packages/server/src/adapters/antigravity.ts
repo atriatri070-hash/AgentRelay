@@ -97,9 +97,9 @@ function parseResultPayload(payload: Record<string, unknown>): CliParsedLine | n
  * thinking/reasoning/thought events and avoids duplicating incremental `text_delta`
  * chunks against the terminal `result.response` payload.
  */
-export function parseAntigravityCliLine(line: string): CliParsedLine | null {
+export function parseAntigravityCliLine(line: string, structuredOnly = false): CliParsedLine | null {
   if (!line.startsWith('{')) {
-    return parseSafeCliJsonOrTextLine(line);
+    return parseSafeCliJsonOrTextLine(line, structuredOnly);
   }
   try {
     const obj = JSON.parse(line) as Record<string, unknown>;
@@ -192,9 +192,9 @@ export function parseAntigravityCliLine(line: string): CliParsedLine | null {
       return parseResultPayload(obj);
     }
 
-    return parseSafeCliJsonOrTextLine(line);
+    return parseSafeCliJsonOrTextLine(line, structuredOnly);
   } catch {
-    return parseSafeCliJsonOrTextLine(line);
+    return parseSafeCliJsonOrTextLine(line, structuredOnly);
   }
 }
 
@@ -204,7 +204,7 @@ export class AntigravityCliAdapter implements AgentAdapter {
   public async execute(ctx: AdapterRunContext): Promise<AdapterRunResult> {
     return spawnCliProcess({
       ctx,
-      parseStdoutLine: parseAntigravityCliLine,
+      parseStdoutLine: (line) => parseAntigravityCliLine(line, Boolean(ctx.discussionMode)),
     });
   }
 

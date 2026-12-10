@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   AgentId,
+  CodexReasoningEffort,
   CreateRunRequest,
   PipelineStepDef,
   PreflightStepCheck,
@@ -8,7 +9,7 @@ import type {
   RunPreflightResponse,
   StepExecution,
 } from '@agent-relay/shared';
-import { isModelId, supportsModelSelection } from '@agent-relay/shared';
+import { isCodexReasoningEffort, isModelId, supportsModelSelection } from '@agent-relay/shared';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { ConfigStore } from '../config/store.js';
 import type { EnvironmentDoctor } from '../doctor/doctor.js';
@@ -36,10 +37,40 @@ export function checkModelOverride(store: ConfigStore, model: unknown, agentId: 
   return model;
 }
 
+type RunReasoningOptions = Pick<CreateRunRequest, 'codexReasoningEffort' | 'stepReasoningEffortOverrides'>;
+
+function checkReasoningEffort(value: unknown): CodexReasoningEffort | undefined {
+  if (value === undefined || isCodexReasoningEffort(value)) return value;
+  throw new Error('思考强度必须为 low、medium、high 或 xhigh');
+}
+
+export function getStepReasoningEffortOverrides(
+  def: Pick<PipelineStepDef, 'id' | 'reasoningEffort' | 'partnerReasoningEffort'>,
+  req?: RunReasoningOptions,
+) {
+  const stepOverrides = req?.stepReasoningEffortOverrides;
+  const stepOverride = stepOverrides && Object.hasOwn(stepOverrides, def.id) ? stepOverrides[def.id] : undefined;
+  const defaultEffort = checkReasoningEffort(req?.codexReasoningEffort);
+  const stepEffort = checkReasoningEffort(def.reasoningEffort);
+  const partnerEffort = checkReasoningEffort(def.partnerReasoningEffort);
+  return {
+    reasoningEffort: checkReasoningEffort(stepOverride) ?? stepEffort ?? defaultEffort,
+    partnerReasoningEffort: partnerEffort ?? defaultEffort,
+  };
+}
+
 export function createStepExecution(
   store: ConfigStore,
   def: PipelineStepDef,
-  overrides?: { agentId?: AgentId; roleId?: string; partnerRoleId?: string; model?: string; partnerModel?: string },
+  overrides?: {
+    agentId?: AgentId;
+    partnerReasoningAgentId?: AgentId;
+    roleId?: string;
+    partnerRoleId?: string;
+    model?: string;
+    partnerModel?: string;
+  },
+  req?: RunReasoningOptions,
 ): StepExecution {
   const effectiveAgentId = overrides?.agentId || def.agentId;
   const agentCfg = store.getAgent(effectiveAgentId);
@@ -52,6 +83,9 @@ export function createStepExecution(
   const partnerRolePreset = effectivePartnerRoleId
     ? store.getRole(effectivePartnerRoleId)
     : undefined;
+  const partnerEffortAgentId = overrides?.partnerReasoningAgentId ?? def.partnerAgentId ?? 'codex';
+  const partner = def.kind === 'negotiate' ? store.getAgent(partnerEffortAgentId) : undefined;
+  const effort = getStepReasoningEffortOverrides(def, req);
 
   return {
     id: `step_${crypto.randomUUID().slice(0, 8)}`,
@@ -67,6 +101,10 @@ export function createStepExecution(
     partnerRoleName: partnerRolePreset?.name,
     requestedModel: overrides?.model || (effectiveAgentId === def.agentId ? def.defaultModel : undefined),
     partnerModel: overrides?.partnerModel || def.partnerModel,
+    reasoningEffort: agentCfg?.driver === 'codex-cli' ? effort.reasoningEffort ?? agentCfg.reasoningEffort : undefined,
+    partnerReasoningEffort: partner?.driver === 'codex-cli' ? effort.partnerReasoningEffort ?? partner.reasoningEffort : undefined,
+    reasoningEffortUsesAgentDefault: agentCfg?.driver === 'codex-cli' && effort.reasoningEffort === undefined ? true : undefined,
+    partnerReasoningEffortUsesAgentDefault: partner?.driver === 'codex-cli' && effort.partnerReasoningEffort === undefined ? true : undefined,
     status: 'pending',
     round: 0,
     maxRounds: def.maxRounds ?? (def.kind === 'handoff' ? 1 : 3),
@@ -121,10 +159,11 @@ export function resolvePipelineSteps(
             : checkModelOverride(store, req.partnerModelOverrides?.[def.id], effectivePartnerId);
       return createStepExecution(store, def, {
         agentId: effectiveAgentId,
+        partnerReasoningAgentId: sc?.partnerAgentId,
         roleId: overrideRoleId || undefined,
         model: resolvedModel,
         partnerModel: resolvedPartnerModel,
-      });
+      }, req);
     });
     return {
       pipelineId: template.id,
@@ -270,6 +309,8 @@ export function resolvePipelineSteps(
       partnerRoleId,
       defaultModel: effectiveModel,
       partnerModel: effectivePartnerModel,
+      reasoningEffort: raw.reasoningEffort,
+      partnerReasoningEffort: raw.partnerReasoningEffort,
       instruction: typeof raw.instruction === 'string' ? raw.instruction : '',
       maxRounds:
         typeof raw.maxRounds === 'number' && Number.isInteger(raw.maxRounds) && raw.maxRounds > 0
@@ -329,7 +370,7 @@ export function resolvePipelineSteps(
       rejectTargetStepId: safeRejectTarget,
     };
     stepDefs.set(normalizedDef.id, normalizedDef);
-    return createStepExecution(store, normalizedDef);
+    return createStepExecution(store, normalizedDef, undefined, req);
   });
 
   return {
@@ -344,6 +385,14 @@ export async function preflightRun(
   { store, doctor, registry }: PreflightContext,
   req: CreateRunRequest,
 ): Promise<RunPreflightResponse> {
+  checkReasoningEffort(req.codexReasoningEffort);
+  const effortOverrides = req.stepReasoningEffortOverrides;
+  if (effortOverrides !== undefined) {
+    if (!effortOverrides || typeof effortOverrides !== 'object' || Array.isArray(effortOverrides)) {
+      throw new Error('stepReasoningEffortOverrides 必须为步骤 ID 到思考强度的映射');
+    }
+    for (const effort of Object.values(effortOverrides)) checkReasoningEffort(effort);
+  }
   const workspacePath = req.workspacePath?.trim()
     ? req.workspacePath.trim()
     : store.getWorkspaceState().currentPath;
@@ -403,6 +452,7 @@ export async function preflightRun(
   const topWarnings: string[] = [];
 
   for (const def of candidateDefs) {
+    const effort = getStepReasoningEffortOverrides(def, req);
     const resolution = resolutionMap.get(def.id);
     const optional = def.optional === true;
     const allowSub = isAgentSubstitutionAllowed(def);
@@ -427,6 +477,7 @@ export async function preflightRun(
           effectiveAgentId: originalAgentId,
           effectiveAgentName: origAgent?.name ?? originalAgentId,
           requestedModel: def.defaultModel,
+          reasoningEffort: origAgent?.driver === 'codex-cli' ? effort.reasoningEffort ?? origAgent.reasoningEffort : undefined,
           strictModel: Boolean(def.strictModel),
           status: 'skipped',
           blockingReasons: [],
@@ -597,9 +648,13 @@ export async function preflightRun(
       effectiveAgentId,
       effectiveAgentName: agent?.name ?? effectiveAgentId,
       requestedModel,
+      reasoningEffort: agent?.driver === 'codex-cli' ? effort.reasoningEffort ?? agent.reasoningEffort : undefined,
       strictModel,
       partnerAgentId: effectivePartnerAgentId,
       partnerModel: resolvedPartnerModel,
+      partnerReasoningEffort: def.kind === 'negotiate' && partnerAgent?.driver === 'codex-cli'
+        ? effort.partnerReasoningEffort ?? partnerAgent.reasoningEffort
+        : undefined,
       status,
       blockingReasons: stepBlockers,
       warnings: stepWarnings,

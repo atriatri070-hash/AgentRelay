@@ -11,6 +11,7 @@ import { AdapterRegistry } from './adapters/registry.js';
 import { ConfigStore, findRepoRoot } from './config/store.js';
 import { hasConsoleSession, isConsoleOrigin, isLocalRequest, loadMcpCredential, matchesToken, SESSION_COOKIE } from './config/localAccess.js';
 import { EnvironmentDoctor } from './doctor/doctor.js';
+import { DiscussionManager } from './engine/discussionManager.js';
 import { Orchestrator } from './engine/orchestrator.js';
 import { GitManager } from './hub/gitManager.js';
 import { HubManager } from './hub/hubManager.js';
@@ -38,6 +39,7 @@ export interface ServerAppInstance {
   gitManager: GitManager;
   registry: AdapterRegistry;
   orchestrator: Orchestrator;
+  discussionManager: DiscussionManager;
   doctor: EnvironmentDoctor;
   broadcast: <T>(type: WsMessageType, payload: T) => void;
   close: () => Promise<void>;
@@ -127,6 +129,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
     }
   };
   registry.standby.onWorkersChanged = (workers) => broadcast('standby:updated', workers);
+  const discussionManager = new DiscussionManager(store, hubManager, registry, broadcast);
 
   const idleExitGraceMs = options?.idleExitGraceMs ?? 5000;
   const initialConnectGraceMs = options?.initialConnectGraceMs ?? 30000;
@@ -270,6 +273,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
       hubManager,
       gitManager,
       orchestrator,
+      discussionManager,
       doctor,
       broadcast,
       mcpTokenFile: mcpCredential.tokenFile,
@@ -302,7 +306,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
       closed = true;
       clearExitTimers();
       clearInterval(heartbeat);
-      await orchestrator.close();
+      await Promise.all([orchestrator.close(), discussionManager.shutdown()]);
       for (const client of wss.clients) {
         client.close();
       }
@@ -329,6 +333,7 @@ export function createServerApp(options?: ServerAppOptions): ServerAppInstance {
     gitManager,
     registry,
     orchestrator,
+    discussionManager,
     doctor,
     broadcast,
     close,

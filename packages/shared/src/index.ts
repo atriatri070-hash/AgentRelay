@@ -27,6 +27,23 @@ export interface RunHandoffRecord {
 }
 
 export type AgentPermissionLevel = 'full' | 'workspace' | 'readonly' | 'default';
+export type CodexReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
+
+export const CODEX_REASONING_EFFORTS: readonly CodexReasoningEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const;
+
+export function isCodexReasoningEffort(value: unknown): value is CodexReasoningEffort {
+  return (
+    value === 'low' ||
+    value === 'medium' ||
+    value === 'high' ||
+    value === 'xhigh'
+  );
+}
 
 export const DEFAULT_AGENT_SYSTEM_PROMPT = [
   '【跨任务通用底线】',
@@ -57,6 +74,7 @@ export interface AgentConfig {
   apiKeyEnv?: string;
   /** Optional model identifier */
   model?: string;
+  reasoningEffort?: CodexReasoningEffort;
   availableModels?: string[];
   /** Anti-ban / rate-limit guard: minimum cooldown between calls (ms) */
   cooldownMs: number;
@@ -206,6 +224,7 @@ export interface StepSessionBinding {
   agentId: AgentId;
   workspacePath: string;
   driver: AdapterDriverType | 'simulator';
+  reasoningEffort?: CodexReasoningEffort;
   lastDeliveredRound: number;
   lastDeliveredHandoffFilePath?: string;
   lastRulesHash?: string;
@@ -483,6 +502,8 @@ export interface PipelineStepDef {
   partnerRoleId?: string;
   defaultModel?: string;
   partnerModel?: string;
+  reasoningEffort?: CodexReasoningEffort;
+  partnerReasoningEffort?: CodexReasoningEffort;
   /** Step-level instruction template */
   instruction: string;
   /** Max loop iterations for review/negotiate */
@@ -552,6 +573,11 @@ export interface StepExecution {
   partnerRoleName?: string;
   requestedModel?: string;
   partnerModel?: string;
+  reasoningEffort?: CodexReasoningEffort;
+  partnerReasoningEffort?: CodexReasoningEffort;
+  /** Resolve the Agent default again on subsequent turns. */
+  reasoningEffortUsesAgentDefault?: boolean;
+  partnerReasoningEffortUsesAgentDefault?: boolean;
   actualModel?: string;
   partnerActualModel?: string;
   standbyTaskId?: string;
@@ -657,6 +683,8 @@ export interface RunRecord {
   preflightSnapshot?: RunPreflightSnapshot;
   entryAgentId?: AgentId;
   codexModel?: string;
+  codexReasoningEffort?: CodexReasoningEffort;
+  stepReasoningEffortOverrides?: Record<string, CodexReasoningEffort>;
   modelFallbackPolicy?: ModelFallbackPolicy;
   resumeFallbackPolicy?: SessionResumeFallbackPolicy;
   /** Context assembly mode: standard (default) or lightweight for simple output tasks */
@@ -932,9 +960,11 @@ export interface PreflightStepCheck {
   effectiveAgentId: AgentId;
   effectiveAgentName: string;
   requestedModel?: string;
+  reasoningEffort?: CodexReasoningEffort;
   strictModel: boolean;
   partnerAgentId?: AgentId;
   partnerModel?: string;
+  partnerReasoningEffort?: CodexReasoningEffort;
   status: 'ready' | 'warning' | 'blocked' | 'skipped';
   blockingReasons: string[];
   warnings: string[];
@@ -968,6 +998,8 @@ export interface CreateRunRequest {
   entryAgentId?: AgentId;
   /** Model override for Codex CLI turns in this run. */
   codexModel?: string;
+  codexReasoningEffort?: CodexReasoningEffort;
+  stepReasoningEffortOverrides?: Record<string, CodexReasoningEffort>;
   stepModelOverrides?: Record<string, string>;
   partnerModelOverrides?: Record<string, string>;
   entryModel?: string;
@@ -994,12 +1026,130 @@ export interface ResumeRunRequest {
   nextAgentId?: AgentId;
 }
 
+export type DiscussionStatus =
+  | 'idle'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'consensus'
+  | 'waiting_human'
+  | 'failed';
+
+export interface DiscussionParticipant {
+  agentId: AgentId;
+  /** 角色开关关闭时保留该值 */
+  roleId?: string;
+  /** 留空时使用 Agent 的默认模型 */
+  model?: string;
+  reasoningEffort?: CodexReasoningEffort;
+  /** 后端维护的圆桌专用 CLI 会话 */
+  cliSessionId?: string;
+  /** 该会话已收到的最后一条消息序号 */
+  lastDeliveredSeq?: number;
+  /** 角色、模型或提示词变化后开启新会话 */
+  configFingerprint?: string;
+}
+
+export interface DiscussionMessage {
+  id: string;
+  seq: number;
+  roomId: string;
+  authorType: 'human' | 'agent' | 'system';
+  agentId?: AgentId;
+  authorName: string;
+  roleId?: string;
+  roleName?: string;
+  roleIcon?: string;
+  model?: string;
+  reasoningEffort?: CodexReasoningEffort;
+  content: string;
+  timestamp: string;
+  usage?: TokenUsage;
+  durationMs?: number;
+  mentions?: AgentId[];
+  signal?: 'consensus' | 'need_human' | 'stopped';
+}
+
+export interface DiscussionRoomSummary {
+  id: string;
+  title: string;
+  workspacePath: string;
+  status: DiscussionStatus;
+  participants: DiscussionParticipant[];
+  rolesEnabled: boolean;
+  maxTurns: number;
+  currentTurns: number;
+  activeAgentId?: AgentId;
+  stopReason?: string;
+  messageCount: number;
+  lastMessagePreview?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DiscussionRoom extends DiscussionRoomSummary {
+  messages: DiscussionMessage[];
+}
+
+export interface CreateDiscussionRequest {
+  title?: string;
+  participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
+  rolesEnabled?: boolean;
+  maxTurns?: number;
+}
+
+export interface UpdateDiscussionConfigRequest {
+  title?: string;
+  participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
+  rolesEnabled?: boolean;
+  maxTurns?: number;
+}
+
+export interface SendDiscussionMessageRequest {
+  content: string;
+  mentionAgentIds?: AgentId[];
+  participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
+  rolesEnabled?: boolean;
+  maxTurns?: number;
+}
+
+export interface DistillDiscussionRequest {
+  target: 'plan' | 'rules' | 'custom';
+  customPath?: string;
+  synthesizerAgentId?: AgentId;
+  model?: string;
+  extraInstruction?: string;
+}
+
+export interface DistillDiscussionResponse {
+  target: 'plan' | 'rules' | 'custom';
+  targetPath: string;
+  draftContent: string;
+  existingContent: string;
+  synthesizerAgentId: AgentId;
+}
+
+export interface SaveWorkspaceDocRequest {
+  target: 'plan' | 'rules' | 'custom';
+  customPath?: string;
+  content: string;
+}
+
+export interface SaveWorkspaceDocResponse {
+  ok: true;
+  target: 'plan' | 'rules' | 'custom';
+  targetPath: string;
+}
+
 export type WsMessageType =
   | 'run:updated'
   | 'agent:event'
   | 'hub:public_message'
   | 'hub:direct_message'
   | 'hub:index_updated'
+  | 'discussion:updated'
+  | 'discussion:message'
+  | 'discussion:stream'
   | 'standby:updated'
   | 'notification';
 

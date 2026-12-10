@@ -9,6 +9,7 @@ import type {
   AgentEvent,
   AgentEventType,
   AgentId,
+  CodexReasoningEffort,
   HandoffTask,
   ModelFallbackPolicy,
   PipelineStepKind,
@@ -26,6 +27,7 @@ export interface AdapterRunContext {
   prompt: string;
   agent: AgentConfig;
   modelOverride?: string;
+  reasoningEffortOverride?: CodexReasoningEffort;
   modelFallbackPolicy?: ModelFallbackPolicy;
   /** When set, instructs compatible CLI adapters to resume this exact session/thread ID */
   resumeSessionId?: string;
@@ -42,6 +44,7 @@ export interface AdapterRunContext {
   roleIcon?: string;
   partnerAgentId?: AgentId;
   mode?: 'pipeline' | 'dynamic';
+  discussionMode?: 'turn' | 'distill';
   userPrompt?: string;
   forceLgtmInSim?: boolean;
   onEvent: (event: Omit<AgentEvent, 'id' | 'timestamp'>) => void;
@@ -68,6 +71,8 @@ export interface AdapterRunResult {
   error?: string;
   exitCode?: number;
 }
+
+export class DiscussionAdapterError extends Error {}
 
 export interface AgentAdapter {
   readonly driver: AdapterDriverType;
@@ -177,8 +182,17 @@ export function buildCliArgs(
   workspacePath: string,
   model?: string,
   resumeSessionId?: string,
+  reasoningEffort?: CodexReasoningEffort,
 ): { args: string[]; passPromptViaStdin: boolean } {
   const rawTemplate = Array.isArray(agent.argsTemplate) ? agent.argsTemplate : [];
+  const effectiveEffort = agent.driver === 'codex-cli' ? reasoningEffort ?? agent.reasoningEffort : undefined;
+  let template = effectiveEffort && (resumeSessionId || findCodexExecIndex(rawTemplate) >= 0)
+    ? stripBeforeDoubleDash(rawTemplate, (arg, nextArg) => {
+        const value = codexConfigOverride(arg, nextArg);
+        if (value === undefined || !/^\s*model_reasoning_effort\s*=/.test(value)) return 0;
+        return arg === '-c' || arg === '--config' ? 2 : 1;
+      })
+    : [...rawTemplate];
 
   const permissionLevel = agent.permissionLevel;
   const hasExplicitPermission = Boolean(permissionLevel && permissionLevel !== 'default');
@@ -199,10 +213,11 @@ export function buildCliArgs(
     let hasManualSandboxConfig = false;
     let hasManualFullBypass = false;
 
-    for (let i = 0; i < rawTemplate.length; i += 1) {
-      const arg = rawTemplate[i];
+    for (let i = 0; i < template.length; i += 1) {
+      const arg = template[i];
       if (arg === '--') break;
-      const configValue = codexConfigOverride(arg, rawTemplate[i + 1]);
+      const nextArg = template[i + 1] === '--' ? undefined : template[i + 1];
+      const configValue = codexConfigOverride(arg, nextArg);
       if (preserveFlags.has(arg)) {
         resumeArgs.push(arg);
       } else if (arg === '--dangerously-bypass-approvals-and-sandbox') {
@@ -220,8 +235,9 @@ export function buildCliArgs(
         }
         resumeArgs.push('-c', configValue);
       } else if (!hasExplicitPermission) {
-        if ((arg === '-s' || arg === '--sandbox') && rawTemplate[i + 1]) {
-          manualSandboxMode = rawTemplate[++i];
+        if ((arg === '-s' || arg === '--sandbox') && nextArg) {
+          manualSandboxMode = nextArg;
+          i += 1;
         } else if (arg.startsWith('--sandbox=')) {
           manualSandboxMode = arg.slice('--sandbox='.length);
         } else if (arg.startsWith('-s') && arg.length > 2) {
@@ -244,6 +260,7 @@ export function buildCliArgs(
       resumeArgs.push('-c', `sandbox_mode=${JSON.stringify(manualSandboxMode)}`);
     }
 
+    if (effectiveEffort) resumeArgs.push('-c', `model_reasoning_effort="${effectiveEffort}"`);
     resumeArgs.push('--json');
     if (model) {
       resumeArgs.push('-m', model);
@@ -255,7 +272,6 @@ export function buildCliArgs(
     };
   }
 
-  let template = [...rawTemplate];
   let codexExecIndex = agent.driver === 'codex-cli' ? findCodexExecIndex(template) : -1;
 
   // When an explicit permissionLevel is selected (full / workspace / readonly), strip conflicting
@@ -347,6 +363,7 @@ export function buildCliArgs(
   }
   // Capture thread IDs from Codex exec even when global options come before it.
   if (codexExecIndex >= 0) {
+    if (effectiveEffort) template.splice(codexExecIndex + 1, 0, '-c', `model_reasoning_effort="${effectiveEffort}"`);
     const separator = template.indexOf('--');
     const options = separator < 0 ? template : template.slice(0, separator);
     if (!options.includes('--json')) template.splice(codexExecIndex + 1, 0, '--json');
@@ -427,8 +444,16 @@ export function buildCliArgs(
 export async function killProcessTree(pid: number | undefined): Promise<void> {
   if (!pid) return;
   if (process.platform === 'win32') {
-    await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true })
-      .catch(() => undefined);
+    try {
+      await execFileAsync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 2000 });
+    } catch {
+      // The process may already have exited, or taskkill may lack process-tree access.
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Nothing else to terminate.
+      }
+    }
   } else {
     try {
       process.kill(-pid, 'SIGKILL');
@@ -460,6 +485,7 @@ export interface CliParsedLine {
 export interface CliSpawnOptions {
   ctx: AdapterRunContext;
   parseStdoutLine?: (line: string) => CliParsedLine | null;
+  requireTerminalReceipt?: boolean;
 }
 
 const RECONNECT_LINE_PATTERN =
@@ -508,7 +534,9 @@ const THINKING_JSON_TYPES = new Set([
  */
 export function parseSafeCliJsonOrTextLine(
   line: string,
+  structuredOnly = false,
 ): { type?: AgentEventType; text: string; isFinalChunk?: boolean } | null {
+  if (structuredOnly) return null;
   if (!line.startsWith('{')) {
     return { type: 'message', text: line, isFinalChunk: true };
   }
@@ -620,7 +648,7 @@ export function isSessionResumeError(errText: string): boolean {
 }
 
 export async function spawnCliProcess(options: CliSpawnOptions): Promise<AdapterRunResult> {
-  const { ctx, parseStdoutLine } = options;
+  const { ctx, parseStdoutLine, requireTerminalReceipt } = options;
   const { agent, workspacePath, prompt, signal, runId, stepId, turnId, onEvent } = ctx;
   const startedAtMs = Date.now();
 
@@ -639,16 +667,34 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
     return { output: '', error: msg, exitCode: -1, durationMs: Date.now() - startedAtMs };
   }
 
+  const isWindowsBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved);
+  let cliAgent = agent;
+  if (ctx.discussionMode) {
+    if (isWindowsBatch) {
+      throw new DiscussionAdapterError('圆桌需要原生 CLI 可执行文件，无法通过 Windows 批处理启动。');
+    }
+    const argsTemplate = stripBeforeDoubleDash(agent.argsTemplate, (arg) => {
+      if (arg.startsWith('--dangerously-') || arg === '--continue') return 1;
+      if (agent.driver === 'claude-cli' || agent.driver === 'antigravity-cli') {
+        if (['-r', '--resume', '--conversation', '--session-id'].includes(arg)) return 2;
+        if (/^--(?:resume|conversation|session-id)=/.test(arg) || arg === '-c') return 1;
+      }
+      return 0;
+    });
+    if (agent.driver === 'codex-cli' &&
+      (findCodexExecIndex(argsTemplate) < 0 || argsTemplate.includes('resume'))) {
+      throw new DiscussionAdapterError('圆桌 Codex 参数模板必须使用 exec，由圆桌管理会话续接。');
+    }
+    cliAgent = { ...agent, argsTemplate };
+  }
   const { args, passPromptViaStdin } = buildCliArgs(
-    agent,
+    cliAgent,
     prompt,
     workspacePath,
     ctx.modelOverride,
     ctx.resumeSessionId,
+    ctx.reasoningEffortOverride,
   );
-  const isWindowsBatch =
-    process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolved);
-
   // On Windows, .cmd/.bat shims cannot be spawned without shell (CVE-2024-27980);
   // if prompt is multiline and using .cmd, pass sanitized single-line or stdin when supported.
   const spawnArgs = isWindowsBatch
@@ -666,6 +712,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       : `启动 CLI: ${path.basename(resolved)} (${agent.driver})`,
     meta: { command: resolved, resumed: Boolean(ctx.resumeSessionId), turnId },
   });
+  if (signal?.aborted) return { output: '', error: '任务已取消', exitCode: -1 };
 
   return new Promise<AdapterRunResult>((resolve) => {
     const child = spawn(resolved, spawnArgs, {
@@ -957,7 +1004,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       if (code !== 0) {
         const stderrDetail = stderrLines.slice(-5).join('\n');
         const stdoutErrDetail = stdoutErrorLines.slice(-5).join('\n');
-        const fallbackStdout = !hasSideEffectOrOutput ? stdoutLines.slice(-5).join('\n') : '';
+        const fallbackStdout = !hasSideEffectOrOutput && !requireTerminalReceipt ? stdoutLines.slice(-5).join('\n') : '';
         const errDetail = stderrDetail || stdoutErrDetail || fallbackStdout || `进程退出码 ${code}`;
         const missingTerminalReceipt =
           !sawTerminalReceipt &&
@@ -989,10 +1036,9 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
         (sawDisconnectSignal ||
           isDisconnectErrorText(combinedErrDetail) ||
           (reconnectCount > 0 && (sawStructuredStream || !hasSideEffectOrOutput)));
-      if (missingTerminalOnZero) {
-        const msg = combinedErrDetail
-          ? `CLI 断线且缺少终态回执 (exit=0)，结果未知: ${combinedErrDetail}`
-          : 'CLI 断线且缺少终态回执 (exit=0)，结果未知';
+      if (missingTerminalOnZero || (requireTerminalReceipt && !sawTerminalReceipt)) {
+        const reason = missingTerminalOnZero ? 'CLI 断线且缺少终态回执' : 'CLI 未返回终态回执';
+        const msg = `${reason} (exit=0)，结果未知${combinedErrDetail ? `: ${combinedErrDetail}` : ''}`;
         logEventCount += 1;
         onEvent({ runId, stepId, turnId, agentId: agent.id, type: 'error', content: msg, meta: { turnId, missingTerminalReceipt: true } });
         finish({

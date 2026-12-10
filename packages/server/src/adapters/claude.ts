@@ -16,7 +16,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
       ctx,
       parseStdoutLine: (line) => {
         if (!line.startsWith('{')) {
-          return { type: 'message', text: line, isFinalChunk: true };
+          return parseSafeCliJsonOrTextLine(line, Boolean(ctx.discussionMode));
         }
         try {
           const obj = JSON.parse(line) as {
@@ -79,9 +79,9 @@ export class ClaudeCliAdapter implements AgentAdapter {
             }
             return null;
           }
-          return parseSafeCliJsonOrTextLine(line);
+          return parseSafeCliJsonOrTextLine(line, Boolean(ctx.discussionMode));
         } catch {
-          return { type: 'message', text: line, isFinalChunk: true };
+          return ctx.discussionMode ? null : { type: 'message', text: line, isFinalChunk: true };
         }
       },
     });

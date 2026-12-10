@@ -33,12 +33,12 @@ export function extractCodexTurnUsage(raw: CodexRawUsage | undefined): TokenUsag
   });
 }
 
-export function parseCodexCliLine(line: string): CliParsedLine | null {
+export function parseCodexCliLine(line: string, structuredOnly = false): CliParsedLine | null {
   if (!line.startsWith('{')) {
     if (isReconnectLogLine(line)) {
       return { type: 'reconnect', text: line, isFinalChunk: false, isReconnect: true };
     }
-    return parseSafeCliJsonOrTextLine(line);
+    return parseSafeCliJsonOrTextLine(line, structuredOnly);
   }
   try {
     const obj = JSON.parse(line) as {
@@ -110,9 +110,9 @@ export function parseCodexCliLine(line: string): CliParsedLine | null {
       }
       return { type: 'error', text: errText, isFinalChunk: false };
     }
-    return parseSafeCliJsonOrTextLine(line);
+    return parseSafeCliJsonOrTextLine(line, structuredOnly);
   } catch {
-    return parseSafeCliJsonOrTextLine(line);
+    return parseSafeCliJsonOrTextLine(line, structuredOnly);
   }
 }
 
@@ -122,7 +122,7 @@ export class CodexCliAdapter implements AgentAdapter {
   public async execute(ctx: AdapterRunContext): Promise<AdapterRunResult> {
     return spawnCliProcess({
       ctx,
-      parseStdoutLine: parseCodexCliLine,
+      parseStdoutLine: (line) => parseCodexCliLine(line, Boolean(ctx.discussionMode)),
     });
   }
 

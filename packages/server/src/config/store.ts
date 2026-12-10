@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { DEFAULT_AGENT_SYSTEM_PROMPT, isModelId } from '@agent-relay/shared';
+import { DEFAULT_AGENT_SYSTEM_PROMPT, isCodexReasoningEffort, isModelId } from '@agent-relay/shared';
 import type { AgentEvent, RunEventPage } from '@agent-relay/shared';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,10 +8,17 @@ import type {
   AgentId,
   AgentPermissionLevel,
   BuiltinAgentId,
+  CodexReasoningEffort,
   PipelineTemplate,
   RolePreset,
   RunRecord,
 } from '@agent-relay/shared';
+
+export function parseReasoningEffort(value: unknown): CodexReasoningEffort | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (!isCodexReasoningEffort(value)) throw new Error('思考强度必须为 low、medium、high 或 xhigh');
+  return value;
+}
 
 const BUILTIN_IDS: ReadonlySet<string> = new Set<BuiltinAgentId>([
   'antigravity',
@@ -187,7 +194,6 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     permissionLevel: 'full',
     cooldownMs: 1500,
     timeoutMs: 180_000,
-    defaultRoleId: 'translator',
     mode: 'real',
     systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
@@ -207,7 +213,6 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     permissionLevel: 'full',
     cooldownMs: 2500,
     timeoutMs: 300_000,
-    defaultRoleId: 'frontend-aesthetic',
     mode: 'real',
     systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
@@ -227,7 +232,6 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     permissionLevel: 'full',
     cooldownMs: 3000,
     timeoutMs: 240_000,
-    defaultRoleId: 'backend',
     mode: 'real',
     systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
@@ -242,12 +246,11 @@ export const BUILTIN_AGENTS: AgentConfig[] = [
     enabled: true,
     color: '#a855f7',
     badge: 'DSK',
-    command: 'deepseek',
-    argsTemplate: ['--prompt', '{{prompt}}'],
+    command: 'dsh',
+    argsTemplate: ['--profile', 'headless', '--json', '-'],
     permissionLevel: 'full',
     cooldownMs: 2000,
     timeoutMs: 240_000,
-    defaultRoleId: 'test-refactor',
     mode: 'real',
     systemPrompt: DEFAULT_AGENT_SYSTEM_PROMPT,
   },
@@ -769,6 +772,7 @@ export class ConfigStore {
       apiBaseUrl: input.apiBaseUrl,
       apiKeyEnv: ConfigStore.parseApiKeyEnv(input.apiKeyEnv),
       model: ConfigStore.parseModel(input.model),
+      reasoningEffort: 'reasoningEffort' in input ? parseReasoningEffort(input.reasoningEffort) : undefined,
       availableModels: ConfigStore.parseModels(input.availableModels),
       cooldownMs: typeof input.cooldownMs === 'number' && input.cooldownMs >= 0 ? input.cooldownMs : 1500,
       timeoutMs: typeof input.timeoutMs === 'number' && input.timeoutMs >= 1000 ? input.timeoutMs : 180_000,
@@ -796,6 +800,7 @@ export class ConfigStore {
           ? ConfigStore.parsePermissionLevel(patch.permissionLevel, current.permissionLevel)
           : current.permissionLevel,
       model: 'model' in patch ? ConfigStore.parseModel(patch.model) : current.model,
+      reasoningEffort: 'reasoningEffort' in patch ? parseReasoningEffort(patch.reasoningEffort) : current.reasoningEffort,
       availableModels: 'availableModels' in patch ? ConfigStore.parseModels(patch.availableModels) : current.availableModels,
       apiKeyEnv: 'apiKeyEnv' in patch ? ConfigStore.parseApiKeyEnv(patch.apiKeyEnv) : current.apiKeyEnv,
       id: current.id,

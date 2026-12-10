@@ -32,7 +32,7 @@ const INSTALL_HINTS: Record<string, string> = {
   codex:
     '请运行 `npm install -g @openai/codex` 安装 Codex CLI，并配置 OpenAI 登录或 `OPENAI_API_KEY`。',
   deepseek:
-    '请安装 DeepSeek Harness CLI 并将其加入系统 PATH，或通过编辑配置改为 `openai-compat` 接入 DeepSeek API (`https://api.deepseek.com/v1`)。',
+    '请在 DeepSeek Harness 桌面端安装 dsh 命令，或安装官方 @deepseek-ai/dsh CLI，并确认 dsh --version 可用。',
 };
 
 interface CachedCliState {
@@ -95,6 +95,7 @@ export class EnvironmentDoctor {
       command: a.command,
       mode: a.mode,
       model: a.model ?? '',
+      reasoningEffort: a.driver === 'codex-cli' ? a.reasoningEffort : undefined,
       availableModels: a.availableModels ?? [],
       apiBaseUrl: a.apiBaseUrl ?? '',
       apiKeyEnv: a.apiKeyEnv ?? '',

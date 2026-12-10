@@ -21,6 +21,7 @@ import { prepareAntigravityDesktop } from '../adapters/antigravityDesktop.js';
 import type { StandbyBroker } from '../engine/standbyBroker.js';
 import type { ConfigStore } from '../config/store.js';
 import type { EnvironmentDoctor } from '../doctor/doctor.js';
+import { DiscussionError, type DiscussionManager } from '../engine/discussionManager.js';
 import type { Orchestrator } from '../engine/orchestrator.js';
 import type { GitManager } from '../hub/gitManager.js';
 import { HandoffConflict, type HubManager } from '../hub/hubManager.js';
@@ -30,6 +31,7 @@ export interface ApiRouterDeps {
   hubManager: HubManager;
   gitManager: GitManager;
   orchestrator: Orchestrator;
+  discussionManager: DiscussionManager;
   doctor: EnvironmentDoctor;
   broadcast: <T>(type: WsMessageType, payload: T) => void;
   mcpTokenFile: string;
@@ -73,8 +75,9 @@ function requiredText(value: unknown, field: string, limit = 160): string {
 }
 
 export function createApiRouter(deps: ApiRouterDeps): Router {
-  const { store, hubManager, gitManager, orchestrator, doctor, broadcast, standby } = deps;
+  const { store, hubManager, gitManager, orchestrator, discussionManager, doctor, broadcast, standby } = deps;
   const router = express.Router();
+  const currentWorkspace = () => store.getWorkspaceState().currentPath;
   let preparingAntigravity = false;
   const standbyConfig = (req: Request) => ({
     entryPath: path.join(store.repoRoot, 'packages', 'mcp', 'dist', 'wait-handoff.js'),
@@ -330,6 +333,40 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     }),
   );
 
+  // Discussion roundtable
+  router.get('/discussions', (_req, res) => {
+    res.json(discussionManager.listRooms(currentWorkspace()));
+  });
+
+  router.post('/discussions', (req, res) => {
+    res.status(201).json(discussionManager.createRoom(currentWorkspace(), req.body ?? {}));
+  });
+
+  router.get('/discussions/:id', (req, res) => {
+    res.json(discussionManager.getRoom(currentWorkspace(), paramStr(req.params.id)));
+  });
+
+  router.patch('/discussions/:id', (req, res) => {
+    res.json(discussionManager.updateRoomConfig(currentWorkspace(), paramStr(req.params.id), req.body ?? {}));
+  });
+
+  router.delete('/discussions/:id', asyncHandler(async (req, res) => {
+    await discussionManager.deleteRoom(currentWorkspace(), paramStr(req.params.id));
+    res.json({ ok: true });
+  }));
+
+  router.post('/discussions/:id/messages', (req, res) => {
+    res.json(discussionManager.sendMessage(currentWorkspace(), paramStr(req.params.id), req.body ?? {}));
+  });
+
+  router.post('/discussions/:id/stop', (req, res) => {
+    res.json(discussionManager.stopDiscussion(currentWorkspace(), paramStr(req.params.id)));
+  });
+
+  router.post('/discussions/:id/distill', asyncHandler(async (req, res) => {
+    res.json(await discussionManager.distillDiscussion(currentWorkspace(), paramStr(req.params.id), req.body ?? {}));
+  }));
+
   // Hub
   router.get('/hub/overview', (_req, res) => {
     const ws = store.getWorkspaceState().currentPath;
@@ -350,6 +387,18 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
       const status = msg.includes('不存在') ? 404 : 400;
       throw new HttpError(status, msg);
     }
+  });
+
+  router.get('/hub/plan', (_req, res) => {
+    res.json(discussionManager.readPlan(currentWorkspace()));
+  });
+
+  router.put('/hub/plan', (req, res) => {
+    res.json(discussionManager.saveWorkspaceDoc(currentWorkspace(), { target: 'plan', content: req.body?.content }));
+  });
+
+  router.put('/hub/workspace-doc', (req, res) => {
+    res.json(discussionManager.saveWorkspaceDoc(currentWorkspace(), req.body ?? {}));
   });
 
   router.put('/hub/rules', (req, res) => {
@@ -1054,7 +1103,7 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
       res.status(409).json({ error: err.message });
       return;
     }
-    if (err instanceof HttpError) {
+    if (err instanceof HttpError || err instanceof DiscussionError) {
       res.status(err.status).json({ error: err.message });
       return;
     }

@@ -13,6 +13,7 @@ import type {
   PublicMessage,
   RunHandoffRecord,
 } from '@agent-relay/shared';
+import { resolveSafePath } from './safePath.js';
 
 interface LegacyHandoff {
   id: string;
@@ -197,6 +198,10 @@ export class HubManager {
   }
 
   public updateRules(workspacePath: string, content: string): string {
+    return this.writeRules(workspacePath, content);
+  }
+
+  public writeRules(workspacePath: string, content: string): string {
     this.ensureInitialized(workspacePath);
     const rulesPath = path.join(this.getHubDir(workspacePath), 'public', 'rules.md');
     fs.writeFileSync(rulesPath, content, 'utf8');
@@ -578,6 +583,9 @@ export class HubManager {
     this.ensureInitialized(workspacePath);
     const hubDir = this.getHubDir(workspacePath);
     const target = this.resolveSafePath(hubDir, relPath);
+    if (path.relative(hubDir, target).split(path.sep)[0].toLowerCase() === 'discussions') {
+      throw new Error('请通过圆桌接口读取讨论记录');
+    }
     if (!fs.existsSync(target)) {
       throw new Error(`Hub 文件不存在: ${relPath}`);
     }
@@ -603,6 +611,7 @@ export class HubManager {
 
     const nodes: HubFileNode[] = [];
     for (const entry of entries) {
+      if (currentDir === rootDir && entry.name.toLowerCase() === 'discussions') continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
       if (entry.isDirectory()) {
@@ -1092,26 +1101,7 @@ export class HubManager {
   }
 
   private resolveSafePath(baseDir: string, unsafeRelPath: string): string {
-    if (!unsafeRelPath || typeof unsafeRelPath !== 'string') {
-      throw new Error('文件路径不能为空');
-    }
-    if (path.isAbsolute(unsafeRelPath) || /^[a-zA-Z]:/.test(unsafeRelPath)) {
-      throw new Error(`禁止使用绝对路径: ${unsafeRelPath}`);
-    }
-    const normalizedBase = path.resolve(baseDir);
-    const resolvedTarget = path.resolve(normalizedBase, unsafeRelPath);
-    const rel = path.relative(normalizedBase, resolvedTarget);
-    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
-      throw new Error(`检测到非法路径穿越: ${unsafeRelPath}`);
-    }
-    let entryPath = normalizedBase;
-    for (const segment of rel.split(path.sep)) {
-      entryPath = path.join(entryPath, segment);
-      if (fs.lstatSync(entryPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        throw new Error('.agent-hub 的文件不能使用符号链接');
-      }
-    }
-    return resolvedTarget;
+    return resolveSafePath(baseDir, unsafeRelPath);
   }
 
   private sanitizeChannelId(channelId: string): string {

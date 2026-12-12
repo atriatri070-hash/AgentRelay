@@ -17,6 +17,7 @@ import type {
   DoctorReport,
 } from '@agent-relay/shared';
 import { isModelId } from '@agent-relay/shared';
+import { getAntigravityCliEnv } from '../adapters/antigravity.js';
 import { resolveCommandPath } from '../adapters/base.js';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { ConfigStore } from '../config/store.js';
@@ -74,6 +75,8 @@ export class EnvironmentDoctor {
       driver: agent.driver,
       command: agent.command,
       mode: agent.mode,
+      argsTemplate: agent.argsTemplate,
+      permissionLevel: agent.permissionLevel,
       apiBaseUrl: agent.apiBaseUrl ?? '',
       apiKeyEnv: agent.apiKeyEnv ?? '',
       model: agent.model ?? '',
@@ -94,6 +97,8 @@ export class EnvironmentDoctor {
       driver: a.driver,
       command: a.command,
       mode: a.mode,
+      argsTemplate: a.argsTemplate,
+      permissionLevel: a.permissionLevel,
       model: a.model ?? '',
       reasoningEffort: a.driver === 'codex-cli' ? a.reasoningEffort : undefined,
       availableModels: a.availableModels ?? [],
@@ -751,8 +756,7 @@ export class EnvironmentDoctor {
           : {
               status: 'failed',
               source: 'cli_probe',
-              models: models.map((m) => m.id),
-              defaultModel: agent.model,
+              models: [],
               error: discovered.error || 'agy models 返回为空或失败',
               message: `模型发现失败：${discovered.error || '未能从 agy models 拉取模型列表'}`,
               checkedAt,
@@ -764,8 +768,8 @@ export class EnvironmentDoctor {
           status: check.status,
           version: check.version,
           resolvedPath: check.resolvedPath,
-          source: discovered.models.length > 0 ? 'cli_probe' : 'configured',
-          defaultModel: discovered.defaultModel || agent.model,
+          source: discovered.models.length > 0 || models.length === 0 ? 'cli_probe' : 'configured',
+          defaultModel: state.status === 'discovered' ? state.defaultModel : agent.model,
           models,
           error: discovered.models.length === 0 ? state.error : undefined,
           message: connected
@@ -968,7 +972,8 @@ export class EnvironmentDoctor {
     try {
       const isBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedPath);
       const { stdout } = await execFileAsync(resolvedPath, ['models'], {
-        timeout: 12_000,
+        timeout: 35_000,
+        env: await getAntigravityCliEnv(),
         windowsHide: true,
         shell: isBatch,
       });
@@ -986,8 +991,22 @@ export class EnvironmentDoctor {
         });
       }
     } catch (err) {
-      const e = err as { stderr?: string; message?: string };
-      probeError = (e.stderr || e.message || 'agy models 执行失败').trim().slice(0, 200);
+      const e = err as { stderr?: string; stdout?: string; killed?: boolean };
+      const detail = [e.stderr, e.stdout].filter(Boolean).join('\n').split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !/^Fetching available models[.\s…]*$/i.test(line))
+        .join('\n');
+      if (/\b(?:no such host|eai_again|enotfound)\b/i.test(detail)) {
+        probeError = 'agy 无法解析 Google 服务域名。请检查 DNS 或当前代理连接。';
+      } else if (/TLS handshake timeout/i.test(detail)) {
+        probeError = 'agy 连接 Google 服务时 TLS 握手超时。请检查当前网络或代理线路。';
+      } else if (e.killed) {
+        probeError = 'agy models 在 35 秒内未返回模型列表。请检查 Google 服务的网络或代理连接。';
+      } else if (/\bplease sign in\b/i.test(detail)) {
+        probeError = 'Antigravity CLI 当前需要登录。请在终端启动已配置的 agy，完成登录后重新探测。';
+      } else {
+        probeError = detail.slice(0, 200) || 'agy models 执行失败，CLI 未返回具体原因。';
+      }
     }
 
     let defaultModel: string | undefined;

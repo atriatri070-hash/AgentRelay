@@ -21,6 +21,7 @@ interface ChangedFilesContext {
 
 const GATE_RAW_CAPTURE_MAX_CHARS = 512_000;
 const DEFAULT_GATE_PRUNE_MAX_CHARS = 2_800;
+const DEFAULT_GATE_TIMEOUT_MS = 60_000;
 const ANSI_ESCAPE_RE = /\x1B\[[0-9;]*[a-zA-Z]/g;
 const GATE_ERROR_LINE_RE =
   /\b(error|err!|failed|fail|exception|panic|fatal|assertionerror|typeerror|syntaxerror|referenceerror|rangeerror|enoent|not ok|traceback|unhandled|timed out)\b|ts\d{4}:|✖|✗|✘|❌|^\s*FAIL\b|^\s*ERROR\b|门禁执行超时/i;
@@ -31,6 +32,28 @@ export interface PrunedGateLogResult {
   originalChars: number;
   prunedChars: number;
   omittedLines: number;
+}
+
+export function getGateTimeoutMs(timeoutMs?: number): number {
+  return typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 100
+    ? Math.round(timeoutMs)
+    : DEFAULT_GATE_TIMEOUT_MS;
+}
+
+export function requiresStepGate(stepDef: PipelineStepDef | undefined): boolean {
+  return stepDef?.acceptance?.requireGatePass === true ||
+    Boolean(stepDef?.gateCommand && stepDef.acceptance?.requireGatePass !== false);
+}
+
+function getCurrentGateEvidence(step: StepExecution, round: number): AcceptanceEvidence | undefined {
+  return step.evidences?.filter((evidence) => evidence.round === round && evidence.source === 'gate_command').at(-1);
+}
+
+export function getGateApprovalBlock(step: StepExecution, stepDef: PipelineStepDef | undefined): string | undefined {
+  if (!requiresStepGate(stepDef)) return undefined;
+  const evidence = getCurrentGateEvidence(step, step.round);
+  if (stepDef?.gateCommand && evidence?.verdict === 'passed' && evidence.exitCode === 0) return undefined;
+  return '当前轮次的必测门禁未通过。请补充指令后重试、修复后复验或终止任务。';
 }
 
 /**
@@ -139,10 +162,10 @@ async function runGateCommand(
   workspacePath: string,
   command: string,
   signal: AbortSignal,
-  timeoutMs = 60_000,
+  timeoutMs?: number,
 ): Promise<{
-  ok: boolean;
   status: 'passed' | 'failed' | 'timeout';
+  retryable: boolean;
   exitCode: number | null;
   durationMs: number;
   output: string;
@@ -160,6 +183,7 @@ async function runGateCommand(
     });
     let output = '';
     let timedOut = false;
+    let launchFailed = false;
     let termination: Promise<void> | undefined;
     const appendOutput = (chunk: string) => {
       output = output + chunk;
@@ -172,15 +196,17 @@ async function runGateCommand(
     const stop = () => {
       termination ??= killProcessTree(child.pid);
     };
-    const effectiveTimeout = timeoutMs >= 100 ? timeoutMs : 60_000;
     const timer = setTimeout(() => {
       timedOut = true;
       stop();
-    }, effectiveTimeout);
+    }, getGateTimeoutMs(timeoutMs));
     signal.addEventListener('abort', stop, { once: true });
     child.stdout.setEncoding('utf8').on('data', appendOutput);
     child.stderr.setEncoding('utf8').on('data', appendOutput);
-    child.on('error', (err) => appendOutput(err.message));
+    child.on('error', (err) => {
+      launchFailed = true;
+      appendOutput(err.message);
+    });
     child.once('close', async (code) => {
       clearTimeout(timer);
       signal.removeEventListener('abort', stop);
@@ -193,8 +219,10 @@ async function runGateCommand(
           ? 'passed'
           : 'failed';
       resolve({
-        ok,
         status,
+        // Shells use these exit codes for commands they cannot find or execute.
+        retryable: status === 'failed' && !signal.aborted && !launchFailed &&
+          code !== null && code > 0 && ![126, 127, 9009].includes(code),
         exitCode: timedOut ? null : code,
         durationMs: Date.now() - startedMs,
         output: output.trim(),
@@ -302,7 +330,7 @@ export async function runStepGateIfConfigured(
   changedFiles: string[],
   persistedHandoffPath: string,
   labelPrefix: string,
-): Promise<boolean> {
+): Promise<{ aborted: boolean; retryableFailure?: AcceptanceEvidence }> {
   if (stepDef?.gateCommand) {
     const gateResult = await runGateCommand(
       run.workspacePath,
@@ -310,21 +338,17 @@ export async function runStepGateIfConfigured(
       signal,
       stepDef.gateTimeoutMs,
     );
-    if (signal.aborted) return true;
-    let logFilePath: string | undefined;
-    if (gateResult.output.length > 0) {
-      const savedLog = hubManager.writeRunGateLog(run.workspacePath, run.id, {
-        stepDefId: step.stepDefId,
-        stepName: step.name,
-        round: step.round,
-        command: gateResult.command,
-        status: gateResult.status,
-        exitCode: gateResult.exitCode,
-        durationMs: gateResult.durationMs,
-        rawOutput: gateResult.output,
-      });
-      logFilePath = savedLog.relPath;
-    }
+    if (signal.aborted) return { aborted: true };
+    const { relPath: logFilePath } = hubManager.writeRunGateLog(run.workspacePath, run.id, {
+      stepDefId: step.stepDefId,
+      stepName: step.name,
+      round: step.round,
+      command: gateResult.command,
+      status: gateResult.status,
+      exitCode: gateResult.exitCode,
+      durationMs: gateResult.durationMs,
+      rawOutput: gateResult.output,
+    });
     const prunedGate = pruneGateLogOutput(gateResult.output, {
       command: gateResult.command,
       logFilePath,
@@ -340,7 +364,7 @@ export async function runStepGateIfConfigured(
         : gateResult.status === 'timeout'
           ? '超时'
           : `失败 (exit=${gateResult.exitCode ?? 'unknown'})`;
-    appendStepEvidence(step, {
+    const evidence = appendStepEvidence(step, {
       round: step.round,
       criterion: `门禁命令通过: ${stepDef.gateCommand}`,
       verdict: gateResult.status,
@@ -364,10 +388,10 @@ export async function runStepGateIfConfigured(
     });
     hubManager.updateRunRecord(run.workspacePath, run.id, {
       verifications: [
-        `[R${step.round}] ${labelPrefix} "${stepDef.gateCommand}": ${gateVerdictLabel}${logFilePath ? ` (日志: .agent-hub/${logFilePath})` : ''}`,
+        `[R${step.round}] ${labelPrefix} "${stepDef.gateCommand}": ${gateVerdictLabel} (日志: .agent-hub/${logFilePath})`,
       ],
     });
-    return false;
+    return { aborted: false, retryableFailure: gateResult.retryable && evidence.required ? evidence : undefined };
   }
   if (stepDef?.acceptance?.requireGatePass === true) {
     recordGateNotRunEvidence(
@@ -378,7 +402,7 @@ export async function runStepGateIfConfigured(
       changedFiles,
     );
   }
-  return false;
+  return { aborted: false };
 }
 
 export function evaluateCurrentRoundAcceptance(
@@ -386,10 +410,7 @@ export function evaluateCurrentRoundAcceptance(
   stepDef: PipelineStepDef | undefined,
   round: number,
 ): { ok: boolean; configured: boolean; reason?: string } {
-  const requiresGate = Boolean(
-    (stepDef?.gateCommand && stepDef.acceptance?.requireGatePass !== false) ||
-      stepDef?.acceptance?.requireGatePass === true,
-  );
+  const requiresGate = requiresStepGate(stepDef);
   const requiresReview =
     (step.kind === 'review' && stepDef?.acceptance?.requireReviewLgtm !== false) ||
     stepDef?.acceptance?.requireReviewLgtm === true;
@@ -408,8 +429,7 @@ export function evaluateCurrentRoundAcceptance(
     if (!stepDef?.gateCommand) {
       failures.push('步骤要求门禁通过，但未配置 gateCommand，测试未运行');
     } else {
-      const gateEvs = roundEvidences.filter((ev) => ev.source === 'gate_command');
-      const latestGate = gateEvs[gateEvs.length - 1];
+      const latestGate = getCurrentGateEvidence(step, round);
       if (!latestGate) {
         failures.push(`第 ${round} 轮尚未运行门禁命令 "${stepDef.gateCommand}"`);
       } else if (latestGate.verdict === 'timeout') {

@@ -154,6 +154,25 @@ function codexConfigOverride(arg: string, nextArg: string | undefined): string |
   return arg.match(/^(?:--config=|-c=?)([^=].*)$/)?.[1];
 }
 
+function isMxcFeatureFlag(arg: string, nextArg: string | undefined): boolean {
+  return ((arg === '--enable' || arg === '--disable') && nextArg === 'prefer_mxc') ||
+    arg === '--enable=prefer_mxc' || arg === '--disable=prefer_mxc';
+}
+
+export function preferWindowsCodexSandbox(args: string[], platform = process.platform, insertAt = 0): string[] {
+  if (platform !== 'win32') return args;
+  for (let i = 0; i < args.length && args[i] !== '--'; i += 1) {
+    const value = codexConfigOverride(args[i], args[i + 1]);
+    if (isMxcFeatureFlag(args[i], args[i + 1]) ||
+        (value && /^\s*features(?:\.prefer_mxc\s*=|\s*=.*\bprefer_mxc\s*=)/.test(value))) return args;
+  }
+  return [...args.slice(0, insertAt), '-c', 'features.prefer_mxc=true', ...args.slice(insertAt)];
+}
+
+export function windowsBatchArgs(args: string[]): string[] {
+  return args.map((arg) => `"${arg.replace(/"/g, '\\"').replace(/\r?\n/g, ' ')}"`);
+}
+
 function isCodexSandboxConfigArg(value: string | undefined): boolean {
   return value !== undefined && /^\s*(sandbox_mode|approval_policy)\s*=/.test(value);
 }
@@ -234,6 +253,11 @@ export function buildCliArgs(
           hasManualSandboxConfig = true;
         }
         resumeArgs.push('-c', configValue);
+      } else if (isMxcFeatureFlag(arg, nextArg) || arg === '-p' || arg === '--profile') {
+        resumeArgs.push(arg);
+        if (!arg.includes('=') && nextArg !== undefined) resumeArgs.push(template[++i]);
+      } else if (arg.startsWith('--profile=') || /^-p=?[^-]/.test(arg)) {
+        resumeArgs.push(arg);
       } else if (!hasExplicitPermission) {
         if ((arg === '-s' || arg === '--sandbox') && nextArg) {
           manualSandboxMode = nextArg;
@@ -484,6 +508,7 @@ export interface CliParsedLine {
 
 export interface CliSpawnOptions {
   ctx: AdapterRunContext;
+  env?: NodeJS.ProcessEnv;
   parseStdoutLine?: (line: string) => CliParsedLine | null;
   requireTerminalReceipt?: boolean;
 }
@@ -697,9 +722,11 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
   );
   // On Windows, .cmd/.bat shims cannot be spawned without shell (CVE-2024-27980);
   // if prompt is multiline and using .cmd, pass sanitized single-line or stdin when supported.
-  const spawnArgs = isWindowsBatch
-    ? args.map((a) => `"${a.replace(/"/g, '\\"').replace(/\r?\n/g, ' ')}"`)
+  const execIndex = agent.driver === 'codex-cli' ? findCodexExecIndex(args) : -1;
+  const cliArgs = execIndex >= 0
+    ? preferWindowsCodexSandbox(args, process.platform, execIndex + (args[execIndex + 1] === 'resume' ? 2 : 1))
     : args;
+  const spawnArgs = isWindowsBatch ? windowsBatchArgs(cliArgs) : cliArgs;
 
   onEvent({
     runId,
@@ -720,7 +747,7 @@ export async function spawnCliProcess(options: CliSpawnOptions): Promise<Adapter
       shell: isWindowsBatch,
       windowsHide: true,
       detached: process.platform !== 'win32',
-      env: { ...process.env },
+      env: options.env ?? { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 

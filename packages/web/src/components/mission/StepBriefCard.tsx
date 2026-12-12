@@ -124,13 +124,29 @@ export const StepBriefCard: React.FC<{
             : wl.status === 'warning'
               ? 'bg-[var(--status-warning)]'
               : 'bg-[var(--status-success)]';
+        const optNum = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+        const rawReported = optNum(wl.reportedInputTokens);
+        const rawEstimated = optNum(wl.estimatedPromptTokens);
+        const hasBoth = rawReported !== undefined && rawEstimated !== undefined;
+        const isLegacyActual = wl.source === 'actual';
+        const isLegacyEst = wl.source === 'estimated' && rawEstimated === undefined && rawReported === undefined;
+        const reported = rawReported ?? (isLegacyActual ? wl.currentTokens : undefined);
+        const estimated = rawEstimated ?? (isLegacyEst ? wl.currentTokens : undefined);
+        const sourceLabel =
+          wl.source === 'reported_input' ? '上报输入' : isLegacyActual ? '旧版上报' : isLegacyEst ? '旧版估算' : '提示词估算';
+        const tooltip = [
+          `保护水位：${wl.currentTokens.toLocaleString()} / ${wl.maxTokens.toLocaleString()} Token（采用：${sourceLabel}${hasBoth ? '，取两项较大值触发保护阈值' : '，用于保护阈值判断'}）`,
+          `CLI 上报输入：${reported !== undefined ? `${reported.toLocaleString()} Token（${isLegacyActual ? '旧版上报值，语义不明确；' : ''}可能为累计或单次调用值）` : '未记录（可能为累计或单次调用值）'}`,
+          `提示词估算：${estimated !== undefined ? `${estimated.toLocaleString()} Token（${isLegacyEst ? '旧版估算值，' : ''}按累计提示词字符数/3 向上取整）` : '未记录（按累计提示词字符数/3 向上取整）'}`,
+          '说明：仅作会话轮换保护参考，不代表模型实际上下文占用。',
+        ].join('\n');
         return (
           <div className="mt-2 flex flex-wrap items-center gap-2 text-[10px] text-[var(--text-secondary)]">
             <div
               className="flex min-w-[150px] flex-1 items-center gap-2"
-              title={`单会话上下文水位：${wl.currentTokens.toLocaleString()} / ${wl.maxTokens.toLocaleString()} Token（${wl.source === 'actual' ? '实测输入' : '字符估算'}）`}
+              title={tooltip}
             >
-              <span className="shrink-0 text-[var(--text-muted)]">会话水位</span>
+              <span className="shrink-0 text-[var(--text-muted)]">保护水位·{sourceLabel}</span>
               <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--bg-elevated)]">
                 <div
                   className={`h-full rounded-full transition-all ${barColor}`}

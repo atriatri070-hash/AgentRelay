@@ -195,6 +195,8 @@ export function PipelineStepEditor({
                         partnerModel: nextKind === 'negotiate' ? step.partnerModel : undefined,
                         rejectTargetStepId:
                           nextKind === 'review' ? step.rejectTargetStepId : undefined,
+                        retryOnGateFailure:
+                          nextKind === 'review' ? step.retryOnGateFailure : undefined,
                       };
                     });
                   }}
@@ -419,28 +421,121 @@ export function PipelineStepEditor({
                 })()}
 
                 {s.kind === 'review' && (
-                  <div className="min-w-[190px] text-[11px] text-[var(--text-secondary)]">
-                    <div className="mb-1">打回目标步</div>
-                    <CustomSelect
-                      ariaLabel="打回目标步"
-                      value={s.rejectTargetStepId ?? ''}
-                      onChange={(nextVal) =>
-                        onUpdateStep(s.id, (step) => ({
-                          ...step,
-                          rejectTargetStepId: nextVal || undefined,
-                        }))
-                      }
-                      options={[
-                        { value: '', label: '自动打回上一棒' },
-                        ...earlierSteps.map((prevStep, pIdx) => ({
-                          value: prevStep.id,
-                          label: `第 ${pIdx + 1} 步 · ${prevStep.name.trim() || '未命名步骤'}`,
-                        })),
-                      ]}
-                    />
-                  </div>
+                  <>
+                    <div className="min-w-[190px] text-[11px] text-[var(--text-secondary)]">
+                      <div className="mb-1">
+                        {s.retryOnGateFailure ? '返工目标步（前置实现步）' : '打回目标步'}
+                      </div>
+                      <CustomSelect
+                        ariaLabel="打回目标步"
+                        value={s.rejectTargetStepId ?? ''}
+                        onChange={(nextVal) =>
+                          onUpdateStep(s.id, (step) => ({
+                            ...step,
+                            rejectTargetStepId: nextVal || undefined,
+                          }))
+                        }
+                        options={[
+                          {
+                            value: '',
+                            label: s.retryOnGateFailure
+                              ? '请选择前置实现步（必选）'
+                              : '自动打回上一棒',
+                          },
+                          ...earlierSteps.map((prevStep, pIdx) => ({
+                            value: prevStep.id,
+                            label: `第 ${pIdx + 1} 步 · ${prevStep.name.trim() || '未命名步骤'}${
+                              prevStep.kind !== 'handoff' ? ` (${prevStep.kind})` : ''
+                            }`,
+                          })),
+                        ]}
+                      />
+                    </div>
+
+                    <div className="flex flex-col justify-end pb-1">
+                      <label
+                        title="开启后：审查通过 [LGTM] 会实测门禁命令；若命令返回普通非零退出码且已开启自动交棒，将自动打回所选前置实现步返工（最多自动返工 1 次，共 2 轮）"
+                        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-[11px] font-medium transition ${
+                          s.retryOnGateFailure
+                            ? 'border-[var(--accent-primary)]/50 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                            : 'border-[var(--border-default)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={s.retryOnGateFailure === true}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            onUpdateStep(s.id, (step) => {
+                              if (!checked) {
+                                return { ...step, retryOnGateFailure: undefined };
+                              }
+                              const nearestHandoff = [...earlierSteps]
+                                .reverse()
+                                .find((prev) => prev.kind === 'handoff');
+                              const currentTargetValid =
+                                Boolean(step.rejectTargetStepId) &&
+                                earlierSteps.some(
+                                  (prev) =>
+                                    prev.id === step.rejectTargetStepId &&
+                                    prev.kind === 'handoff',
+                                );
+                              return {
+                                ...step,
+                                retryOnGateFailure: true,
+                                maxRounds: 2,
+                                rejectTargetStepId: currentTargetValid
+                                  ? step.rejectTargetStepId
+                                  : nearestHandoff?.id ?? step.rejectTargetStepId,
+                                ...(step.acceptance?.requireGatePass === false
+                                  ? {
+                                      acceptance: {
+                                        ...step.acceptance,
+                                        requireGatePass: true,
+                                      },
+                                    }
+                                  : {}),
+                              };
+                            });
+                          }}
+                          className="accent-[var(--accent-primary)]"
+                        />
+                        <span>门禁失败时打回实现步</span>
+                      </label>
+                    </div>
+                  </>
                 )}
               </div>
+
+              {s.kind === 'review' && s.retryOnGateFailure && (
+                <div className="space-y-1.5 pl-6">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      必测门禁命令（审查 [LGTM] 后由后端在工作区实测）
+                    </span>
+                    <span className="rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                      最多自动返工 1 次（共 2 轮）
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    aria-label={`${s.name || `第 ${idx + 1} 步`} 必测门禁命令`}
+                    value={s.gateCommand ?? ''}
+                    onChange={(e) =>
+                      onUpdateStep(s.id, (step) => ({
+                        ...step,
+                        gateCommand: e.target.value || undefined,
+                      }))
+                    }
+                    placeholder="必填：例如 npm test 或 npm run build"
+                    className={`w-full rounded-[var(--radius-sm)] border bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)] ${
+                      !s.gateCommand?.trim()
+                        ? 'border-[var(--status-danger)]/60'
+                        : 'border-[var(--border-default)]'
+                    }`}
+                  />
+                </div>
+              )}
 
               {isInstructionExpanded && (
                 <div className="space-y-2 pl-6">
@@ -456,18 +551,20 @@ export function PipelineStepEditor({
                     placeholder="可选：输入本步的细分要求或协议提示（留空则沿用任务总目标或默认审查指令）"
                     className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
                   />
-                  <input
-                    type="text"
-                    value={s.gateCommand ?? ''}
-                    onChange={(e) =>
-                      onUpdateStep(s.id, (step) => ({
-                        ...step,
-                        gateCommand: e.target.value || undefined,
-                      }))
-                    }
-                    placeholder="可选：门禁命令（例如 npm test；配置后当前轮次退出码为 0 才自动交棒）"
-                    className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
-                  />
+                  {!(s.kind === 'review' && s.retryOnGateFailure) && (
+                    <input
+                      type="text"
+                      value={s.gateCommand ?? ''}
+                      onChange={(e) =>
+                        onUpdateStep(s.id, (step) => ({
+                          ...step,
+                          gateCommand: e.target.value || undefined,
+                        }))
+                      }
+                      placeholder="可选：门禁命令（例如 npm test；配置后当前轮次退出码为 0 才自动交棒）"
+                      className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+                    />
+                  )}
                   <div className="flex flex-wrap items-center gap-4 text-[11px] text-[var(--text-secondary)]">
                     <label className="inline-flex cursor-pointer items-center gap-1.5">
                       <input

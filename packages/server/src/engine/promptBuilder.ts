@@ -35,19 +35,21 @@ export function buildSessionWaterlineSnapshot(
   maxSessionInputTokens = DEFAULT_MAX_SESSION_INPUT_TOKENS,
 ): SessionContextWaterline {
   const maxTokens = Math.max(1, Math.round(maxSessionInputTokens));
-  const hasActual =
-    typeof binding.latestInputTokens === 'number' &&
-    Number.isFinite(binding.latestInputTokens) &&
-    binding.latestInputTokens > 0;
-  const currentTokens = hasActual
-    ? Math.round(binding.latestInputTokens!)
-    : estimateTokensFromChars(binding.accumulatedPromptChars ?? 0);
+  // Some CLIs report session totals. Keep the existing guard without claiming
+  // these are live context measurements or adding overlapping inputs together.
+  const input = binding.latestInputTokens;
+  const reportedInputTokens = input && Number.isFinite(input) && input > 0 ? Math.round(input) : undefined;
+  const estimatedPromptTokens = estimateTokensFromChars(binding.accumulatedPromptChars ?? 0);
+  const currentTokens = Math.max(reportedInputTokens ?? 0, estimatedPromptTokens);
   const ratio = Number((currentTokens / maxTokens).toFixed(3));
   return {
     currentTokens,
     maxTokens,
     ratio,
-    source: hasActual ? 'actual' : 'estimated',
+    source: reportedInputTokens !== undefined && reportedInputTokens >= estimatedPromptTokens
+      ? 'reported_input' : 'estimated',
+    reportedInputTokens,
+    estimatedPromptTokens,
     status: ratio >= SESSION_WATERLINE_WARNING_RATIO ? 'warning' : 'healthy',
     ...(binding.sessionTurnCount !== undefined ? { sessionTurnCount: binding.sessionTurnCount } : {}),
   };
@@ -76,7 +78,7 @@ export function evaluateSessionWaterline(params: {
   }
 
   if (base.currentTokens >= maxTokens) {
-    const label = base.source === 'actual' ? '实测输入' : '估算上下文';
+    const label = base.source === 'reported_input' ? '上报输入（可能累计）' : '提示词字符估算值';
     return {
       shouldRotate: true,
       idleMs,
@@ -84,7 +86,7 @@ export function evaluateSessionWaterline(params: {
         ...base,
         status: 'rotated',
         rotatedReason: 'token_waterline',
-        rotatedMessage: `同步骤会话${label}已达 ${base.currentTokens.toLocaleString()} / ${maxTokens.toLocaleString()} Token（超过水位阈值），已自动切换为全新干净会话并携带最新交接文件指针`,
+        rotatedMessage: `同步骤会话${label}已达 ${base.currentTokens.toLocaleString()} / ${maxTokens.toLocaleString()} Token（达到保护阈值），已自动切换为全新干净会话并携带最新交接文件指针`,
       },
     };
   }

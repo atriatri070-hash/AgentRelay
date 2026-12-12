@@ -7,6 +7,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Unlock,
   X,
 } from 'lucide-react';
 import type {
@@ -14,6 +15,7 @@ import type {
   AgentId,
   CodexReasoningEffort,
   DiscussionParticipant,
+  DiscussionPermissionLevel,
   DiscussionStatus,
   DoctorReport,
   RolePreset,
@@ -38,6 +40,7 @@ interface DiscussionComposerProps {
   doctorReport?: DoctorReport | null;
   participants: DiscussionParticipantDraft[];
   rolesEnabled: boolean;
+  permissionLevel: DiscussionPermissionLevel;
   maxTurns: number;
   status: DiscussionStatus;
   submitting: boolean;
@@ -47,22 +50,30 @@ interface DiscussionComposerProps {
   onUpdateAgent?: (id: string, patch: Partial<AgentConfig>) => Promise<AgentConfig>;
   onChangeParticipants: (next: DiscussionParticipantDraft[]) => void;
   onToggleRolesEnabled: (enabled: boolean) => void;
+  onChangePermissionLevel: (permissionLevel: DiscussionPermissionLevel) => void;
   onChangeMaxTurns: (maxTurns: number) => void;
   onSend: (content: string) => Promise<void>;
   onStop: () => Promise<void>;
 }
 
-const SUPPORTED_REAL_DRIVERS = new Set([
+const READONLY_REAL_DRIVERS = new Set([
   'antigravity-cli',
   'claude-cli',
   'codex-cli',
   'openai-compat',
 ]);
 
-export function isAgentDiscussionSupported(agent: AgentConfig): boolean {
+export function isAgentDiscussionSupported(
+  agent: AgentConfig,
+  permissionLevel: DiscussionPermissionLevel = 'full',
+): boolean {
   if (!agent.enabled) return false;
   if (agent.mode === 'simulate') return true;
-  return SUPPORTED_REAL_DRIVERS.has(agent.driver);
+  if (agent.driver === 'standby-bridge') return false;
+  if (permissionLevel === 'readonly') {
+    return READONLY_REAL_DRIVERS.has(agent.driver);
+  }
+  return true;
 }
 
 const TURN_LIMIT_OPTIONS = [
@@ -79,6 +90,7 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
   doctorReport,
   participants,
   rolesEnabled,
+  permissionLevel,
   maxTurns,
   status,
   submitting,
@@ -88,6 +100,7 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
   onUpdateAgent,
   onChangeParticipants,
   onToggleRolesEnabled,
+  onChangePermissionLevel,
   onChangeMaxTurns,
   onSend,
   onStop,
@@ -136,7 +149,7 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
 
   const toggleParticipant = (agent: AgentConfig) => {
     if (isRunning) return;
-    if (!isAgentDiscussionSupported(agent)) return;
+    if (!isAgentDiscussionSupported(agent, permissionLevel)) return;
     if (selectedIds.has(agent.id)) {
       if (participants.length <= 1) return; // keep at least 1 participant
       onChangeParticipants(participants.filter((p) => p.agentId !== agent.id));
@@ -205,7 +218,7 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
         model: agent.model,
       });
       const ids = res.models.map((m) => m.id).filter(Boolean);
-      if (ids.length === 0) {
+      if (res.error || res.readiness?.modelDiscovery.status === 'failed' || ids.length === 0) {
         setDiscoverError(res.message || '未探测到可用模型');
         return;
       }
@@ -378,7 +391,7 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
         <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3 py-2">
           <span className="mr-0.5 text-[11px] text-[var(--text-muted)]">参与:</span>
           {enabledAgents.map((agent) => {
-            const supported = isAgentDiscussionSupported(agent);
+            const supported = isAgentDiscussionSupported(agent, permissionLevel);
             const selected = selectedIds.has(agent.id);
             const participant = participants.find((p) => p.agentId === agent.id);
             const matchedRole =
@@ -401,7 +414,9 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
                     ? selected
                       ? '点击取消选中（保留至少 1 位）；点右侧图标可调帽子与模型'
                       : `点击邀请 ${agent.name} 加入讨论`
-                    : `${agent.name}（${agent.driver}）真实模式暂不支持只读圆桌，切换演练模式可用`
+                    : agent.driver === 'standby-bridge'
+                      ? `${agent.name} 处于桌面待命桥接模式，暂不支持直接加入圆桌讨论`
+                      : `${agent.name}（${agent.driver}）暂不支持只读沙箱，切换到「完全权限」或演练模式可用`
                 }
               >
                 <button
@@ -516,13 +531,35 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
               </div>
             )}
 
-            <span
-              className="inline-flex items-center gap-1 text-[11px] text-[var(--text-muted)]"
-              title="圆桌讨论强制以只读权限运行，AI 仅能阅读代码分析架构，不会修改工作区源码"
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() =>
+                onChangePermissionLevel(permissionLevel === 'full' ? 'readonly' : 'full')
+              }
+              title={
+                permissionLevel === 'full'
+                  ? '当前：完全权限（工具读代码、排查命令与联网全畅通，提示词高优禁止擅改源码）。点击切换为「只读沙箱」'
+                  : '当前：只读沙箱（由 CLI/系统沙箱锁死写入，Windows 下可能限制联网或部分命令）。点击切换为「完全权限」'
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                permissionLevel === 'readonly'
+                  ? 'border-[var(--status-success)]/45 bg-[var(--status-success-soft)] text-[var(--status-success)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+              }`}
             >
-              <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-success)]" />
-              <span>只读讨论</span>
-            </span>
+              {permissionLevel === 'readonly' ? (
+                <>
+                  <ShieldCheck className="h-3 w-3" />
+                  <span>只读沙箱</span>
+                </>
+              ) : (
+                <>
+                  <Unlock className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <span>完全权限</span>
+                </>
+              )}
+            </button>
           </div>
 
           <div className="flex items-center gap-2">

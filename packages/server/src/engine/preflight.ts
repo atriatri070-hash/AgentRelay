@@ -8,11 +8,15 @@ import type {
   PreflightStepResolution,
   RunPreflightResponse,
   StepExecution,
+  StepGatePlan,
 } from '@agent-relay/shared';
 import { isCodexReasoningEffort, isModelId, supportsModelSelection } from '@agent-relay/shared';
 import type { AdapterRegistry } from '../adapters/registry.js';
 import type { ConfigStore } from '../config/store.js';
 import type { EnvironmentDoctor } from '../doctor/doctor.js';
+import { getGateTimeoutMs, requiresStepGate } from './acceptance.js';
+
+const GATE_RETRY_MAX_ROUNDS = 2;
 
 interface PreflightContext {
   store: ConfigStore;
@@ -107,7 +111,7 @@ export function createStepExecution(
     partnerReasoningEffortUsesAgentDefault: partner?.driver === 'codex-cli' && effort.partnerReasoningEffort === undefined ? true : undefined,
     status: 'pending',
     round: 0,
-    maxRounds: def.maxRounds ?? (def.kind === 'handoff' ? 1 : 3),
+    maxRounds: def.retryOnGateFailure === true ? GATE_RETRY_MAX_ROUNDS : def.maxRounds ?? (def.kind === 'handoff' ? 1 : 3),
   };
 }
 
@@ -322,6 +326,7 @@ export function resolvePipelineSteps(
         typeof raw.gateTimeoutMs === 'number' && Number.isFinite(raw.gateTimeoutMs) && raw.gateTimeoutMs >= 100
           ? Math.round(raw.gateTimeoutMs)
           : undefined,
+      retryOnGateFailure: raw.retryOnGateFailure,
       acceptance:
         raw.acceptance && typeof raw.acceptance === 'object'
           ? {
@@ -381,6 +386,38 @@ export function resolvePipelineSteps(
   };
 }
 
+export function planGate(
+  def: PipelineStepDef,
+  earlierSteps: PipelineStepDef[],
+  resolutions: Map<string, PreflightStepResolution>,
+  autoApprove: boolean,
+): { gate?: StepGatePlan; errors: string[] } {
+  const command = typeof def.gateCommand === 'string' ? def.gateCommand.trim() : '';
+  const required = requiresStepGate({ ...def, gateCommand: command });
+  const gate: StepGatePlan | undefined = command
+    ? { command, required, timeoutMs: getGateTimeoutMs(def.gateTimeoutMs) }
+    : undefined;
+  const errors: string[] = [];
+  if (def.retryOnGateFailure !== undefined && typeof def.retryOnGateFailure !== 'boolean') {
+    errors.push('门禁失败自动返工必须为布尔值');
+  }
+  if (def.retryOnGateFailure === true) {
+    if (def.kind !== 'review') errors.push('仅审查步骤支持门禁失败自动返工');
+    if (!gate?.required) errors.push('启用门禁失败自动返工需要配置必测门禁命令');
+    if (def.maxRounds !== undefined && def.maxRounds !== GATE_RETRY_MAX_ROUNDS) {
+      errors.push('门禁失败自动返工的审查轮次上限必须为 2（最多自动返工一次）');
+    }
+    const targetId = typeof def.rejectTargetStepId === 'string' ? def.rejectTargetStepId.trim() : '';
+    const target = earlierSteps.find((step) => step.id === targetId);
+    if (!target || target.kind !== 'handoff' || (target.optional && resolutions.get(target.id)?.action === 'skip')) {
+      errors.push('门禁失败自动返工需要显式指定一个位于审查前且未跳过的实现（handoff）步骤');
+    } else if (gate && errors.length === 0) {
+      gate.retry = { targetStepId: target.id, targetStepName: target.name.trim(), maxRounds: GATE_RETRY_MAX_ROUNDS, enabled: autoApprove };
+    }
+  }
+  return { gate, errors };
+}
+
 export async function preflightRun(
   { store, doctor, registry }: PreflightContext,
   req: CreateRunRequest,
@@ -398,7 +435,7 @@ export async function preflightRun(
     : store.getWorkspaceState().currentPath;
   const simulationMode = req.simulationMode ?? false;
   const modelFallbackPolicy = req.modelFallbackPolicy ?? 'strict';
-  const configFingerprint = doctor.getConfigFingerprint();
+  const agentFingerprint = doctor.getConfigFingerprint();
   const checkedAt = new Date().toISOString();
   const allAgents = store.getAgents();
   const enabledAgents = allAgents.filter((a) => a.enabled);
@@ -451,7 +488,7 @@ export async function preflightRun(
   const topBlockers: string[] = [];
   const topWarnings: string[] = [];
 
-  for (const def of candidateDefs) {
+  for (const [index, def] of candidateDefs.entries()) {
     const effort = getStepReasoningEffortOverrides(def, req);
     const resolution = resolutionMap.get(def.id);
     const optional = def.optional === true;
@@ -487,6 +524,9 @@ export async function preflightRun(
         continue;
       }
     }
+
+    const gatePlan = planGate(def, candidateDefs.slice(0, index), resolutionMap, req.autoApprove !== false);
+    stepBlockers.push(...gatePlan.errors);
 
     if (resolution?.action === 'substitute') {
       if (!allowSub) {
@@ -656,6 +696,8 @@ export async function preflightRun(
         ? effort.partnerReasoningEffort ?? partnerAgent.reasoningEffort
         : undefined,
       status,
+      gate: gatePlan.gate,
+      gateConfigurationErrors: gatePlan.errors.length ? gatePlan.errors : undefined,
       blockingReasons: stepBlockers,
       warnings: stepWarnings,
       readiness,
@@ -666,6 +708,11 @@ export async function preflightRun(
   if (stepChecks.every((s) => s.status === 'skipped')) {
     topBlockers.push('至少需要保留 1 个未跳过的执行步骤');
   }
+
+  const gatePlans = stepChecks.flatMap((step) => step.gate ? [[step.stepId, step.gate]] : []);
+  const configFingerprint = gatePlans.length
+    ? crypto.createHash('sha256').update(JSON.stringify([agentFingerprint, gatePlans])).digest('hex')
+    : agentFingerprint;
 
   return {
     canLaunch: topBlockers.length === 0,

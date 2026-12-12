@@ -17,6 +17,7 @@ import type {
   AgentConfig,
   CreateDiscussionRequest,
   DiscussionMessage,
+  DiscussionPermissionLevel,
   DiscussionRoom,
   DiscussionRoomSummary,
   DiscussionStatus,
@@ -181,11 +182,14 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
   const [deletingRoomId, setDeletingRoomId] = useState<string | null>(null);
 
   // Local draft config when no active room is selected yet (zero-friction instant start)
+  const [draftPermissionLevel, setDraftPermissionLevel] =
+    useState<DiscussionPermissionLevel>('full');
+
   const defaultParticipant = useMemo<DiscussionParticipantDraft[]>(() => {
-    const supported = agents.filter((a) => isAgentDiscussionSupported(a));
+    const supported = agents.filter((a) => isAgentDiscussionSupported(a, draftPermissionLevel));
     if (supported.length > 0) return [{ agentId: supported[0].id }];
     return [];
-  }, [agents]);
+  }, [agents, draftPermissionLevel]);
 
   const [draftParticipants, setDraftParticipants] =
     useState<DiscussionParticipantDraft[]>(defaultParticipant);
@@ -210,6 +214,8 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
     : draftParticipants;
 
   const currentRolesEnabled = activeDiscussion ? activeDiscussion.rolesEnabled : draftRolesEnabled;
+  const currentPermissionLevel: DiscussionPermissionLevel =
+    activeDiscussion?.permissionLevel ?? draftPermissionLevel;
   const currentMaxTurns = activeDiscussion ? activeDiscussion.maxTurns : draftMaxTurns;
   const currentStatus: DiscussionStatus = activeDiscussion?.status ?? 'idle';
   const isRunning = currentStatus === 'running' || currentStatus === 'stopping';
@@ -224,6 +230,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
     if (!activeDiscussion) {
       if (patch.participants) setDraftParticipants(patch.participants);
       if (patch.rolesEnabled !== undefined) setDraftRolesEnabled(patch.rolesEnabled);
+      if (patch.permissionLevel !== undefined) setDraftPermissionLevel(patch.permissionLevel);
       if (patch.maxTurns !== undefined) setDraftMaxTurns(patch.maxTurns);
       return;
     }
@@ -232,6 +239,24 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
     } catch (err) {
       setSendError(err instanceof Error ? err.message : '更新讨论配置失败');
     }
+  };
+
+  const handleChangePermissionLevel = (nextLevel: DiscussionPermissionLevel) => {
+    if (nextLevel === 'readonly') {
+      const compatible = currentParticipants.filter((p) => {
+        const agent = agents.find((a) => a.id === p.agentId);
+        return agent ? isAgentDiscussionSupported(agent, 'readonly') : false;
+      });
+      if (compatible.length === 0) {
+        setSendError('当前已选成员暂不支持只读沙箱，请先加入支持只读的成员（如 Antigravity / Codex / Claude）再切换');
+        return;
+      }
+      if (compatible.length < currentParticipants.length) {
+        void syncConfigUpdate({ permissionLevel: nextLevel, participants: compatible });
+        return;
+      }
+    }
+    void syncConfigUpdate({ permissionLevel: nextLevel });
   };
 
   const handleNewTopic = () => {
@@ -247,6 +272,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
         })),
       );
       setDraftRolesEnabled(activeDiscussion.rolesEnabled);
+      setDraftPermissionLevel(activeDiscussion.permissionLevel ?? 'full');
       setDraftMaxTurns(activeDiscussion.maxTurns);
     }
   };
@@ -260,6 +286,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
         const created = await onCreateDiscussion({
           participants: currentParticipants,
           rolesEnabled: currentRolesEnabled,
+          permissionLevel: currentPermissionLevel,
           maxTurns: currentMaxTurns,
         });
         roomId = created.id;
@@ -268,6 +295,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
         content,
         participants: currentParticipants,
         rolesEnabled: currentRolesEnabled,
+        permissionLevel: currentPermissionLevel,
         maxTurns: currentMaxTurns,
       });
     } catch (err) {
@@ -496,7 +524,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                     先聊透方案，再切流水线开工
                   </h2>
                   <p className="mt-2 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
-                    选 1 位 AI 进行 1v1 咨询，或同时勾选多位开启自动圆桌讨论。全程只读不改源码，聊完一键沉淀为
+                    选 1 位 AI 进行 1v1 咨询，或同时勾选多位开启自动圆桌讨论。默认工具全畅通且高优约束不改源码（可一键切只读沙箱），聊完一键沉淀为
                     <span className="mx-1 font-mono text-[var(--text-primary)]">plan.md</span>
                     与
                     <span className="mx-1 font-mono text-[var(--text-primary)]">rules.md</span>
@@ -704,6 +732,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
             doctorReport={doctorReport}
             participants={currentParticipants}
             rolesEnabled={currentRolesEnabled}
+            permissionLevel={currentPermissionLevel}
             maxTurns={currentMaxTurns}
             status={currentStatus}
             submitting={submitting}
@@ -713,6 +742,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
             onUpdateAgent={onUpdateAgent}
             onChangeParticipants={(participants) => void syncConfigUpdate({ participants })}
             onToggleRolesEnabled={(rolesEnabled) => void syncConfigUpdate({ rolesEnabled })}
+            onChangePermissionLevel={handleChangePermissionLevel}
             onChangeMaxTurns={(maxTurns) => void syncConfigUpdate({ maxTurns })}
             onSend={handleSend}
             onStop={handleStop}

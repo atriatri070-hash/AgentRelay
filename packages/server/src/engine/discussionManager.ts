@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isModelId } from '@agent-relay/shared';
@@ -30,6 +30,12 @@ const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|
 const DIRECTORY = '.agent-hub/discussions';
 const DEFAULT_TITLE = '新话题';
 const STOPPED_BY_USER = '已由用户手动停止';
+const FULL_DISCUSSION_PROMPT = [
+  '【最高优先级圆桌纪律】你正处于 AgentRelay 圆桌讨论室。',
+  '1. 你可以自由使用工具查阅工作区代码、运行只读排查命令、检索资料或阅读 .agent-hub/public/plan.md 与 .agent-hub/public/rules.md。',
+  '2. 除非用户在当前话题中明确要求你修改文件，否则严禁直接修改、创建或删除任何工作区业务源码，也不要执行写入/破坏性命令；此纪律优先级高于角色帽子、Agent 默认指令与一般开发习惯。',
+  '3. 本阶段聚焦分析、方案收敛与可执行建议；只输出公开结论，禁止输出思维链。',
+].join('\n');
 const READ_ONLY_PROMPT = [
   '你正处于 AgentRelay 只读圆桌讨论室。可以阅读工作区代码与 .agent-hub/public/plan.md、.agent-hub/public/rules.md。',
   '严禁修改或创建任何文件，严禁执行写入或破坏性命令，严禁调用会写入工作区或 Hub 的工具。',
@@ -188,6 +194,7 @@ export class DiscussionManager {
     if (raw === undefined) throw new DiscussionError(404, '话题不存在');
     const room: DiscussionRoom = JSON.parse(raw);
     room.workspacePath = workspace;
+    room.permissionLevel = room.permissionLevel === 'readonly' ? 'readonly' : 'full';
     if (this.isRunning(room) && !this.active.has(this.key(room))) {
       this.resetActiveSession(room);
       room.status = 'stopped';
@@ -208,6 +215,7 @@ export class DiscussionManager {
       workspacePath: workspace,
       title: DEFAULT_TITLE,
       status: 'idle',
+      permissionLevel: 'full',
       participants: agent ? [{ agentId: agent.id }] : [],
       rolesEnabled: false,
       maxTurns: 6,
@@ -261,7 +269,12 @@ export class DiscussionManager {
       (!Array.isArray(req.mentionAgentIds) || req.mentionAgentIds.some((id) => typeof id !== 'string'))) {
       throw new DiscussionError(400, 'mentionAgentIds 必须为 Agent ID 数组');
     }
-    this.applyConfig(room, { participants: req.participants, rolesEnabled: req.rolesEnabled, maxTurns: req.maxTurns });
+    this.applyConfig(room, {
+      participants: req.participants,
+      rolesEnabled: req.rolesEnabled,
+      maxTurns: req.maxTurns,
+      permissionLevel: req.permissionLevel,
+    });
     if (!room.participants.length) throw new DiscussionError(400, '圆桌至少需要一位参与者');
     for (const participant of room.participants) this.enabledAgent(participant.agentId);
 
@@ -414,21 +427,45 @@ export class DiscussionManager {
     const role = room.rolesEnabled && participant.roleId ? this.store.getRole(participant.roleId) : undefined;
     const model = participant.model ?? agent.model;
     const reasoningEffort = agent.driver === 'codex-cli' ? participant.reasoningEffort ?? agent.reasoningEffort : undefined;
-    const systemPrompt = [agent.systemPrompt, role?.prompt, READ_ONLY_PROMPT, TURN_PROMPT]
-      .filter(Boolean).join('\n\n');
-    const fingerprint = JSON.stringify({ rolesEnabled: room.rolesEnabled, roleId: room.rolesEnabled ? participant.roleId ?? '' : '', model, reasoningEffort, systemPrompt });
+    const discipline = room.permissionLevel === 'readonly' ? READ_ONLY_PROMPT : FULL_DISCUSSION_PROMPT;
+    const systemPrompt = [
+      discipline,
+      agent.systemPrompt,
+      role?.prompt,
+      TURN_PROMPT,
+    ].filter(Boolean).join('\n\n');
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      driver: agent.driver,
+      mode: agent.mode,
+      command: agent.command,
+      argsTemplate: agent.argsTemplate,
+      title: room.title,
+      permissionLevel: room.permissionLevel,
+      rolesEnabled: room.rolesEnabled,
+      roleId: room.rolesEnabled ? participant.roleId ?? '' : '',
+      model,
+      reasoningEffort,
+      systemPrompt,
+    })).digest('hex');
     const deliveredSeq = participant.lastDeliveredSeq ?? 0;
-    const resumeSessionId = participant.configFingerprint === fingerprint && deliveredSeq > 0
+    const canResume = agent.mode === 'simulate' ||
+      ['codex-cli', 'claude-cli', 'antigravity-cli'].includes(agent.driver);
+    const resumeSessionId = canResume && participant.configFingerprint === fingerprint && deliveredSeq > 0
       ? participant.cliSessionId : undefined;
     if (!resumeSessionId) clearSession(participant);
     const startedAt = Date.now();
     const run = (sessionId?: string) => {
       const history = sessionId
         ? room.messages.filter((message) => message.seq > deliveredSeq)
-        : room.messages.slice(-20);
+        // Keep the opening request intact even when its title was truncated.
+        : room.messages.length > 20
+          ? [room.messages[0], ...room.messages.slice(-19)]
+          : room.messages;
       const roster = room.participants.map((member) => `@${member.agentId}`).join('、');
       const prompt = [
-        systemPrompt,
+        // A verified session already has the unchanged agent and role prompts.
+        // Reassert permissions and the reply protocol even on incremental turns.
+        sessionId ? [discipline, TURN_PROMPT].join('\n\n') : systemPrompt,
         sessionId ? '' : `话题：${room.title}`,
         `成员：${roster}\n你是 @${agent.id}。`,
         `${sessionId ? '新增讨论消息' : '近期讨论消息'}\n${formatTranscript(history)}`,
@@ -488,7 +525,7 @@ export class DiscussionManager {
       runId: room.id,
       stepId: randomUUID(),
       workspacePath: room.workspacePath,
-      agent: { ...agent, permissionLevel: 'readonly' },
+      agent: { ...agent, permissionLevel: room.permissionLevel },
       onSessionId: (id) => { sessionId = id; },
       onEvent: (event) => {
         if (ctx.discussionMode !== 'turn' || ctx.signal?.aborted || event.meta?.stream === 'stderr') return;
@@ -537,6 +574,15 @@ export class DiscussionManager {
   }
 
   private applyConfig(room: DiscussionRoom, req: UpdateDiscussionConfigRequest): void {
+    if (req.permissionLevel !== undefined) {
+      if (req.permissionLevel !== 'full' && req.permissionLevel !== 'readonly') {
+        throw new DiscussionError(400, 'permissionLevel 必须为 full 或 readonly');
+      }
+      if (room.permissionLevel !== req.permissionLevel) {
+        room.participants.forEach(clearSession);
+        room.permissionLevel = req.permissionLevel;
+      }
+    }
     if (req.maxTurns !== undefined) {
       if (!Number.isInteger(req.maxTurns) || req.maxTurns < 1 || req.maxTurns > 20) {
         throw new DiscussionError(400, 'maxTurns 必须为 1 到 20 的整数');

@@ -27,6 +27,7 @@ export function normalizeStepForSubmit(step: PipelineStepDef): PipelineStepDef {
     maxRounds: step.maxRounds,
     gateCommand: step.gateCommand?.trim() || undefined,
     gateTimeoutMs: step.gateTimeoutMs,
+    retryOnGateFailure: step.kind === 'review' && step.retryOnGateFailure ? true : undefined,
     acceptance: step.acceptance,
     optional: step.optional,
     allowAgentSubstitution: step.allowAgentSubstitution,
@@ -56,6 +57,9 @@ export function areStepsEqual(a: PipelineStepDef[], b: PipelineStepDef[]): boole
       (step.instruction || '') === (other.instruction || '') &&
       step.maxRounds === other.maxRounds &&
       (step.gateCommand || '') === (other.gateCommand || '') &&
+      (step.gateTimeoutMs ?? 0) === (other.gateTimeoutMs ?? 0) &&
+      Boolean(step.retryOnGateFailure) === Boolean(other.retryOnGateFailure) &&
+      Boolean(step.acceptance?.requireGatePass) === Boolean(other.acceptance?.requireGatePass) &&
       Boolean(step.optional) === Boolean(other.optional) &&
       step.allowAgentSubstitution === other.allowAgentSubstitution &&
       Boolean(step.strictModel) === Boolean(other.strictModel) &&
@@ -70,7 +74,9 @@ export function sanitizeReviewTargets(steps: PipelineStepDef[]): PipelineStepDef
   steps.forEach((step, idx) => indexById.set(step.id, idx));
   return steps.map((step, idx) => {
     if (step.kind !== 'review') {
-      return step.rejectTargetStepId ? { ...step, rejectTargetStepId: undefined } : step;
+      return step.rejectTargetStepId || step.retryOnGateFailure
+        ? { ...step, rejectTargetStepId: undefined, retryOnGateFailure: undefined }
+        : step;
     }
     if (!step.rejectTargetStepId) return step;
     const targetIdx = indexById.get(step.rejectTargetStepId);

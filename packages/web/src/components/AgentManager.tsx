@@ -313,7 +313,9 @@ const AgentEditorCard: React.FC<{
 
   const handleDiscoverModels = async () => {
     setDiscovering(true);
+    setDiscovery(null);
     setDiscoveryError(null);
+    setModelFilter('');
     try {
       const effectiveDriver = standby
         ? 'standby-bridge'
@@ -328,6 +330,7 @@ const AgentEditorCard: React.FC<{
         model: model.trim() || undefined,
       });
       setDiscovery(res);
+      if (res.error || res.readiness?.modelDiscovery.status === 'failed') return;
       if (res.models.length > 0 && !availableModels.trim()) {
         setAvailableModels(res.models.map((m) => m.id).join(', '));
       }
@@ -341,9 +344,11 @@ const AgentEditorCard: React.FC<{
     }
   };
 
+  const discoveryFailed = Boolean(discovery?.error || discovery?.readiness?.modelDiscovery.status === 'failed');
+  const discoveredModels = discoveryFailed ? [] : discovery?.models ?? [];
   const parsedModelChoices = Array.from(
     new Set([
-      ...(discovery?.models.map((m) => m.id) ?? []),
+      ...discoveredModels.map((m) => m.id),
       ...availableModels
         .split(/[,，\r\n]+/)
         .map((item) => item.trim())
@@ -461,7 +466,7 @@ const AgentEditorCard: React.FC<{
             value={model}
             onChange={setModel}
             options={parsedModelChoices.map((id) => {
-              const found = discovery?.models.find((m) => m.id === id);
+              const found = discoveredModels.find((m) => m.id === id);
               return { value: id, label: found?.name };
             })}
             placeholder="留空跟随默认，或点右上角探测"
@@ -556,31 +561,40 @@ const AgentEditorCard: React.FC<{
       {discovery && (() => {
         const q = modelFilter.trim().toLowerCase();
         const visibleModels = q
-          ? discovery.models.filter(
+          ? discoveredModels.filter(
               (m) =>
                 m.id.toLowerCase().includes(q) ||
                 (m.name && m.name.toLowerCase().includes(q)),
             )
-          : discovery.models;
+          : discoveredModels;
         return (
           <div className="mt-3 rounded-[var(--radius-md)] border border-[var(--border-default)] bg-[var(--bg-elevated)]/65 p-3.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                {discovery.connected ? (
+              <div className="flex min-w-0 flex-1 items-start gap-2" role={discoveryFailed ? 'alert' : 'status'}>
+                {discoveryFailed || !discovery.connected ? (
+                  <XCircle className="h-4 w-4 shrink-0 text-[var(--status-danger)]" />
+                ) : discovery.readiness?.modelDiscovery.status === 'discovered' ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-success)]" />
                 ) : (
-                  <XCircle className="h-4 w-4 shrink-0 text-[var(--status-warning)]" />
+                  <Tag className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                 )}
-                <span className="truncate font-medium text-[var(--text-primary)]">
-                  {discovery.message}
-                </span>
+                <div className="min-w-0 space-y-1">
+                  <p className={`break-words font-medium ${discoveryFailed ? 'text-[var(--status-danger)]' : 'text-[var(--text-primary)]'}`}>
+                    {discovery.message}
+                  </p>
+                  {discoveryFailed && discovery.source === 'configured' && discovery.models.length > 0 && (
+                    <p className="text-[var(--text-secondary)]">
+                      已保留 {discovery.models.length} 个已保存模型 ID，当前可用性尚未验证。
+                    </p>
+                  )}
+                </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                {discovery.models.length > 0 && (
+                {discoveredModels.length > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setAvailableModels(discovery.models.map((m) => m.id).join(', '));
+                      setAvailableModels(discoveredModels.map((m) => m.id).join(', '));
                       if (discovery.defaultModel) setModel(discovery.defaultModel);
                     }}
                     className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
@@ -602,14 +616,14 @@ const AgentEditorCard: React.FC<{
               </div>
             </div>
 
-            {discovery.models.length > 6 && (
+            {discoveredModels.length > 6 && (
               <div className="relative mt-2.5">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
                 <input
                   type="text"
                   value={modelFilter}
                   onChange={(e) => setModelFilter(e.target.value)}
-                  placeholder={`筛选 ${discovery.models.length} 个模型…`}
+                  placeholder={`筛选 ${discoveredModels.length} 个模型…`}
                   className="w-full rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-input)] py-1.5 pr-7 pl-8 text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
                 />
                 {modelFilter && (
@@ -624,7 +638,7 @@ const AgentEditorCard: React.FC<{
               </div>
             )}
 
-            {discovery.models.length > 0 && (
+            {discoveredModels.length > 0 && (
               <div className="mt-2.5 max-h-56 overflow-y-auto pr-0.5">
                 {visibleModels.length === 0 ? (
                   <div className="py-4 text-center text-xs text-[var(--text-muted)]">

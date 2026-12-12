@@ -77,7 +77,7 @@ function scripted(
   reply: (ctx: AdapterRunContext, index: number) => string | AdapterRunResult,
 ) {
   const calls: AdapterRunContext[] = [];
-  for (const driver of ['antigravity-cli', 'codex-cli', 'claude-cli'] as const) {
+  for (const driver of ['antigravity-cli', 'codex-cli', 'claude-cli', 'deepseek-cli', 'custom-cli', 'standby-bridge'] as const) {
     app.registry.register({
       driver,
       async execute(ctx) {
@@ -101,8 +101,10 @@ test('话题 CRUD、索引恢复、工作区与公共信息流隔离', async (t)
   fs.mkdirSync(other);
   const api = await connect(app);
   assert.deepEqual(await api.request('/discussions'), []);
+  await api.request('/discussions', 'POST', { permissionLevel: 'workspace' }, 400);
   const created: DiscussionRoom = await api.request('/discussions', 'POST', {}, 201);
   assert.equal(created.title, '新话题');
+  assert.equal(created.permissionLevel, 'full');
   assert.deepEqual(created.participants, [{ agentId: 'antigravity' }]);
   assert.equal(created.maxTurns, 6);
   assert.equal(fs.existsSync(path.join(workspace, '.agent-hub/public/feed.jsonl')), false);
@@ -116,8 +118,9 @@ test('话题 CRUD、索引恢复、工作区与公共信息流隔离', async (t)
   for (const invalid of [
     { maxTurns: 21 }, { maxTurns: 1.5 }, { rolesEnabled: 'false' }, { participants: [{}] },
     { participants: [{ agentId: 'unknown' }] }, { participants: [{ agentId: 'claude', roleId: 'unknown' }] },
-    { participants: [{ agentId: 'claude', model: '../../invalid' }] },
+    { participants: [{ agentId: 'claude', model: '../../invalid' }] }, { permissionLevel: 'workspace' },
   ]) await api.request(route, 'PATCH', invalid, 400);
+  await api.request(`${route}/messages`, 'POST', { content: '验证权限', permissionLevel: null }, 400);
   assert.deepEqual(await api.request(route), saved);
   await api.request('/discussions/%2e%2e%2fnope', 'GET', undefined, 400);
   await api.request('/discussions/index', 'GET', undefined, 400);
@@ -147,6 +150,94 @@ test('话题 CRUD、索引恢复、工作区与公共信息流隔离', async (t)
   assert.deepEqual(await api.request('/discussions'), []);
   assert.equal(fs.readFileSync(feed, 'utf8'), before);
   assert.deepEqual(manager.listRooms(other), []);
+});
+
+test('旧版话题缺少权限或使用旧权限值时按完全权限加载', (t) => {
+  const { workspace, app, manager } = setup(t);
+  const room = manager.createRoom(workspace, { permissionLevel: 'readonly' });
+  assert.equal(room.permissionLevel, 'readonly');
+  const roomFile = path.join(workspace, '.agent-hub', 'discussions', `${room.id}.json`);
+  const restarted = new DiscussionManager(app.store, app.hubManager, app.registry, () => {});
+  for (const permissionLevel of [undefined, 'workspace']) {
+    fs.writeFileSync(roomFile, JSON.stringify({ ...room, permissionLevel }));
+    assert.equal(restarted.getRoom(workspace, room.id).permissionLevel, 'full');
+    assert.equal(restarted.listRooms(workspace)[0].permissionLevel, 'full');
+  }
+});
+
+test('完全权限纪律优先于 Agent 与角色提示，并允许 DeepSeek 和自定义 CLI', async (t) => {
+  const { workspace, app, manager } = setup(t);
+  const calls = scripted(app, () => '公开建议');
+  const agent = app.store.updateAgent('deepseek', { systemPrompt: '测试 Agent 指令', permissionLevel: 'readonly' });
+  const role = app.store.getRole('backend')!;
+  const custom = app.store.createAgent({ name: 'Custom', driver: 'custom-cli' });
+  const { id } = manager.createRoom(workspace, {
+    participants: [{ agentId: agent.id, roleId: role.id }, { agentId: custom.id }],
+    rolesEnabled: true, maxTurns: 2,
+  });
+  manager.sendMessage(workspace, id, { content: '提出可执行建议' });
+  const full = await settled(manager, workspace, id);
+  assert.equal(full.status, 'idle', full.stopReason);
+  assert.deepEqual(agentIds(full), [agent.id, custom.id]);
+  assert.deepEqual(calls.map((ctx) => ctx.agent.permissionLevel), ['full', 'full']);
+  const promptParts = calls[0].prompt.split('\n\n');
+  assert.match(promptParts[0], /^【最高优先级圆桌纪律】[\s\S]*除非用户在当前话题中明确要求你修改文件/);
+  assert.equal(promptParts[1], agent.systemPrompt);
+  assert.ok(calls[0].prompt.startsWith(`${promptParts[0]}\n\n${agent.systemPrompt}\n\n${role.prompt}\n\n请直接给出`));
+
+  manager.sendMessage(workspace, id, { content: '切换到只读', permissionLevel: 'readonly' });
+  const readonly = await settled(manager, workspace, id);
+  assert.equal(readonly.permissionLevel, 'readonly');
+  assert.equal(readonly.status, 'failed');
+  assert.equal(readonly.stopReason, 'Agent deepseek 的驱动暂不支持只读沙箱，请切换到「完全权限」或演练模式。');
+  assert.equal(calls.length, 2);
+});
+
+test('真实模式拒绝桌面待命桥接', async (t) => {
+  const { workspace, app, manager } = setup(t);
+  const calls = scripted(app, () => '公开建议');
+  const bridge = app.store.createAgent({ id: 'bridge', name: 'Bridge', driver: 'standby-bridge', mode: 'real' });
+  const { id } = manager.createRoom(workspace, { participants: [{ agentId: bridge.id }] });
+  manager.sendMessage(workspace, id, { content: '尝试加入圆桌' });
+  const room = await settled(manager, workspace, id);
+  assert.equal(room.status, 'failed');
+  assert.equal(room.stopReason, 'Agent bridge 处于桌面待命桥接模式，暂不支持直接加入圆桌讨论。');
+  assert.equal(calls.length, 0);
+});
+
+test('权限切换持久化并重置所有参与者会话，再次选择相同权限可续接', async (t) => {
+  const { workspace, app, manager } = setup(t);
+  const calls = scripted(app, () => '公开建议');
+  const participants = [{ agentId: 'antigravity' }, { agentId: 'codex' }];
+  const { id } = manager.createRoom(workspace, { participants, maxTurns: 2 });
+  manager.sendMessage(workspace, id, { content: '开启完全权限讨论' });
+  const full = await settled(manager, workspace, id);
+  assert.deepEqual(full.participants.map((member) => member.cliSessionId), ['session-0', 'session-1']);
+
+  const readonly = manager.updateRoomConfig(workspace, id, { permissionLevel: 'readonly' });
+  assert.deepEqual(readonly.participants, participants);
+  assert.equal(manager.getRoom(workspace, id).permissionLevel, 'readonly');
+  manager.sendMessage(workspace, id, { content: '只读讨论' });
+  const readonlyResult = await settled(manager, workspace, id);
+  assert.deepEqual(readonlyResult.participants.map((member) => member.cliSessionId), ['session-2', 'session-3']);
+  assert.ok(calls.slice(2).every((ctx) => ctx.agent.permissionLevel === 'readonly' &&
+    ctx.prompt.startsWith('你正处于 AgentRelay 只读圆桌讨论室。') && ctx.resumeSessionId === undefined));
+
+  manager.sendMessage(workspace, id, { content: '继续只读讨论', permissionLevel: 'readonly' });
+  await settled(manager, workspace, id);
+  assert.deepEqual(calls.slice(4).map((ctx) => ctx.resumeSessionId), ['session-2', 'session-3']);
+  for (const { prompt } of calls.slice(4)) {
+    assert.match(prompt, /严禁修改或创建任何文件/);
+    assert.match(prompt, /\[NEED_HUMAN:/);
+    assert.match(prompt, /继续只读讨论/);
+  }
+
+  const switched = manager.sendMessage(workspace, id, { content: '恢复完全权限', permissionLevel: 'full' });
+  assert.deepEqual(switched.room.participants, readonly.participants);
+  await settled(manager, workspace, id);
+  assert.equal(manager.getRoom(workspace, id).permissionLevel, 'full');
+  assert.deepEqual(calls.slice(6).map((ctx) => [ctx.agent.permissionLevel, ctx.resumeSessionId]),
+    [['full', undefined], ['full', undefined]]);
 });
 
 test('1v1 演练只跑一棒，往返消息与正式 Hub 文件隔离', async (t) => {
@@ -211,6 +302,31 @@ test('仅全员发言后接受共识，NEED_HUMAN 立即暂停', async (t) => {
   assert.equal(waiting.messages.at(-1)?.signal, 'need_human');
 });
 
+test('长圆桌在续接失败或重新开会话时保留首条约束和最近消息', async (t) => {
+  const { workspace, app, manager } = setup(t);
+  const api = await connect(app);
+  const calls = scripted(app, (_ctx, index) =>
+    index === 10 ? { output: '', resumeFailed: true, error: '会话过期' } : `答复-${index}。`);
+  const { id } = await api.request('/discussions', 'POST', {}, 201);
+  const send = async (content: string, permissionLevel?: 'readonly') => {
+    await api.request(`/discussions/${id}/messages`, 'POST', { content, permissionLevel });
+    await settled(manager, workspace, id);
+  };
+  await send('项目背景'.repeat(12) + '硬约束：禁止修改接口');
+  for (let i = 1; i <= 9; i++) await send(`补充-${i}。`);
+  await send('第21条请求');
+  assert.equal(calls[10].resumeSessionId, 'session-0');
+  assert.doesNotMatch(calls[10].prompt, /禁止修改接口/);
+  assert.equal(calls[11].resumeSessionId, undefined);
+  assert.match(calls[11].prompt, /禁止修改接口[\s\S]*补充-1。[\s\S]*答复-9。[\s\S]*第21条请求/);
+  assert.doesNotMatch(calls[11].prompt, /答复-0。/);
+  await send('权限切换后的请求', 'readonly');
+  assert.equal(calls[12].resumeSessionId, undefined);
+  assert.equal(calls[12].prompt.match(/禁止修改接口/g)?.length, 1);
+  assert.match(calls[12].prompt, /第21条请求[\s\S]*答复-11。[\s\S]*权限切换后的请求/);
+  assert.doesNotMatch(calls[12].prompt, /补充-1。/);
+});
+
 test('角色开关保留角色，提示词与模型变更开启新会话，续接失败则回退', async (t) => {
   const { workspace, app, manager } = setup(t);
   const calls = scripted(app, (_ctx, index) => {
@@ -234,6 +350,10 @@ test('角色开关保留角色，提示词与模型变更开启新会话，续�
   manager.sendMessage(workspace, id, { content: '继续讨论' });
   assert.equal((await settled(manager, workspace, id)).currentTurns, 1);
   assert.equal(calls[2].resumeSessionId, 'session-1');
+  assert.ok(!calls[2].prompt.includes(role.prompt));
+  assert.match(calls[2].prompt, /最高优先级圆桌纪律[\s\S]*\[CONSENSUS\][\s\S]*继续讨论/);
+  assert.ok(calls[3].prompt.includes(role.prompt));
+  assert.ok(calls[3].prompt.length > calls[2].prompt.length);
   assert.equal(calls[3].resumeSessionId, undefined);
   assert.match(calls[3].prompt, /第一次提问[\s\S]*继续讨论/);
   manager.sendMessage(workspace, id, { content: '再次续接' });
@@ -247,6 +367,29 @@ test('角色开关保留角色，提示词与模型变更开启新会话，续�
   assert.equal(calls[6].resumeSessionId, undefined);
   assert.equal(calls[6].modelOverride, 'new-model');
   assert.equal(changedModel.messages.at(-1)?.model, 'new-model');
+  assert.ok(calls[6].prompt.includes(role.prompt));
+  app.store.updateAgent('antigravity', { systemPrompt: '新硬约束：禁止改动配置' });
+  manager.sendMessage(workspace, id, { content: '应用新约束' });
+  await settled(manager, workspace, id);
+  assert.equal(calls[7].resumeSessionId, undefined);
+  assert.match(calls[7].prompt, /新硬约束：禁止改动配置[\s\S]*第一次提问[\s\S]*应用新约束/);
+
+  app.store.updateAgent('antigravity', { command: 'updated-agy' });
+  manager.sendMessage(workspace, id, { content: '使用新 CLI' });
+  await settled(manager, workspace, id);
+  assert.equal(calls[8].resumeSessionId, undefined);
+  assert.match(calls[8].prompt, /新硬约束：禁止改动配置[\s\S]*使用新 CLI/);
+
+  app.store.updateAgent('antigravity', { argsTemplate: ['-p', '{{prompt}}'] });
+  manager.sendMessage(workspace, id, { content: '应用新的 CLI 参数' });
+  await settled(manager, workspace, id);
+  assert.equal(calls[9].resumeSessionId, undefined);
+
+  manager.updateRoomConfig(workspace, id, { title: '新话题标题' });
+  manager.sendMessage(workspace, id, { content: '按新标题继续' });
+  await settled(manager, workspace, id);
+  assert.equal(calls[10].resumeSessionId, undefined);
+  assert.match(calls[10].prompt, /话题：新话题标题[\s\S]*按新标题继续/);
 });
 
 function mockCli(app: ServerAppInstance, root: string) {
@@ -325,6 +468,7 @@ test('圆桌 Codex CLI 使用发言者和合成者的思考强度，切换与清
 
   const args: string[][] = fs.readFileSync(record, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(args.map((argv) => argv[0] === 'resume'), [false, true, false, false, false]);
+  assert.ok(args.every((argv) => argv.includes('features.prefer_mxc=true') === (process.platform === 'win32')));
   assert.deepEqual(args.map((argv) => argv.filter((arg) => arg.startsWith('model_reasoning_effort='))),
     ['xhigh', 'xhigh', 'xhigh', 'high', 'medium'].map((effort) => [`model_reasoning_effort="${effort}"`]));
   for (const argv of args) assert.equal(argv[argv.findIndex((arg) => arg.startsWith('model_reasoning_effort=')) - 1], '-c');
@@ -383,7 +527,7 @@ test('真实 CLI 只读、公开 WS 事件与落盘无思维链，失败只保�
   socket.on('message', (data) => events.push(JSON.parse(data.toString())));
   await once(socket, 'open');
 
-  const { id } = manager.createRoom(workspace, {});
+  const { id } = manager.createRoom(workspace, { permissionLevel: 'readonly' });
   manager.sendMessage(workspace, id, { content: '提出建议' });
   const room = await settled(manager, workspace, id);
   const message = room.messages.at(-1) as DiscussionMessage;
@@ -430,9 +574,9 @@ test('沉淀只返回草稿，显式保存支持 plan、rules 与安全的自定
     draftContent: '# 决策草稿\n\n采用方案 A。', synthesizerAgentId: 'antigravity',
   });
   const distillCall = calls()[1];
-  assert.equal(distillCall.args[distillCall.args.indexOf('--mode') + 1], 'plan');
-  assert.ok(distillCall.args.includes('--sandbox'));
-  assert.ok(!distillCall.args.some((arg) => arg.startsWith('--dangerously-')));
+  assert.ok(distillCall.args.includes('--dangerously-skip-permissions'));
+  assert.ok(!distillCall.args.includes('--sandbox'));
+  assert.match(distillCall.prompt, /^你正处于 AgentRelay 只读圆桌讨论室。/);
   assert.equal(distillCall.args[distillCall.args.indexOf('--model') + 1], 'review-model');
   assert.match(distillCall.prompt, /保留验收条件[\s\S]*原计划[\s\S]*讨论采用方案 A/);
   assert.equal(app.store.getAgent('antigravity')?.permissionLevel, 'full');

@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { normalizeTokenUsage, type AgentConfig } from '@agent-relay/shared';
 import {
   type AdapterRunContext,
@@ -8,6 +11,36 @@ import {
   probeCliVersion,
   spawnCliProcess,
 } from './base.js';
+
+const execFileAsync = promisify(execFile);
+const WINDOWS_PROXY_QUERY = `
+$proxy = [System.Net.WebRequest]::GetSystemWebProxy()
+foreach ($target in @('https://oauth2.googleapis.com/', 'https://daily-cloudcode-pa.googleapis.com/')) {
+  $uri = [uri]$target
+  if ($proxy.IsBypassed($uri)) { return }
+  $resolved = $proxy.GetProxy($uri)
+  if (-not $resolved.IsLoopback -or $resolved.Scheme -ne 'http') { return }
+  $resolved.GetLeftPart([System.UriPartial]::Authority)
+}
+`;
+
+export async function getAntigravityCliEnv(): Promise<NodeJS.ProcessEnv> {
+  const env = { ...process.env };
+  if (process.platform !== 'win32' || !env.SystemRoot || env.HTTPS_PROXY?.trim() || env.https_proxy?.trim()) return env;
+
+  try {
+    // agy reads HTTPS_PROXY. Mirror Windows' local HTTP proxy only when both Google services use it.
+    const powershell = path.join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const { stdout } = await execFileAsync(powershell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_PROXY_QUERY,
+    ], { timeout: 2500, windowsHide: true });
+    const [authProxy, modelsProxy] = stdout.trim().split(/\r?\n/);
+    if (authProxy && authProxy === modelsProxy) env.HTTPS_PROXY = authProxy;
+  } catch {
+    // Existing environment remains usable when system proxy discovery is unavailable.
+  }
+  return env;
+}
 
 const FILE_EDIT_TOOLS = new Set([
   'write_to_file',
@@ -204,6 +237,7 @@ export class AntigravityCliAdapter implements AgentAdapter {
   public async execute(ctx: AdapterRunContext): Promise<AdapterRunResult> {
     return spawnCliProcess({
       ctx,
+      env: await getAntigravityCliEnv(),
       parseStdoutLine: (line) => parseAntigravityCliLine(line, Boolean(ctx.discussionMode)),
     });
   }

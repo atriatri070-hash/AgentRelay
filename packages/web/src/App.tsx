@@ -21,6 +21,7 @@ export const App: React.FC = () => {
   const store = useRelayStore();
   const { theme, toggleTheme } = useTheme();
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
   const [newTaskSignal, setNewTaskSignal] = useState(0);
@@ -236,8 +237,8 @@ export const App: React.FC = () => {
         doctorReport={store.doctorReport}
         wsStatus={store.wsStatus}
         onReconnectWs={store.reconnectWs}
-        inspectorOpen={inspectorOpen}
-        onToggleInspector={() => setInspectorOpen((v) => !v)}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
         theme={theme}
         onToggleTheme={toggleTheme}
         hasActiveRuns={hasActiveRuns}
@@ -365,6 +366,7 @@ export const App: React.FC = () => {
       {/* 右侧可折叠检查器 (.agent-hub/ 文件树 + Git Diff) */}
       <RightInspector
         open={inspectorOpen}
+        onOpen={() => setInspectorOpen(true)}
         onClose={() => setInspectorOpen(false)}
         files={store.hub?.files ?? []}
         gitDiff={store.gitDiff}

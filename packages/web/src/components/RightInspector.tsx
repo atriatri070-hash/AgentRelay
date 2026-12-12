@@ -13,6 +13,7 @@ import {
   Maximize2,
   Minimize2,
   PanelRightClose,
+  PanelRightOpen,
   RefreshCw,
   WrapText,
 } from 'lucide-react';
@@ -65,6 +66,7 @@ function loadSavedWrap(): boolean {
 
 interface RightInspectorProps {
   open: boolean;
+  onOpen: () => void;
   onClose: () => void;
   files: HubFileNode[];
   gitDiff: GitDiffResponse | null;
@@ -75,6 +77,7 @@ interface RightInspectorProps {
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
   open,
+  onOpen,
   onClose,
   files,
   gitDiff,
@@ -190,7 +193,55 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     );
   }, [gitDiff]);
 
-  if (!open) return null;
+  if (!open) {
+    const changedCount = gitDiff?.files.length ?? 0;
+    return (
+      <aside className="flex h-full w-10 shrink-0 flex-col items-center gap-2 border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] py-3 select-none">
+        <button
+          type="button"
+          onClick={onOpen}
+          title="展开右侧检查器"
+          aria-label="展开右侧检查器"
+          className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <PanelRightOpen className="h-4 w-4" />
+        </button>
+
+        <div className="my-0.5 h-px w-5 bg-[var(--border-subtle)]" />
+
+        <button
+          type="button"
+          onClick={() => {
+            setTab('hub');
+            onOpen();
+          }}
+          title="查看 .agent-hub 文件树"
+          aria-label="查看 .agent-hub 文件树"
+          className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <FolderOpen className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setTab('diff');
+            onOpen();
+          }}
+          title={changedCount > 0 ? `查看 Git 变更 (${changedCount} 个文件)` : '查看 Git 变更'}
+          aria-label="查看 Git 变更"
+          className="relative flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <GitCompare className="h-3.5 w-3.5" />
+          {changedCount > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[var(--accent-primary)] px-0.5 font-mono text-[9px] font-semibold text-white">
+              {changedCount > 9 ? '9+' : changedCount}
+            </span>
+          )}
+        </button>
+      </aside>
+    );
+  }
 
   const handleSelectFile = async (relPath: string) => {
     setSelectedPath(relPath);

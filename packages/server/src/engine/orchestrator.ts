@@ -36,6 +36,7 @@ import {
   appendStepEvidence,
   collectStepChangedFiles,
   evaluateCurrentRoundAcceptance,
+  getGateApprovalBlock,
   recordGateNotRunEvidence,
   recordModelSelfReportEvidences,
   runStepGateIfConfigured,
@@ -46,7 +47,7 @@ import {
   GuardrailError,
   WorkspaceLockManager,
 } from './guardrails.js';
-import { checkModelOverride, createStepExecution, getStepReasoningEffortOverrides, preflightRun, resolvePipelineSteps } from './preflight.js';
+import { checkModelOverride, createStepExecution, getStepReasoningEffortOverrides, planGate, preflightRun, resolvePipelineSteps } from './preflight.js';
 import {
   assemblePrompt,
   buildHandoffPayload,
@@ -180,13 +181,6 @@ export class Orchestrator {
       throw new Error('上下文模式无效，仅支持 standard 或 lightweight');
     }
 
-    if (req.preflightFingerprint) {
-      const currentFingerprint = this.doctor.getConfigFingerprint();
-      if (req.preflightFingerprint !== currentFingerprint) {
-        throw new Error('STALE_PREFLIGHT: 预览后 Agent 配置或启用状态已发生变化，请刷新发车预检后再启动。');
-      }
-    }
-
     const workspacePath = req.workspacePath?.trim()
       ? req.workspacePath.trim()
       : this.store.getWorkspaceState().currentPath;
@@ -195,6 +189,9 @@ export class Orchestrator {
       req.preflightFingerprint || req.enforcePreflight || (req.preflightResolutions && req.preflightResolutions.length > 0),
     );
     const preflightReport = await this.preflightRun(req);
+    if (req.preflightFingerprint && req.preflightFingerprint !== preflightReport.configFingerprint) {
+      throw new Error('STALE_PREFLIGHT: 预览后 Agent 配置或门禁计划已发生变化，请刷新发车预检后再启动。');
+    }
     const resolutionMap = new Map<string, PreflightStepResolution>();
     for (const r of req.preflightResolutions ?? []) {
       if (r && typeof r.stepId === 'string' && r.stepId.trim()) {
@@ -210,6 +207,9 @@ export class Orchestrator {
     // Always reject disabled agents & invalid preflight resolutions on backend
     for (const sc of preflightReport.steps) {
       if (sc.status === 'skipped') continue;
+      if (sc.gateConfigurationErrors?.length) {
+        throw new Error(`步骤「${sc.stepName}」无法启动：${sc.gateConfigurationErrors.join('；')}`);
+      }
       for (const reason of sc.blockingReasons) {
         if (
           reason.includes('已停用') ||
@@ -231,8 +231,6 @@ export class Orchestrator {
       throw new Error(`发车前预检未通过：${preflightReport.blockingReasons.join('；')}`);
     }
 
-    this.hubManager.initHub(workspacePath);
-
     const stepDefs = new Map<string, PipelineStepDef>();
     let steps: StepExecution[] = [];
     let pipelineName = '动态自由交棒 (Dynamic)';
@@ -241,6 +239,15 @@ export class Orchestrator {
 
     if (req.mode === 'pipeline') {
       const resolved = resolvePipelineSteps(this.store, req, preflightByStepId);
+      const resolvedDefs = Array.from(resolved.stepDefs.values());
+      for (const [index, def] of resolvedDefs.entries()) {
+        const checked = preflightByStepId.get(def.id);
+        if (checked?.status === 'skipped') continue;
+        const actual = planGate(def, resolvedDefs.slice(0, index), resolutionMap, req.autoApprove !== false);
+        if (actual.errors.length || JSON.stringify(actual.gate) !== JSON.stringify(checked?.gate)) {
+          throw new Error('STALE_PREFLIGHT: 门禁计划已发生变化，请刷新发车预检后再启动。');
+        }
+      }
       pipelineId = resolved.pipelineId;
       pipelineName = resolved.pipelineName;
       for (const [k, v] of resolved.stepDefs) {
@@ -279,6 +286,8 @@ export class Orchestrator {
       }
       steps = [entryStep];
     }
+
+    this.hubManager.initHub(workspacePath);
 
     // Apply confirmed preflight decisions (skip, substitute, pinned model & partner) identically to execution steps
     if (req.mode === 'pipeline') {
@@ -333,6 +342,7 @@ export class Orchestrator {
         originalAgentId: sc.originalAgentId,
         effectiveAgentId: sc.effectiveAgentId,
         requestedModel: sc.requestedModel,
+        gate: sc.gate,
       })),
     };
 
@@ -524,6 +534,11 @@ export class Orchestrator {
     }
 
     const feedback = req.feedback?.trim();
+    const curStep = run.steps[run.currentStepIndex];
+    if (curStep?.status === 'waiting_human' && req.action === 'approve' && !feedback && !req.nextAgentId && !curStep.awaitingFreshRetry) {
+      const block = getGateApprovalBlock(curStep, this.getStepDefinition(run, curStep));
+      if (block) throw new Error(block);
+    }
     if (feedback) {
       const msg = this.hubManager.appendPublicMessage(run.workspacePath, {
         authorId: 'human',
@@ -539,8 +554,8 @@ export class Orchestrator {
       this.emitIndexUpdated(run.workspacePath);
     }
 
-    const curStep = run.steps[run.currentStepIndex];
     if (curStep) {
+      curStep.approvalBlockedReason = undefined;
       if (replaceAttempt || curStep.kind === 'negotiate' || desktopTask?.status === 'failed') {
         curStep.standbyTaskId = undefined;
         curStep.standbyRound = undefined;
@@ -1354,7 +1369,8 @@ export class Orchestrator {
         roleId: activeRole?.id,
         contextMode: run.contextMode ?? 'standard',
         lastActivityAt: new Date().toISOString(),
-        latestInputTokens: turnRecord.usage?.inputTokens ?? prevBinding?.latestInputTokens,
+        latestInputTokens: turnRecord.usage && Number.isFinite(turnRecord.usage.inputTokens) && turnRecord.usage.inputTokens > 0
+          ? turnRecord.usage.inputTokens : prevBinding?.latestInputTokens,
         accumulatedPromptChars: (prevBinding?.accumulatedPromptChars ?? 0) + deliveredChars,
         sessionTurnCount: (prevBinding?.sessionTurnCount ?? 0) + 1,
       };
@@ -1497,7 +1513,7 @@ export class Orchestrator {
       });
     }
 
-    const gateAborted = await runStepGateIfConfigured(
+    const gate = await runStepGateIfConfigured(
       this.hubManager,
       latestRun,
       latestStep,
@@ -1507,7 +1523,7 @@ export class Orchestrator {
       persistedHandoffPath,
       '门禁',
     );
-    if (gateAborted) return;
+    if (gate.aborted) return;
 
     const acceptanceCheck = evaluateCurrentRoundAcceptance(latestStep, stepDef, latestStep.round);
     if (!acceptanceCheck.ok) {
@@ -1649,24 +1665,11 @@ export class Orchestrator {
       }
 
       if (latestStep.round < latestStep.maxRounds && targetIndex >= 0 && targetIndex < latestRun.currentStepIndex) {
-        // Bounce back to target active step while preserving explicitly skipped steps
-        for (let i = targetIndex; i < latestRun.currentStepIndex; i++) {
-          if (latestRun.steps[i].status === 'skipped') continue;
-          latestRun.steps[i].status = 'pending';
-          latestRun.steps[i].finishedAt = undefined;
-        }
-        this.applyStepHandoff(latestRun, latestStep, latestRun.steps[targetIndex], handoffText, {
+        this.returnReviewForRework(latestRun, latestStep, targetIndex, handoffText, control, {
           headerLabel: `审查打回 Round ${latestStep.round}`,
           artifactPaths: turn.artifactPaths,
           existingRelPath: persistedHandoffPath,
         });
-        this.hubManager.updateRunRecord(latestRun.workspacePath, latestRun.id, {
-          nextStep: `审查第 ${latestStep.round} 轮打回给 ${latestRun.steps[targetIndex].agentId} 修复（原文: .agent-hub/${latestRun.steps[targetIndex].handoffFilePath}）`,
-        });
-        latestRun.currentStepIndex = targetIndex;
-        latestRun.hopsUsed = control.circuitBreaker.recordHop();
-        latestRun.updatedAt = new Date().toISOString();
-        this.saveAndBroadcastRun(latestRun);
         return;
       }
 
@@ -1707,7 +1710,7 @@ export class Orchestrator {
       handoffFilePath: persistedHandoffPath,
     });
 
-    const gateAborted = await runStepGateIfConfigured(
+    const gate = await runStepGateIfConfigured(
       this.hubManager,
       latestRun,
       latestStep,
@@ -1717,10 +1720,38 @@ export class Orchestrator {
       persistedHandoffPath,
       '审查后门禁',
     );
-    if (gateAborted) return;
+    if (gate.aborted) return;
 
     const acceptanceCheck = evaluateCurrentRoundAcceptance(latestStep, stepDef, latestStep.round);
     if (!acceptanceCheck.ok) {
+      let retryBlocked: string | undefined;
+      if (stepDef?.retryOnGateFailure === true && latestRun.autoApprove && gate.retryableFailure) {
+        const targetIndex = latestRun.steps.findIndex((candidate) =>
+          candidate.stepDefId === stepDef.rejectTargetStepId?.trim() && candidate.kind === 'handoff' && candidate.status !== 'skipped');
+        if (latestStep.round >= latestStep.maxRounds || latestRun.hopsUsed >= latestRun.maxHops) {
+          retryBlocked = `门禁失败，自动返工预算已用完（审查 ${latestStep.round}/${latestStep.maxRounds} 轮，交棒 ${latestRun.hopsUsed}/${latestRun.maxHops} 次）。`;
+        } else if (targetIndex < 0 || targetIndex >= latestRun.currentStepIndex) {
+          retryBlocked = '门禁失败，预检指定的实现步骤当前不可执行。';
+        } else {
+          const failure = gate.retryableFailure;
+          const reworkText = [
+            '审查已通过，但本轮必测门禁失败。请修复导致失败的问题，并保持已确认的验收命令和验收范围。',
+            `门禁命令: ${failure.command}`,
+            `退出码: ${failure.exitCode}`,
+            failure.outputExcerpt ? `关键日志:\n${failure.outputExcerpt}` : '',
+            failure.logFilePath ? `完整门禁日志: .agent-hub/${failure.logFilePath}` : '',
+            `本轮审查原文: .agent-hub/${persistedHandoffPath}`,
+          ].filter(Boolean).join('\n\n');
+          latestStep.status = 'rejected';
+          latestStep.summary = `第 ${latestStep.round} 轮门禁失败，已打回返工`;
+          this.returnReviewForRework(latestRun, latestStep, targetIndex, reworkText, control, {
+            headerLabel: `门禁失败打回 Round ${latestStep.round}`,
+            artifactPaths: turn.artifactPaths,
+            preserveSourceOutput: true,
+          });
+          return;
+        }
+      }
       const detail =
         latestStep.gateOutput && latestStep.latestGateStatus !== 'passed'
           ? `\n${latestStep.gateOutput.slice(0, 900)}${latestStep.gateLogFilePath ? `\n完整门禁日志: .agent-hub/${latestStep.gateLogFilePath}` : ''}`
@@ -1728,7 +1759,7 @@ export class Orchestrator {
       this.pauseForHuman(
         latestRun,
         latestStep,
-        `${acceptanceCheck.reason ?? '审查后必需验收条件未满足'}${detail}`,
+        `${retryBlocked ? `${retryBlocked}\n` : ''}${acceptanceCheck.reason ?? '审查后必需验收条件未满足'}${detail}`,
       );
       return;
     }
@@ -1748,6 +1779,35 @@ export class Orchestrator {
       this.emitIndexUpdated(latestRun.workspacePath);
     }
     this.completeStep(latestRun, latestStep);
+  }
+
+  private returnReviewForRework(
+    run: RunRecord,
+    review: StepExecution,
+    targetIndex: number,
+    handoffText: string,
+    control: ActiveRunControl,
+    handoff: {
+      headerLabel: string;
+      artifactPaths?: string[];
+      existingRelPath?: string;
+      preserveSourceOutput?: boolean;
+    },
+  ): void {
+    run.hopsUsed = control.circuitBreaker.recordHop();
+    for (let i = targetIndex; i < run.currentStepIndex; i++) {
+      if (run.steps[i].status === 'skipped') continue;
+      run.steps[i].status = 'pending';
+      run.steps[i].finishedAt = undefined;
+    }
+    const target = run.steps[targetIndex];
+    this.applyStepHandoff(run, review, target, handoffText, handoff);
+    this.hubManager.updateRunRecord(run.workspacePath, run.id, {
+      nextStep: `${handoff.headerLabel}给 ${target.agentId} 修复（原文: .agent-hub/${target.handoffFilePath}）`,
+    });
+    run.currentStepIndex = targetIndex;
+    run.updatedAt = new Date().toISOString();
+    this.saveAndBroadcastRun(run);
   }
 
   private async executeNegotiateStep(
@@ -1967,7 +2027,7 @@ export class Orchestrator {
       });
     }
 
-    const gateAborted = await runStepGateIfConfigured(
+    const gate = await runStepGateIfConfigured(
       this.hubManager,
       latestRun,
       latestStep,
@@ -1977,7 +2037,7 @@ export class Orchestrator {
       persistedHandoffPath,
       '对线后门禁',
     );
-    if (gateAborted) return;
+    if (gate.aborted) return;
 
     const acceptanceCheck = evaluateCurrentRoundAcceptance(latestStep, stepDef, latestStep.round);
     if (!acceptanceCheck.ok) {
@@ -2164,6 +2224,7 @@ export class Orchestrator {
       headerLabel?: string;
       artifactPaths?: string[];
       existingRelPath?: string;
+      preserveSourceOutput?: boolean;
     },
   ): void {
     const fromAgent = this.store.getAgent(fromStep.agentId);
@@ -2184,7 +2245,7 @@ export class Orchestrator {
         artifactPaths: options?.artifactPaths,
         verbatimContent: fullOutput,
       }).relPath;
-    fromStep.outputHandoffFilePath = relPath;
+    if (!options?.preserveSourceOutput) fromStep.outputHandoffFilePath = relPath;
     this.emitIndexUpdated(run.workspacePath);
     toStep.handoffFilePath = relPath;
     toStep.handoffSourceStepName = fromStep.name;
@@ -2194,8 +2255,15 @@ export class Orchestrator {
     toStep.handoffNote = buildHandoffPayload(fromStep, fullOutput, relPath, options?.headerLabel);
   }
 
+  private getStepDefinition(run: RunRecord, step: StepExecution): PipelineStepDef | undefined {
+    return this.activeControls.get(run.id)?.stepDefs.get(step.stepDefId) ??
+      (run.customSteps ?? (run.pipelineId ? this.store.getPipeline(run.pipelineId)?.steps : undefined))
+        ?.find((def) => def.id === step.stepDefId);
+  }
+
   private pauseForHuman(run: RunRecord, step: StepExecution, reason: string): void {
     step.status = 'waiting_human';
+    step.approvalBlockedReason = step.awaitingFreshRetry ? undefined : getGateApprovalBlock(step, this.getStepDefinition(run, step));
     run.status = 'waiting_human';
     run.humanPrompt = reason;
     run.updatedAt = new Date().toISOString();

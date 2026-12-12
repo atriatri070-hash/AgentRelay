@@ -17,7 +17,7 @@ import {
 import { parseAntigravityCliLine } from '../adapters/antigravity.js';
 import { parseCodexCliLine } from '../adapters/codex.js';
 import { DeepSeekCliAdapter } from '../adapters/deepseek.js';
-import { buildCliArgs, extractSessionIdFromLine, isSessionResumeError, parseSafeCliJsonOrTextLine, spawnCliProcess } from '../adapters/base.js';
+import { buildCliArgs, extractSessionIdFromLine, isSessionResumeError, parseSafeCliJsonOrTextLine, preferWindowsCodexSandbox, spawnCliProcess } from '../adapters/base.js';
 import { AdapterRegistry } from '../adapters/registry.js';
 import { ConfigStore } from '../config/store.js';
 import { pruneGateLogOutput } from '../engine/acceptance.js';
@@ -966,6 +966,17 @@ describe('运行交接决策记录与同步骤会话续接策略', () => {
     assert.equal(interrupted.missingTerminalReceipt, true);
     assert.equal(interrupted.output, '');
     assert.ok(events.every((line) => !/DSH_INTERNAL_THINKING|DSH_PARTIAL_ANSWER/.test(line)));
+  });
+
+  it('Windows Codex 默认使用 MXC，并保留显式配置', () => {
+    const args = ['exec', 'resume', 'session-id', 'prompt'];
+    assert.deepEqual(preferWindowsCodexSandbox(args, 'win32', 2),
+      ['exec', 'resume', '-c', 'features.prefer_mxc=true', 'session-id', 'prompt']);
+    assert.deepEqual(preferWindowsCodexSandbox(args, 'linux', 2), args);
+    for (const flags of [['--disable', 'prefer_mxc'], ['-c', 'features.prefer_mxc=false']]) {
+      const configured = [...flags, ...args];
+      assert.deepEqual(preferWindowsCodexSandbox(configured, 'win32'), configured);
+    }
   });
 
   it('buildCliArgs 为 Codex、Claude 与 Antigravity 正确构造显式 sessionId 续接与权限参数', () => {
@@ -3128,6 +3139,51 @@ describe('Item 3: 发车前预检与三态就绪校验', () => {
     assert.equal(verified.ok, true);
     assert.equal(verified.status, 'verified');
     assert.equal(verified.readiness.accountExecution.status, 'verified');
+  });
+
+  it('Antigravity 未登录时将已保存模型保留为配置，重新探测成功后只报告实时模型', async (t) => {
+    const dataDir = createTempDir('agent-relay-agy-discovery-data-');
+    const workspace = createTempDir('agent-relay-agy-discovery-ws-');
+    const windows = process.platform === 'win32';
+    const command = path.join(workspace, windows ? 'mock-agy.cmd' : 'mock-agy');
+    const writeMockCli = (output: string, code: number) => {
+      fs.writeFileSync(command, windows
+        ? `@echo off\r\nif "%~1"=="--version" (\r\n  echo 1.5.20\r\n  exit /b 0\r\n)\r\necho ${output}\r\nexit /b ${code}\r\n`
+        : `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 1.5.20\n  exit 0\nfi\nprintf '%s\\n' '${output}'\nexit ${code}\n`,
+      { mode: 0o755 });
+    };
+    writeMockCli('Error: Please sign in to view available models.', 1);
+    const app = createServerApp({ dataDir, repoRoot: workspace });
+    t.after(() => app.close());
+    app.store.updateAgent('antigravity', {
+      command, model: 'saved-model', availableModels: ['saved-model'],
+    });
+
+    const failed = await app.doctor.discoverModels('antigravity');
+    assert.equal(failed.readiness?.cliInstall.status, 'installed');
+    assert.equal(failed.readiness?.modelDiscovery.status, 'failed');
+    assert.deepEqual(failed.readiness?.modelDiscovery.models, []);
+    assert.equal(failed.readiness?.accountExecution.status, 'unverified');
+    assert.equal(failed.source, 'configured');
+    assert.deepEqual(failed.models.map((model) => model.id), ['saved-model']);
+    assert.match(failed.message, /当前需要登录/);
+
+    writeMockCli('Fetching available models...', 1);
+    const progressOnly = await app.doctor.discoverModels('antigravity');
+    assert.match(progressOnly.error ?? '', /CLI 未返回具体原因/);
+    assert.doesNotMatch(progressOnly.message, /Fetching available models/);
+
+    writeMockCli('Error: net/http: TLS handshake timeout', 1);
+    const networkFailure = await app.doctor.discoverModels('antigravity');
+    assert.match(networkFailure.error ?? '', /TLS 握手超时/);
+    assert.equal(networkFailure.readiness?.modelDiscovery.status, 'failed');
+
+    writeMockCli('live-model', 0);
+    const ready = await app.doctor.discoverModels('antigravity');
+    assert.equal(ready.readiness?.modelDiscovery.status, 'discovered');
+    assert.equal(ready.source, 'cli_probe');
+    assert.deepEqual(ready.models.map((model) => model.id), ['live-model']);
+    assert.equal(ready.error, undefined);
   });
 
   it('严格指定模型不可用时即使其他模型在线也保持阻塞；允许替换/跳过按确认选择执行并检测配置变更失效(409)', async (t) => {
@@ -5373,6 +5429,23 @@ describe('Context Guardrails V2: 门禁日志智能裁剪与同步骤续接水�
     });
     assert.equal(warnEval?.shouldRotate, false);
     assert.equal(warnEval?.waterline.status, 'warning');
+    assert.equal(warnEval?.waterline.source, 'reported_input');
+    assert.equal(warnEval?.waterline.reportedInputTokens, 95_000);
+    assert.equal(warnEval?.waterline.estimatedPromptTokens, 4_000);
+    assert.equal(warnEval?.waterline.currentTokens, 95_000);
+
+    // A small or stale receipt cannot suppress a larger prompt estimate.
+    for (const latestInputTokens of [40_000, undefined, 0, NaN]) {
+      const guard = evaluateSessionWaterline({
+        binding: { ...baseBinding, latestInputTokens, accumulatedPromptChars: 390_000 },
+        nowMs: now,
+      });
+      assert.equal(guard?.shouldRotate, true);
+      assert.equal(guard?.waterline.source, 'estimated');
+      assert.equal(guard?.waterline.reportedInputTokens, latestInputTokens || undefined);
+      assert.equal(guard?.waterline.currentTokens, 130_000);
+      assert.match(guard?.waterline.rotatedMessage ?? '', /提示词字符估算/);
+    }
 
     const tokenRotateEval = evaluateSessionWaterline({
       binding: { ...baseBinding, latestInputTokens: 125_000 },
@@ -5498,7 +5571,10 @@ describe('Context Guardrails V2: 门禁日志智能裁剪与同步骤续接水�
     assert.equal(claudeTurns[1]?.contextBreakdown?.sessionWaterline?.rotatedReason, 'token_waterline');
     assert.equal(done?.steps[0]?.cliSessionId, 'sess_clean_r2');
     assert.equal(done?.steps[0]?.latestContextWaterline?.rotatedReason, 'token_waterline');
-    assert.equal(done?.steps[0]?.latestContextWaterline?.currentTokens, 420);
+    const freshGuard = done?.steps[0]?.latestContextWaterline;
+    assert.equal(freshGuard?.reportedInputTokens, 420);
+    assert.equal(freshGuard?.estimatedPromptTokens, Math.ceil(claudeCalls[1].prompt.length / 3));
+    assert.equal(freshGuard?.currentTokens, Math.max(420, Math.ceil(claudeCalls[1].prompt.length / 3)));
     assert.ok(
       (done?.events ?? []).some((e) => e.meta?.waterlineRotated === true),
       '事件流应记录水位熔断换新会话日志',

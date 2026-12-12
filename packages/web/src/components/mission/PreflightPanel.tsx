@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
+import { ChevronDown, ChevronRight, RotateCcw, Terminal } from 'lucide-react';
 import type {
   AgentConfig,
   PreflightStepCheck,
@@ -123,6 +123,10 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
 
   const totalSteps = preflight?.steps.length ?? 0;
   const canToggleExpand = totalSteps > 0 && (hiddenRunnableCount > 0 || expanded);
+  const gatePlanSteps = useMemo(
+    () => (preflight?.steps ?? []).filter((s) => s.status !== 'skipped' && Boolean(s.gate)),
+    [preflight],
+  );
   const stepBlockers = new Set(preflight?.steps.flatMap((step) =>
     step.blockingReasons.map((reason) => `步骤「${step.stepName}」：${reason}`),
   ));
@@ -226,6 +230,65 @@ export const PreflightPanel: React.FC<PreflightPanelProps> = ({
       {expanded && preflight?.dynamicNote && (
         <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
           {preflight.dynamicNote}
+        </div>
+      )}
+
+      {/* 实测门禁与自动返工计划（即使所有步骤就绪也常驻可见，发车前一眼确认） */}
+      {gatePlanSteps.length > 0 && (
+        <div className="space-y-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35 px-3.5 py-2 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+              <Terminal className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              实测门禁计划
+            </span>
+            {simulationMode && (
+              <span className="text-[10px] text-[var(--text-muted)]">
+                演练模式也会执行已配置的实测命令
+              </span>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            {gatePlanSteps.map((step) => {
+              const gate = step.gate!;
+              const retryCount = gate.retry ? Math.max(1, gate.retry.maxRounds - 1) : 0;
+              return (
+                <div
+                  key={`gate-${step.stepId}`}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                >
+                  <span className="font-medium text-[var(--text-primary)]">{step.stepName}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                      gate.required
+                        ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                        : 'bg-[var(--bg-elevated)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {gate.required ? '必测' : '选测'}
+                  </span>
+                  <code className="break-all whitespace-pre-wrap rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)]">
+                    {gate.command}
+                  </code>
+                  {gate.retry && (
+                    <>
+                      <span className="text-[var(--text-secondary)]">
+                        返工目标：{gate.retry.targetStepName}
+                      </span>
+                      {gate.retry.enabled ? (
+                        <span className="rounded-full bg-[var(--accent-primary-soft)] px-2 py-0.2 text-[10px] font-medium text-[var(--accent-primary)]">
+                          最多 {retryCount} 次自动返工
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-[var(--status-warning-soft)] px-2 py-0.2 text-[10px] font-medium text-[var(--status-warning)]">
+                          自动交棒已关 · 失败将暂停人工处理
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 

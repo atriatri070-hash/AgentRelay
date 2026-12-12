@@ -166,14 +166,18 @@ export type ContextMode = 'standard' | 'lightweight';
 export type PromptDeliveryMode = 'full' | 'lightweight' | 'resume_delta';
 
 export interface SessionContextWaterline {
-  /** Latest known or estimated context occupancy in tokens for the active step session */
+  /** Conservative rotation signal, not measured context occupancy */
   currentTokens: number;
   /** Configured token threshold before automatic fresh-session rotation */
   maxTokens: number;
-  /** Occupancy ratio (currentTokens / maxTokens), rounded to 3 decimals */
+  /** Guard ratio (currentTokens / maxTokens), rounded to 3 decimals */
   ratio: number;
-  /** Whether currentTokens came from real provider usage or prompt-char estimation */
-  source: 'actual' | 'estimated';
+  /** 'actual' is retained only for legacy snapshots of reported input. */
+  source: 'reported_input' | 'estimated' | 'actual';
+  /** Last usable CLI input count. May be cumulative across a session or calls. */
+  reportedInputTokens?: number;
+  /** Estimate from the cumulative prompt text delivered by AgentRelay. */
+  estimatedPromptTokens?: number;
   /** Current waterline health state */
   status: 'healthy' | 'warning' | 'rotated';
   /** Why automatic fresh-session rotation was triggered, if status === 'rotated' */
@@ -244,9 +248,9 @@ export interface StepSessionBinding {
   contextMode?: ContextMode;
   /** ISO timestamp of the latest completed turn in this session (for idle cache-TTL check) */
   lastActivityAt?: string;
-  /** Latest real inputTokens reported by the provider for this session */
+  /** Last usable input count (billing telemetry, not context occupancy) */
   latestInputTokens?: number;
-  /** Cumulative prompt characters delivered into this session (fallback estimator when usage is unavailable) */
+  /** Cumulative prompt characters delivered into this session (independent estimate for the rotation guard) */
   accumulatedPromptChars?: number;
   /** Number of consecutive turns executed in this session */
   sessionTurnCount?: number;
@@ -512,6 +516,8 @@ export interface PipelineStepDef {
   gateCommand?: string;
   /** Optional gate command timeout in ms (defaults to 60000) */
   gateTimeoutMs?: number;
+  /** Opt-in for a review step to return a failed required gate to rejectTargetStepId. */
+  retryOnGateFailure?: boolean;
   /** Optional structured acceptance requirements for this step */
   acceptance?: StepAcceptanceRequirement;
   /** Optional flag: when true, preflight allows explicitly skipping this step */
@@ -640,6 +646,8 @@ export interface StepExecution {
   acceptanceStatus?: 'not_configured' | 'satisfied' | 'unsatisfied';
   /** Concise reason when acceptance is unsatisfied */
   acceptanceReason?: string;
+  /** Why plain approval is unavailable while the step waits for human input. */
+  approvalBlockedReason?: string;
   /** Original Agent ID if substituted during preflight */
   substitutedFromAgentId?: AgentId;
   /** Explicit skip reason when step.status === 'skipped' */
@@ -668,6 +676,7 @@ export interface RunPreflightSnapshot {
     originalAgentId: AgentId;
     effectiveAgentId: AgentId;
     requestedModel?: string;
+    gate?: StepGatePlan;
   }>;
 }
 
@@ -906,7 +915,6 @@ export interface DoctorAgentCheck {
   version?: string;
   installHint: string;
   message: string;
-  /** Three-dimensional readiness breakdown: CLI install, model discovery, and account execution */
   readiness?: AgentReadinessDetail;
 }
 
@@ -950,6 +958,18 @@ export interface AgentExecutionVerifyResponse {
   readiness: AgentReadinessDetail;
 }
 
+export interface StepGatePlan {
+  command: string;
+  required: boolean;
+  timeoutMs: number;
+  retry?: {
+    targetStepId: string;
+    targetStepName: string;
+    maxRounds: number;
+    enabled: boolean;
+  };
+}
+
 export interface PreflightStepCheck {
   stepId: string;
   stepName: string;
@@ -965,6 +985,8 @@ export interface PreflightStepCheck {
   partnerAgentId?: AgentId;
   partnerModel?: string;
   partnerReasoningEffort?: CodexReasoningEffort;
+  gate?: StepGatePlan;
+  gateConfigurationErrors?: string[];
   status: 'ready' | 'warning' | 'blocked' | 'skipped';
   blockingReasons: string[];
   warnings: string[];
@@ -991,7 +1013,7 @@ export interface CreateRunRequest {
   customSteps?: PipelineStepDef[];
   /** Confirmed per-step preflight actions (skip optional / substitute agent) */
   preflightResolutions?: PreflightStepResolution[];
-  /** Config fingerprint from preflight preview; rejected with 409 if agent config changed */
+  /** Preflight fingerprint; rejected with 409 if agent config or the gate plan changed. */
   preflightFingerprint?: string;
   /** When true, strictly enforce CLI availability during launch in real mode */
   enforcePreflight?: boolean;
@@ -1025,6 +1047,8 @@ export interface ResumeRunRequest {
   feedback?: string;
   nextAgentId?: AgentId;
 }
+
+export type DiscussionPermissionLevel = 'full' | 'readonly';
 
 export type DiscussionStatus =
   | 'idle'
@@ -1075,6 +1099,7 @@ export interface DiscussionRoomSummary {
   title: string;
   workspacePath: string;
   status: DiscussionStatus;
+  permissionLevel: DiscussionPermissionLevel;
   participants: DiscussionParticipant[];
   rolesEnabled: boolean;
   maxTurns: number;
@@ -1096,6 +1121,7 @@ export interface CreateDiscussionRequest {
   participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
   rolesEnabled?: boolean;
   maxTurns?: number;
+  permissionLevel?: DiscussionPermissionLevel;
 }
 
 export interface UpdateDiscussionConfigRequest {
@@ -1103,6 +1129,7 @@ export interface UpdateDiscussionConfigRequest {
   participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
   rolesEnabled?: boolean;
   maxTurns?: number;
+  permissionLevel?: DiscussionPermissionLevel;
 }
 
 export interface SendDiscussionMessageRequest {
@@ -1111,6 +1138,7 @@ export interface SendDiscussionMessageRequest {
   participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
   rolesEnabled?: boolean;
   maxTurns?: number;
+  permissionLevel?: DiscussionPermissionLevel;
 }
 
 export interface DistillDiscussionRequest {

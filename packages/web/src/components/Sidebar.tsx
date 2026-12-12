@@ -5,7 +5,8 @@ import {
   MessageSquareCode,
   MessagesSquare,
   Moon,
-  PanelRight,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plug,
   Power,
   Radio,
@@ -44,8 +45,8 @@ interface SidebarProps {
   doctorReport: DoctorReport | null;
   wsStatus: WsConnectionStatus;
   onReconnectWs: () => void;
-  inspectorOpen: boolean;
-  onToggleInspector: () => void;
+  collapsed: boolean;
+  onToggleCollapse: () => void;
   theme: ThemeMode;
   onToggleTheme: () => void;
   hasActiveRuns: boolean;
@@ -69,8 +70,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   doctorReport,
   wsStatus,
   onReconnectWs,
-  inspectorOpen,
-  onToggleInspector,
+  collapsed,
+  onToggleCollapse,
   theme,
   onToggleTheme,
   hasActiveRuns,
@@ -102,6 +103,128 @@ export const Sidebar: React.FC<SidebarProps> = ({
         ? { color: 'var(--status-warning)', label: '重连中…' }
         : { color: 'var(--status-danger)', label: '已断开' };
 
+  if (collapsed) {
+    const railItemClass = (active: boolean) =>
+      `relative flex h-9 w-9 items-center justify-center rounded-lg transition ${
+        active
+          ? 'bg-[var(--bg-active)] text-[var(--accent-primary)]'
+          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+      }`;
+
+    return (
+      <aside className="flex h-full w-12 shrink-0 flex-col items-center justify-between border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] py-3 select-none">
+        <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            title="展开左侧导航栏"
+            aria-label="展开左侧导航栏"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <PanelLeftOpen className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenWorkspaceModal}
+            title={`切换工作区：${workspace?.currentPath || ''}`}
+            aria-label="切换工作区"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--accent-primary)] transition hover:bg-[var(--bg-hover)]"
+          >
+            <FolderGit2 className="h-4 w-4" />
+          </button>
+
+          <div className="my-1 h-px w-6 bg-[var(--border-subtle)]" />
+
+          <button
+            type="button"
+            onClick={() => onSelectNav('discussion')}
+            title="圆桌对话"
+            aria-label="圆桌对话"
+            className={railItemClass(navSection === 'discussion')}
+          >
+            <MessagesSquare className="h-4 w-4" />
+            {activeDiscussionRunning && (
+              <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectNav('mission')}
+            title="指挥台"
+            aria-label="指挥台"
+            className={railItemClass(navSection === 'mission')}
+          >
+            <TerminalSquare className="h-4 w-4" />
+            {isRunLive && (
+              <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectNav('direct')}
+            title="私聊与对线"
+            aria-label="私聊与对线"
+            className={railItemClass(navSection === 'direct')}
+          >
+            <MessageSquareCode className="h-4 w-4" />
+          </button>
+
+          <div className="my-1 h-px w-6 bg-[var(--border-subtle)]" />
+
+          <button
+            type="button"
+            onClick={() => onSelectNav('agents')}
+            title="成员与角色"
+            aria-label="成员与角色"
+            className={railItemClass(navSection === 'agents')}
+          >
+            <Bot className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectNav('mcp')}
+            title="MCP 桥接"
+            aria-label="MCP 桥接"
+            className={railItemClass(navSection === 'mcp')}
+          >
+            <Plug className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectNav('doctor')}
+            title="环境自检"
+            aria-label="环境自检"
+            className={railItemClass(navSection === 'doctor')}
+          >
+            <Stethoscope className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            title={theme === 'dark' ? '切换暖米白浅色主题' : '切换暖炭暗色主题'}
+            aria-label={theme === 'dark' ? '切换浅色主题' : '切换暗色主题'}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          </button>
+          <span
+            title={`WebSocket: ${wsBadge.label}`}
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: wsBadge.color }}
+          />
+        </div>
+      </aside>
+    );
+  }
+
   return (
     <aside className="flex h-full w-64 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
       {/* 品牌顶栏 */}
@@ -126,16 +249,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
           <button
             type="button"
-            onClick={onToggleInspector}
-            title={inspectorOpen ? '收起右侧检查器' : '展开右侧检查器'}
-            aria-label={inspectorOpen ? '收起右侧检查器' : '展开右侧检查器'}
-            className={`rounded-lg p-1.5 transition ${
-              inspectorOpen
-                ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
-                : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-            }`}
+            onClick={onToggleCollapse}
+            title="收起左侧导航栏"
+            aria-label="收起左侧导航栏"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <PanelRight className="h-4 w-4" />
+            <PanelLeftClose className="h-4 w-4" />
           </button>
         </div>
       </div>

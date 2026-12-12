@@ -255,7 +255,7 @@ const StepNodePill: React.FC<{
             </span>
           )}
           <span className="font-mono">
-            R{step.round}/{step.maxRounds}
+            R{step.round}{step.kind !== 'handoff' && `/${step.maxRounds}`}
           </span>
         </div>
       </div>

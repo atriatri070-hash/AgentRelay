@@ -230,9 +230,9 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     if (!launcherExpanded) return;
     if (mode === 'pipeline' && draftSteps.length === 0) return;
     let cancelled = false;
+    setPreflightLoading(true);
+    setPreflightError(null);
     const timer = window.setTimeout(() => {
-      setPreflightLoading(true);
-      setPreflightError(null);
       const normalizedDraft = mode === 'pipeline'
         ? sanitizeReviewTargets(draftSteps).map(normalizeStepForSubmit)
         : [];
@@ -248,6 +248,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
           entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
           entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
           entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
+          codexReasoningEffort: mode === 'dynamic' && codexReasoningEffort ? codexReasoningEffort : undefined,
           modelFallbackPolicy,
           resumeFallbackPolicy,
           prompt: prompt.trim() || 'preflight',
@@ -260,6 +261,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         })
         .catch((err) => {
           if (!cancelled) {
+            setPreflight(null);
             setPreflightError(err instanceof Error ? err.message : '发车预检失败');
           }
         })
@@ -281,6 +283,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     entryAgentId,
     entryRoleId,
     entryModel,
+    codexReasoningEffort,
     modelFallbackPolicy,
     resumeFallbackPolicy,
     workspacePath,
@@ -439,6 +442,14 @@ export const MissionControl: React.FC<MissionControlProps> = ({
           return;
         }
       }
+    }
+    if (preflightLoading || !preflight || !preflight.canLaunch) {
+      setLaunchError(
+        preflightLoading
+          ? '发车预检尚未完成，请稍候再发起任务'
+          : preflightError || '请先完成发车预检并解决阻塞项后再发起任务',
+      );
+      return;
     }
     setLaunching(true);
     setLaunchError(null);
@@ -960,11 +971,11 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                 </span>
                 <button
                   type="submit"
-                  disabled={launching || Boolean(preflight && !preflight.canLaunch)}
+                  disabled={launching || preflightLoading || !preflight || !preflight.canLaunch}
                   className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-medium text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
-                  {launching ? '启动中…' : '发起任务'}
+                  {launching ? '启动中…' : preflightLoading ? '预检中…' : '发起任务'}
                 </button>
               </div>
             </div>
@@ -972,7 +983,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
             {launchError && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger)]">
                 <span>{launchError}</span>
-                {launchError.includes('刷新发车预检') && (
+                {launchError.includes('预检') && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1333,74 +1344,122 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                   </p>
                 )}
 
-                <div className="mt-3 space-y-2.5">
-                  <textarea
-                    rows={2}
-                    value={hitlFeedback}
-                    onChange={(e) => setHitlFeedback(e.target.value)}
-                    placeholder="输入重试指令或终止原因（可选）"
-                    className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--status-warning)]"
-                  />
+                {(() => {
+                  const waitingStep = waitingStepSummary?.step;
+                  const approvalBlockedReason = waitingStep?.approvalBlockedReason;
+                  const latestGateEvidence = waitingStep?.evidences
+                    ? [...waitingStep.evidences]
+                        .reverse()
+                        .find((ev) => ev.source === 'gate_command')
+                    : undefined;
+                  return (
+                    <>
+                      {approvalBlockedReason && (
+                        <div
+                          role="alert"
+                          className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-3 py-2 text-xs text-[var(--status-danger)]"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="font-semibold">当前无法直接「批准继续」</div>
+                            <div className="leading-relaxed">{approvalBlockedReason}</div>
+                            {latestGateEvidence?.command && (
+                              <div className="font-mono text-[11px] opacity-90">
+                                实测命令：{latestGateEvidence.command}
+                                {latestGateEvidence.exitCode !== undefined
+                                  ? `（退出码 ${latestGateEvidence.exitCode}）`
+                                  : ''}
+                              </div>
+                            )}
+                          </div>
+                          {latestGateEvidence?.logFilePath && (
+                            <button
+                              type="button"
+                              onClick={() => void openHubFilePreview(latestGateEvidence.logFilePath!)}
+                              className="shrink-0 rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] transition hover:brightness-105"
+                            >
+                              查看门禁日志
+                            </button>
+                          )}
+                        </div>
+                      )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[11px] text-[var(--text-secondary)]">
-                        重新执行时更换 Agent（可选）
-                      </span>
-                      <div className="w-48">
-                        <CustomSelect
-                          ariaLabel="重新执行时更换 Agent"
-                          value={hitlNextAgentId}
-                          onChange={setHitlNextAgentId}
-                          options={[
-                            { value: '', label: '使用当前步骤的 Agent' },
-                            ...enabledAgents.map((ag) => ({
-                              value: ag.id,
-                              label: ag.name,
-                              icon: (
-                                <span
-                                  className="inline-block h-2 w-2 rounded-full"
-                                  style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
-                                />
-                              ),
-                            })),
-                          ]}
+                      <div className="mt-3 space-y-2.5">
+                        <textarea
+                          rows={2}
+                          value={hitlFeedback}
+                          onChange={(e) => setHitlFeedback(e.target.value)}
+                          placeholder={
+                            approvalBlockedReason
+                              ? '可选：输入补充说明或修复提示后重新执行当前步骤；也可直接复验或终止任务'
+                              : '输入重试指令或终止原因（可选）'
+                          }
+                          className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--status-warning)]"
                         />
-                      </div>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={hitlSubmitting}
-                        onClick={() => void handleHitlAction('approve')}
-                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-success)] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-105 disabled:opacity-50"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        批准继续
-                      </button>
-                      <button
-                        type="button"
-                        disabled={hitlSubmitting}
-                        onClick={() => void handleHitlAction('reject')}
-                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-danger)] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                        终止任务
-                      </button>
-                      <button
-                        type="button"
-                        disabled={hitlSubmitting}
-                        onClick={() => void handleHitlAction('inject')}
-                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-primary)] bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        {hitlFeedback.trim() ? '补充指令并重试' : '重新执行当前步骤'}
-                      </button>
-                    </div>
-                    {hitlError && <p role="alert" className="text-xs text-[var(--status-danger)]">{hitlError}</p>}
-                  </div>
-                </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] text-[var(--text-secondary)]">
+                              重新执行时更换 Agent（可选）
+                            </span>
+                            <div className="w-48">
+                              <CustomSelect
+                                ariaLabel="重新执行时更换 Agent"
+                                value={hitlNextAgentId}
+                                onChange={setHitlNextAgentId}
+                                options={[
+                                  { value: '', label: '使用当前步骤的 Agent' },
+                                  ...enabledAgents.map((ag) => ({
+                                    value: ag.id,
+                                    label: ag.name,
+                                    icon: (
+                                      <span
+                                        className="inline-block h-2 w-2 rounded-full"
+                                        style={{ backgroundColor: getAgentVisual(ag.id, agents).color }}
+                                      />
+                                    ),
+                                  })),
+                                ]}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            {!approvalBlockedReason && (
+                              <button
+                                type="button"
+                                disabled={hitlSubmitting}
+                                onClick={() => void handleHitlAction('approve')}
+                                className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-success)] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-105 disabled:opacity-50"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                                批准继续
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={hitlSubmitting}
+                              onClick={() => void handleHitlAction('reject')}
+                              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-danger)] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                            >
+                              <XCircle className="h-3.5 w-3.5" />
+                              终止任务
+                            </button>
+                            <button
+                              type="button"
+                              disabled={hitlSubmitting}
+                              onClick={() => void handleHitlAction('inject')}
+                              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-primary)] bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
+                            >
+                              <Send className="h-3.5 w-3.5" />
+                              {hitlFeedback.trim() ? '补充指令并重试' : '重新执行当前步骤'}
+                            </button>
+                          </div>
+                          {hitlError && <p role="alert" className="text-xs text-[var(--status-danger)]">{hitlError}</p>}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
               </div>
             )}

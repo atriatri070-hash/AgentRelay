@@ -359,6 +359,29 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     res.json(discussionManager.sendMessage(currentWorkspace(), paramStr(req.params.id), req.body ?? {}));
   });
 
+  router.post('/discussions/:id/pin', (req, res) => {
+    res.json(discussionManager.pin(currentWorkspace(), paramStr(req.params.id), req.body));
+  });
+  router.post('/discussions/:id/task', asyncHandler(async (req, res) => {
+    res.json(await discussionManager.task(currentWorkspace(), paramStr(req.params.id), req.body));
+  }));
+  router.post('/discussions/:id/ask', asyncHandler(async (req, res) => {
+    res.json(await discussionManager.ask(currentWorkspace(), paramStr(req.params.id), req.body, orchestrator));
+  }));
+  router.post('/discussions/:id/return', asyncHandler(async (req, res) => {
+    try {
+      res.json(await discussionManager.returnToRun(currentWorkspace(), paramStr(req.params.id), req.body, orchestrator));
+    } catch (err) {
+      if (err instanceof DiscussionError) throw err;
+      throw new HttpError(409, err instanceof Error ? err.message : '任务恢复失败');
+    }
+  }));
+  router.post('/runs/:runId/discuss', (req, res) => {
+    const id = paramStr(req.params.runId);
+    if (orchestrator.isBusy(id)) throw new HttpError(409, '任务忙，请稍后重试');
+    res.json(discussionManager.discuss(currentWorkspace(), id, req.body ?? {}));
+  });
+
   router.post('/discussions/:id/stop', (req, res) => {
     res.json(discussionManager.stopDiscussion(currentWorkspace(), paramStr(req.params.id)));
   });
@@ -586,6 +609,9 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
         throw new HttpError(400, 'mode 必须为 "pipeline" 或 "dynamic"');
       }
       try {
+        if (body.discussionSource) {
+          body.discussionSource = discussionManager.validateSource(body.workspacePath || currentWorkspace(), body.discussionSource);
+        }
         const run = await orchestrator.startRun(body);
         res.status(201).json(run);
       } catch (err) {
@@ -606,7 +632,9 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
         throw new HttpError(400, 'action 必须为 approve / reject / inject');
       }
       try {
+        const prior = store.getRun(paramStr(req.params.runId));
         const run = await orchestrator.resumeRun(paramStr(req.params.runId), body);
+        if (prior?.activeDiscussion && !run.activeDiscussion) discussionManager.dismissLink(prior);
         res.json(run);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -619,7 +647,9 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     '/runs/:runId/pause',
     asyncHandler(async (req, res) => {
       try {
+        const prior = store.getRun(paramStr(req.params.runId));
         const run = await orchestrator.pauseRun(paramStr(req.params.runId));
+        if (prior?.activeDiscussion && !run.activeDiscussion) discussionManager.dismissLink(prior);
         res.json(run);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -632,7 +662,9 @@ export function createApiRouter(deps: ApiRouterDeps): Router {
     '/runs/:runId/cancel',
     asyncHandler(async (req, res) => {
       try {
+        const prior = store.getRun(paramStr(req.params.runId));
         const run = await orchestrator.cancelRun(paramStr(req.params.runId));
+        if (prior?.activeDiscussion && !run.activeDiscussion) discussionManager.dismissLink(prior);
         res.json(run);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

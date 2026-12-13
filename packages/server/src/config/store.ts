@@ -756,6 +756,7 @@ export class ConfigStore {
     const created: AgentConfig = {
       id,
       name: input.name.trim(),
+      capabilityNote: input.capabilityNote?.trim().slice(0, 500),
       role: input.role?.trim() || '自定义协作 Agent',
       description: input.description?.trim() || '用户自定义拓展 Agent',
       driver,
@@ -795,6 +796,7 @@ export class ConfigStore {
     const updated: AgentConfig = {
       ...current,
       ...patch,
+      capabilityNote: 'capabilityNote' in patch ? patch.capabilityNote?.trim().slice(0, 500) : current.capabilityNote,
       permissionLevel:
         'permissionLevel' in patch
           ? ConfigStore.parsePermissionLevel(patch.permissionLevel, current.permissionLevel)

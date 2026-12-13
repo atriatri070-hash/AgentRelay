@@ -1,3 +1,4 @@
+import { canResumeAgent, sessionUsage } from './sessionUsage.js';
 import crypto from 'node:crypto';
 import type {
   AgentConfig,
@@ -356,6 +357,7 @@ export class Orchestrator {
       prompt,
     );
     const run: RunRecord = {
+      discussionSource: req.discussionSource ? structuredClone(req.discussionSource) : undefined,
       id: runId,
       workspacePath,
       mode: req.mode,
@@ -421,7 +423,7 @@ export class Orchestrator {
   }
 
   public async pauseRun(runId: string): Promise<RunRecord> {
-    return this.stopRun(runId, false);
+    return this.withRunLock(runId, () => this.stopRun(runId, false));
   }
 
   public async cancelRun(runId: string): Promise<RunRecord> {
@@ -458,6 +460,7 @@ export class Orchestrator {
     run = this.store.getRun(runId) ?? run;
     if (run.status !== stoppingStatus) return run;
 
+    delete run.activeDiscussion;
     run.status = cancel ? 'cancelled' : 'paused';
     run.humanPrompt = cancel ? undefined : '任务已由用户手动暂停';
     run.updatedAt = new Date().toISOString();
@@ -475,7 +478,21 @@ export class Orchestrator {
     return run;
   }
 
+  private readonly busyRuns = new Set<string>();
+
+  public isBusy(runId: string) { return this.busyRuns.has(runId); }
+
+  public async withRunLock<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    if (this.isBusy(runId)) throw new Error('任务正在询问执行者或切换状态');
+    this.busyRuns.add(runId);
+    try { return await fn(); } finally { this.busyRuns.delete(runId); }
+  }
+
   public async resumeRun(runId: string, req: ResumeRunRequest): Promise<RunRecord> {
+    return this.withRunLock(runId, () => this.resumeLocked(runId, req));
+  }
+
+  private async resumeLocked(runId: string, req: ResumeRunRequest): Promise<RunRecord> {
     let run = this.store.getRun(runId);
     if (!run) {
       throw new Error(`未找到运行记录 "${runId}"`);
@@ -498,6 +515,7 @@ export class Orchestrator {
       throw new Error(`当前状态 "${run.status}" 不可恢复`);
     }
 
+    delete run.activeDiscussion;
     if (req.action === 'reject') {
       run.status = 'cancelled';
       run.humanPrompt = undefined;
@@ -890,10 +908,7 @@ export class Orchestrator {
     const canAttemptResume =
       role === 'primary' &&
       Boolean(step.cliSessionId) &&
-      (run.simulationMode ||
-        agent.driver === 'codex-cli' ||
-        agent.driver === 'claude-cli' ||
-        agent.driver === 'antigravity-cli');
+      (run.simulationMode || canResumeAgent(agent));
     let activeResumeSessionId = canAttemptResume ? step.cliSessionId : undefined;
     let usedResumeSession = Boolean(activeResumeSessionId);
     let rotatedWaterline: SessionContextWaterline | undefined;
@@ -1083,7 +1098,11 @@ export class Orchestrator {
       turnRecord.logEventCount = Math.max(turnRecord.logEventCount, res.logEventCount ?? 0);
       turnRecord.actualModel = res.actualModel;
       if (res.sessionId) turnRecord.cliSessionId = res.sessionId;
-      turnRecord.usage = res.usage;
+      const accounting = sessionUsage(res.usage,
+        Boolean(resumeSessionId && resumeSessionId === turnRecord.cliSessionId),
+        step.sessionBinding?.sessionId === resumeSessionId ? step.sessionBinding?.codexTotals : undefined);
+      turnRecord.usage = accounting.usage;
+      turnRecord.reportedUsage = accounting.totals;
       turnRecord.missingTerminalReceipt = res.missingTerminalReceipt;
       turnRecord.error = res.error;
       turnRecord.status = signal.aborted
@@ -1332,10 +1351,7 @@ export class Orchestrator {
     if (
       role === 'primary' &&
       step.cliSessionId &&
-      (run.simulationMode ||
-        agent.driver === 'codex-cli' ||
-        agent.driver === 'claude-cli' ||
-        agent.driver === 'antigravity-cli')
+      (run.simulationMode || canResumeAgent(agent))
     ) {
       const latestRec = this.hubManager.getRunRecord(run.workspacePath, run.id);
       const latestRecMd = this.hubManager.getRunRecordMarkdown(run.workspacePath, run.id).trim();
@@ -1369,8 +1385,8 @@ export class Orchestrator {
         roleId: activeRole?.id,
         contextMode: run.contextMode ?? 'standard',
         lastActivityAt: new Date().toISOString(),
-        latestInputTokens: turnRecord.usage && Number.isFinite(turnRecord.usage.inputTokens) && turnRecord.usage.inputTokens > 0
-          ? turnRecord.usage.inputTokens : prevBinding?.latestInputTokens,
+        codexTotals: turnRecord.reportedUsage,
+        latestInputTokens: turnRecord.usage?.inputTokens ?? (turnRecord.reportedUsage ? undefined : prevBinding?.latestInputTokens),
         accumulatedPromptChars: (prevBinding?.accumulatedPromptChars ?? 0) + deliveredChars,
         sessionTurnCount: (prevBinding?.sessionTurnCount ?? 0) + 1,
       };

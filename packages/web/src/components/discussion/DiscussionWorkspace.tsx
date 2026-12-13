@@ -2,31 +2,43 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  AtSign,
   CheckCircle2,
+  CheckSquare,
+  CornerUpLeft,
+  ExternalLink,
+  EyeOff,
   FileText,
   HelpCircle,
+  Link2,
+  ListTodo,
   Loader2,
   MessageSquarePlus,
   MessagesSquare,
   PanelLeft,
+  Pin,
   Sparkles,
   Square,
   Trash2,
 } from 'lucide-react';
 import type {
   AgentConfig,
+  AgentId,
   CreateDiscussionRequest,
   DiscussionMessage,
   DiscussionPermissionLevel,
   DiscussionRoom,
   DiscussionRoomSummary,
   DiscussionStatus,
+  DiscussionTaskDraft,
   DistillDiscussionRequest,
   DistillDiscussionResponse,
   DoctorReport,
   HubOverview,
   PublicMessage,
   RolePreset,
+  RunDiscussionLink,
+  RunRecord,
   SaveWorkspaceDocRequest,
   SaveWorkspaceDocResponse,
   SendDiscussionMessageRequest,
@@ -41,11 +53,18 @@ import {
   isAgentDiscussionSupported,
   type DiscussionParticipantDraft,
 } from './DiscussionComposer';
+import {
+  AskExecutorModal,
+  DiscussionToTaskModal,
+  ReturnToRunModal,
+  type DiscussionTaskMode,
+} from './DiscussionModals';
 import { WorkspaceDocsDrawer, type WorkspaceDrawerTab } from './WorkspaceDocsDrawer';
 
 interface DiscussionWorkspaceProps {
   agents: AgentConfig[];
   roles: RolePreset[];
+  runs: RunRecord[];
   doctorReport?: DoctorReport | null;
   hub: HubOverview | null;
   planContent: string;
@@ -67,6 +86,29 @@ interface DiscussionWorkspaceProps {
     payload: SendDiscussionMessageRequest,
   ) => Promise<{ room: DiscussionRoom; userMessage: DiscussionMessage }>;
   onStopDiscussion: (roomId: string) => Promise<DiscussionRoom>;
+  onPinMessage: (
+    roomId: string,
+    messageId: string,
+    pinned: boolean,
+  ) => Promise<DiscussionRoom>;
+  onCreateTaskDraft: (
+    roomId: string,
+    payload: {
+      mode: DiscussionTaskMode;
+      messageIds?: string[];
+      synthesizerAgentId?: string;
+    },
+  ) => Promise<DiscussionTaskDraft>;
+  onApplyTaskDraft: (draft: DiscussionTaskDraft) => void;
+  onReturnToRun: (
+    roomId: string,
+    payload: { linkId: string; feedback: string; nextAgentId?: AgentId },
+  ) => Promise<RunRecord>;
+  onAskExecutor: (
+    roomId: string,
+    payload: { linkId: string; stepId: string; question: string },
+  ) => Promise<DiscussionRoom>;
+  onJumpToRun: (runId: string) => void;
   onDistillDiscussion: (
     roomId: string,
     payload: DistillDiscussionRequest,
@@ -147,6 +189,7 @@ function getStatusPill(
 export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
   agents,
   roles,
+  runs,
   doctorReport,
   hub,
   planContent,
@@ -162,6 +205,12 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
   onDeleteDiscussion,
   onSendMessage,
   onStopDiscussion,
+  onPinMessage,
+  onCreateTaskDraft,
+  onApplyTaskDraft,
+  onReturnToRun,
+  onAskExecutor,
+  onJumpToRun,
   onDistillDiscussion,
   onRefreshHub,
   onRefreshPlan,
@@ -180,6 +229,12 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
   const [sendError, setSendError] = useState<string | null>(null);
   const [externalDraft, setExternalDraft] = useState<string | undefined>(undefined);
   const [deletingRoomId, setDeletingRoomId] = useState<string | null>(null);
+  const [pinningMessageId, setPinningMessageId] = useState<string | null>(null);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
+  const [taskModalOpen, setTaskModalOpen] = useState(false);
+  const [activeOpenLinkId, setActiveOpenLinkId] = useState<string | null>(null);
+  const [returnModalLink, setReturnModalLink] = useState<RunDiscussionLink | null>(null);
+  const [askModalLink, setAskModalLink] = useState<RunDiscussionLink | null>(null);
 
   // Local draft config when no active room is selected yet (zero-friction instant start)
   const [draftPermissionLevel, setDraftPermissionLevel] =
@@ -203,6 +258,62 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
       setDraftParticipants(defaultParticipant);
     }
   }, [activeDiscussion, defaultParticipant, draftParticipants.length]);
+
+  useEffect(() => {
+    setSelectedMessageIds([]);
+    setActiveOpenLinkId(null);
+    setReturnModalLink(null);
+    setAskModalLink(null);
+    setTaskModalOpen(false);
+  }, [activeDiscussionId]);
+
+  useEffect(() => {
+    if (!activeDiscussion) return;
+    const validIds = new Set(activeDiscussion.messages.map((m) => m.id));
+    setSelectedMessageIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [activeDiscussion]);
+
+  const roomLinks = activeDiscussion?.links ?? [];
+  const openLinks = useMemo(
+    () => roomLinks.filter((l) => l.status === 'open'),
+    [roomLinks],
+  );
+  const closedLinks = useMemo(
+    () => roomLinks.filter((l) => l.status !== 'open'),
+    [roomLinks],
+  );
+  const activeOpenLink = useMemo(
+    () => openLinks.find((l) => l.id === activeOpenLinkId) ?? openLinks[0] ?? null,
+    [openLinks, activeOpenLinkId],
+  );
+
+  const selectedIdSet = useMemo(() => new Set(selectedMessageIds), [selectedMessageIds]);
+  const pinnedMessageIds = useMemo(
+    () => (activeDiscussion ? activeDiscussion.messages.filter((m) => m.pinned).map((m) => m.id) : []),
+    [activeDiscussion],
+  );
+
+  const toggleSelectMessage = (messageId: string) => {
+    setSelectedMessageIds((prev) =>
+      prev.includes(messageId) ? prev.filter((id) => id !== messageId) : [...prev, messageId],
+    );
+  };
+
+  const handleTogglePin = async (msg: DiscussionMessage) => {
+    if (!activeDiscussion || pinningMessageId === msg.id) return;
+    setPinningMessageId(msg.id);
+    setSendError(null);
+    try {
+      await onPinMessage(activeDiscussion.id, msg.id, !msg.pinned);
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : '更新置顶状态失败');
+    } finally {
+      setPinningMessageId(null);
+    }
+  };
 
   const currentParticipants: DiscussionParticipantDraft[] = activeDiscussion
     ? activeDiscussion.participants.map((p) => ({
@@ -277,7 +388,10 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
     }
   };
 
-  const handleSend = async (content: string) => {
+  const handleSend = async (
+    content: string,
+    options?: { independent?: boolean; mentionAgentIds?: AgentId[] },
+  ) => {
     setSubmitting(true);
     setSendError(null);
     try {
@@ -293,6 +407,10 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
       }
       await onSendMessage(roomId, {
         content,
+        ...(options?.independent ? { independent: true } : {}),
+        ...(options?.mentionAgentIds && options.mentionAgentIds.length > 0
+          ? { mentionAgentIds: options.mentionAgentIds }
+          : {}),
         participants: currentParticipants,
         rolesEnabled: currentRolesEnabled,
         permissionLevel: currentPermissionLevel,
@@ -390,6 +508,24 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
 
           <button
             type="button"
+            disabled={!activeDiscussion || activeDiscussion.messages.length === 0}
+            onClick={() => setTaskModalOpen(true)}
+            title={
+              selectedMessageIds.length > 0
+                ? `将已选 ${selectedMessageIds.length} 条讨论转为执行任务`
+                : '将本场讨论转为执行任务'
+            }
+            className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/45 bg-[var(--accent-primary)] px-2.5 py-1.5 text-xs font-medium text-white shadow-xs transition hover:bg-[var(--accent-primary-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <ListTodo className="h-3.5 w-3.5" />
+            <span>
+              转为执行任务
+              {selectedMessageIds.length > 0 ? ` (${selectedMessageIds.length})` : ''}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setDocsTab('plan');
               setDocsOpen(true);
@@ -397,7 +533,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
             className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-primary)] transition hover:brightness-105"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>沉淀方案</span>
+            <span className="hidden @xl:inline">沉淀方案</span>
           </button>
 
           <button
@@ -454,6 +590,7 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                 discussions.map((room) => {
                   const selected = room.id === activeDiscussionId;
                   const roomLive = room.status === 'running' || room.status === 'stopping';
+                  const hasOpenLink = Boolean(room.links?.some((l) => l.status === 'open'));
                   return (
                     <div
                       key={room.id}
@@ -467,6 +604,14 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                       <div className="flex items-center justify-between gap-1.5">
                         <span className="truncate text-xs font-medium">{room.title}</span>
                         <div className="flex shrink-0 items-center gap-1">
+                          {hasOpenLink && (
+                            <span
+                              title="有关联暂停任务待带回"
+                              className="rounded bg-[var(--status-warning-soft)] px-1 py-0.2 text-[9px] font-medium text-[var(--status-warning)]"
+                            >
+                              关联
+                            </span>
+                          )}
                           {roomLive && (
                             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent-primary)]" />
                           )}
@@ -507,6 +652,108 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
 
         {/* 中间居中聊天主区 */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          {/* 仅当房间存在关联任务时显示的轻量上下文条（非常驻面板） */}
+          {activeDiscussion && roomLinks.length > 0 && (
+            <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 px-4 py-2">
+              <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2 text-xs">
+                {activeOpenLink ? (
+                  <>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--status-warning-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--status-warning)]">
+                        <Link2 className="h-3 w-3" />
+                        待带回任务
+                      </span>
+                      {openLinks.length > 1 ? (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {openLinks.map((lnk) => {
+                            const run = runs.find((r) => r.id === lnk.runId);
+                            const isCurrent = lnk.id === activeOpenLink.id;
+                            return (
+                              <button
+                                key={lnk.id}
+                                type="button"
+                                onClick={() => setActiveOpenLinkId(lnk.id)}
+                                className={`rounded px-2 py-0.5 text-[11px] transition ${
+                                  isCurrent
+                                    ? 'bg-[var(--accent-primary-soft)] font-medium text-[var(--accent-primary)]'
+                                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {run?.pipelineName || `#${lnk.runId.slice(-6)}`} · R{lnk.round}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <span className="truncate font-medium text-[var(--text-primary)]">
+                          {runs.find((r) => r.id === activeOpenLink.runId)?.pipelineName ||
+                            `RUN #${activeOpenLink.runId.slice(-6)}`}
+                          {activeOpenLink.executors.find((e) => e.stepId === activeOpenLink.stepId)
+                            ? ` · ${activeOpenLink.executors.find((e) => e.stepId === activeOpenLink.stepId)?.name}`
+                            : ''}
+                          <span className="ml-1 font-mono text-[10px] text-[var(--text-muted)]">
+                            R{activeOpenLink.round}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onJumpToRun(activeOpenLink.runId)}
+                        className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        查看原任务
+                      </button>
+                      {activeOpenLink.executors.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAskModalLink(activeOpenLink)}
+                          title="独立向原流水线执行者追问，不进入圆桌普通自动讨论队列"
+                          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+                        >
+                          <AtSign className="h-3 w-3" />
+                          临时@执行者
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setReturnModalLink(activeOpenLink)}
+                        className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[var(--accent-primary-hover)]"
+                      >
+                        <CornerUpLeft className="h-3 w-3" />
+                        带回原任务重跑
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <Link2 className="h-3.5 w-3.5" />
+                    <span>历史关联任务:</span>
+                    {closedLinks.map((lnk) => {
+                      const run = runs.find((r) => r.id === lnk.runId);
+                      return (
+                        <button
+                          key={lnk.id}
+                          type="button"
+                          onClick={() => onJumpToRun(lnk.runId)}
+                          className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] transition hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+                        >
+                          <span>{run?.pipelineName || `RUN #${lnk.runId.slice(-6)}`}</span>
+                          <span className="text-[10px] text-[var(--text-muted)]">
+                            ({lnk.status === 'resolved' ? '已带回' : '已忽略'})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="min-h-0 flex-1 overflow-y-auto px-4 py-6">
             <div className="mx-auto w-full max-w-3xl space-y-5">
               {discussionLoading && !activeDiscussion ? (
@@ -551,16 +798,71 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                 /* 消息流 */
                 <>
                   {activeDiscussion.messages.map((msg) => {
+                    const isSelected = selectedIdSet.has(msg.id);
+                    const hasSelection = selectedMessageIds.length > 0;
+                    const isPinning = pinningMessageId === msg.id;
+
+                    const selectCheckbox = (
+                      <label
+                        title={isSelected ? '取消选中此消息' : '选中此消息（用于转任务或带回反馈）'}
+                        className={`mt-1 inline-flex shrink-0 cursor-pointer items-center transition ${
+                          isSelected || hasSelection
+                            ? 'opacity-100'
+                            : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectMessage(msg.id)}
+                          className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-primary)]"
+                        />
+                      </label>
+                    );
+
+                    const pinButton = (
+                      <button
+                        type="button"
+                        disabled={isPinning}
+                        onClick={() => void handleTogglePin(msg)}
+                        title={msg.pinned ? '取消置顶' : '置顶此消息'}
+                        className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] transition disabled:opacity-40 ${
+                          msg.pinned
+                            ? 'bg-[var(--status-warning-soft)] font-medium text-[var(--status-warning)] opacity-100'
+                            : 'text-[var(--text-muted)] opacity-0 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] group-hover:opacity-100 focus:opacity-100'
+                        }`}
+                      >
+                        <Pin className="h-2.5 w-2.5" />
+                        <span>{msg.pinned ? '已置顶' : '置顶'}</span>
+                      </button>
+                    );
+
                     if (msg.authorType === 'human') {
                       return (
-                        <div key={msg.id} className="flex justify-end">
-                          <div className="max-w-[85%] rounded-2xl rounded-br-md border border-[var(--border-default)] bg-[var(--bg-elevated)] px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-xs">
+                        <div key={msg.id} className="group flex items-start justify-end gap-2">
+                          <div
+                            className={`max-w-[85%] rounded-2xl rounded-br-md border px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-xs transition ${
+                              isSelected
+                                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]/45'
+                                : msg.pinned
+                                  ? 'border-[var(--status-warning)]/50 bg-[var(--status-warning-soft)]/25'
+                                  : 'border-[var(--border-default)] bg-[var(--bg-elevated)]'
+                            }`}
+                          >
                             <div className="whitespace-pre-wrap">{msg.content}</div>
-                            <div className="mt-1.5 flex items-center justify-end gap-2 text-[10px] text-[var(--text-muted)]">
+                            <div className="mt-1.5 flex flex-wrap items-center justify-end gap-2 text-[10px] text-[var(--text-muted)]">
+                              {msg.independent && (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-[var(--status-info-soft)] px-1.5 py-0.2 font-medium text-[var(--status-info)]">
+                                  <EyeOff className="h-2.5 w-2.5" />
+                                  独立征询
+                                </span>
+                              )}
+                              {pinButton}
                               <span>你</span>
                               <span className="font-mono">{formatTime(msg.timestamp)}</span>
                             </div>
                           </div>
+                          {selectCheckbox}
                         </div>
                       );
                     }
@@ -569,17 +871,28 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                       return (
                         <div
                           key={msg.id}
-                          className="flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger)]"
+                          className={`group flex items-start gap-2 rounded-[var(--radius-md)] border px-3.5 py-2.5 text-xs transition ${
+                            isSelected
+                              ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]/35 text-[var(--text-primary)]'
+                              : msg.pinned
+                                ? 'border-[var(--status-warning)]/55 bg-[var(--status-warning-soft)]/35 text-[var(--status-danger)]'
+                                : 'border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)]'
+                          }`}
                         >
+                          {selectCheckbox}
                           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                          <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+                          <div className="min-w-0 flex-1 whitespace-pre-wrap leading-relaxed">
+                            {msg.content}
+                          </div>
+                          <div className="shrink-0">{pinButton}</div>
                         </div>
                       );
                     }
 
                     const agentId = msg.agentId || 'antigravity';
                     return (
-                      <div key={msg.id} className="flex items-start gap-3">
+                      <div key={msg.id} className="group flex items-start gap-2.5">
+                        {selectCheckbox}
                         <AgentAvatar
                           agentId={agentId}
                           agents={agents}
@@ -601,6 +914,12 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                                 <span>{msg.roleName}</span>
                               </span>
                             )}
+                            {msg.independent && (
+                              <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--status-info-soft)] px-2 py-0.2 text-[10px] font-medium text-[var(--status-info)]">
+                                <EyeOff className="h-2.5 w-2.5" />
+                                独立作答
+                              </span>
+                            )}
                             {msg.model && (
                               <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
                                 {msg.model}
@@ -620,9 +939,18 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                                 {(msg.durationMs / 1000).toFixed(1)}s
                               </span>
                             )}
+                            {pinButton}
                           </div>
 
-                          <div className="rounded-2xl rounded-tl-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-card)]">
+                          <div
+                            className={`rounded-2xl rounded-tl-md border px-4 py-3 text-[13.5px] leading-relaxed text-[var(--text-primary)] shadow-[var(--shadow-card)] transition ${
+                              isSelected
+                                ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]/35'
+                                : msg.pinned
+                                  ? 'border-[var(--status-warning)]/50 bg-[var(--status-warning-soft)]/20'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                            }`}
+                          >
                             <div className="whitespace-pre-wrap">{msg.content}</div>
 
                             {msg.signal === 'consensus' && (
@@ -680,6 +1008,26 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
                     </div>
                   )}
 
+                  {isRunning && !activeDiscussion.activeAgentId && (
+                    <div className="flex items-center justify-between gap-2 rounded-2xl border border-[var(--status-info)]/35 bg-[var(--status-info-soft)]/45 px-4 py-3 text-xs">
+                      <div className="flex items-center gap-2 text-[var(--status-info)]">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span className="font-medium">
+                          正在等待成员完成发言（独立征询收齐后将统一公开）…
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={stopping || activeDiscussion.status === 'stopping'}
+                        onClick={() => void handleStop()}
+                        className="inline-flex items-center gap-1 rounded-full bg-[var(--status-danger-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--status-danger)] hover:brightness-105 disabled:opacity-50"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        <span>停止</span>
+                      </button>
+                    </div>
+                  )}
+
                   {/* 停机原因 / 引导沉淀提示条 */}
                   {!isRunning && activeDiscussion.stopReason && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2 text-xs text-[var(--text-secondary)]">
@@ -721,6 +1069,63 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
             <div className="mx-auto mb-1 w-full max-w-3xl px-4">
               <div className="rounded-[var(--radius-sm)] border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-1.5 text-xs text-[var(--status-danger)]">
                 {sendError}
+              </div>
+            </div>
+          )}
+
+          {/* 多选消息浮动操作条（仅勾选消息时出现，避免常驻面板） */}
+          {activeDiscussion && selectedMessageIds.length > 0 && (
+            <div className="mx-auto mb-1 w-full max-w-3xl px-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] px-3 py-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
+                  <CheckSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <span className="font-medium">已选 {selectedMessageIds.length} 条消息</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedMessageIds(activeDiscussion.messages.map((m) => m.id))
+                    }
+                    className="text-[11px] text-[var(--accent-primary)] hover:underline"
+                  >
+                    全选 ({activeDiscussion.messages.length})
+                  </button>
+                  {pinnedMessageIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMessageIds(pinnedMessageIds)}
+                      className="text-[11px] text-[var(--status-warning)] hover:underline"
+                    >
+                      仅选置顶 ({pinnedMessageIds.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMessageIds([])}
+                    className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    清空
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {activeOpenLink && (
+                    <button
+                      type="button"
+                      onClick={() => setReturnModalLink(activeOpenLink)}
+                      className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] hover:brightness-105"
+                    >
+                      <CornerUpLeft className="h-3 w-3" />
+                      带回原任务
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setTaskModalOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[var(--accent-primary-hover)]"
+                  >
+                    <ListTodo className="h-3 w-3" />
+                    转为执行任务
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -769,6 +1174,51 @@ export const DiscussionWorkspace: React.FC<DiscussionWorkspaceProps> = ({
           onStartMissionWithPlan={onStartMissionWithPlan}
         />
       </div>
+
+      {/* 转为执行任务弹层 */}
+      <DiscussionToTaskModal
+        open={taskModalOpen}
+        room={activeDiscussion}
+        agents={agents}
+        selectedMessageIds={selectedMessageIds}
+        onClearSelection={() => setSelectedMessageIds([])}
+        onClose={() => setTaskModalOpen(false)}
+        onSubmit={async (payload) => {
+          if (!activeDiscussion) return;
+          const draft = await onCreateTaskDraft(activeDiscussion.id, payload);
+          setSelectedMessageIds([]);
+          onApplyTaskDraft(draft);
+        }}
+      />
+
+      {/* 带回原任务确认重跑弹层 */}
+      <ReturnToRunModal
+        open={Boolean(returnModalLink)}
+        room={activeDiscussion}
+        link={returnModalLink}
+        runs={runs}
+        agents={agents}
+        selectedMessageIds={selectedMessageIds}
+        onClose={() => setReturnModalLink(null)}
+        onSubmit={async (payload) => {
+          if (!activeDiscussion) return;
+          await onReturnToRun(activeDiscussion.id, payload);
+          setSelectedMessageIds([]);
+        }}
+      />
+
+      {/* 临时 @ 执行者独立入口弹层 */}
+      <AskExecutorModal
+        open={Boolean(askModalLink)}
+        link={askModalLink}
+        runs={runs}
+        agents={agents}
+        onClose={() => setAskModalLink(null)}
+        onSubmit={async (payload) => {
+          if (!activeDiscussion) return;
+          await onAskExecutor(activeDiscussion.id, payload);
+        }}
+      />
     </div>
   );
 };

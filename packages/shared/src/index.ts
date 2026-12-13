@@ -53,6 +53,7 @@ export const DEFAULT_AGENT_SYSTEM_PROMPT = [
 ].join('\n');
 
 export interface AgentConfig {
+  capabilityNote?: string;
   id: AgentId;
   name: string;
   role: string;
@@ -222,6 +223,7 @@ export interface TurnContextBreakdown {
 }
 
 export interface StepSessionBinding {
+  codexTotals?: TokenUsage;
   sessionId: string;
   runId: string;
   stepId: string;
@@ -259,6 +261,7 @@ export interface StepSessionBinding {
 export type TurnOutcomeStatus = 'running' | 'completed' | 'failed' | 'unknown' | 'aborted';
 
 export interface TurnExecutionRecord {
+  reportedUsage?: TokenUsage;
   id: string;
   runId: string;
   stepId: string;
@@ -681,6 +684,9 @@ export interface RunPreflightSnapshot {
 }
 
 export interface RunRecord {
+  activeDiscussion?: { roomId: string; linkId: string };
+  discussionSource?: DiscussionSource;
+  consultations?: ExecutorConsultation[];
   id: string;
   workspacePath: string;
   mode: RunMode;
@@ -1007,6 +1013,7 @@ export interface RunPreflightResponse {
 }
 
 export interface CreateRunRequest {
+  discussionSource?: DiscussionSource;
   mode: RunMode;
   pipelineId?: string;
   /** Custom step definitions submitted directly from the visual pipeline editor */
@@ -1060,6 +1067,7 @@ export type DiscussionStatus =
   | 'failed';
 
 export interface DiscussionParticipant {
+  codexTotals?: TokenUsage;
   agentId: AgentId;
   /** 角色开关关闭时保留该值 */
   roleId?: string;
@@ -1075,6 +1083,8 @@ export interface DiscussionParticipant {
 }
 
 export interface DiscussionMessage {
+  pinned?: boolean;
+  independent?: boolean;
   id: string;
   seq: number;
   roomId: string;
@@ -1095,6 +1105,8 @@ export interface DiscussionMessage {
 }
 
 export interface DiscussionRoomSummary {
+  revision?: number;
+  links?: RunDiscussionLink[];
   id: string;
   title: string;
   workspacePath: string;
@@ -1133,6 +1145,7 @@ export interface UpdateDiscussionConfigRequest {
 }
 
 export interface SendDiscussionMessageRequest {
+  independent?: boolean;
   content: string;
   mentionAgentIds?: AgentId[];
   participants?: Array<{ agentId: AgentId; roleId?: string; model?: string; reasoningEffort?: CodexReasoningEffort }>;
@@ -1194,4 +1207,33 @@ export interface RelayNotification {
   message: string;
   runId?: string;
   timestamp: string;
+}
+
+export interface DiscussionSource {
+  roomId: string;
+  messageIds: string[];
+  title: string;
+  revision: number;
+}
+export interface DiscussionTaskDraft {
+  prompt: string;
+  source: DiscussionSource;
+  steps?: PipelineStepDef[];
+  warning?: string;
+}
+export interface RunDiscussionLink {
+  id: string;
+  runId: string;
+  stepId: string;
+  round: number;
+  pausedAt: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  executors: { stepId: string; name: string; agentId: AgentId }[];
+}
+export interface ExecutorConsultation {
+  stepId: string;
+  roomId: string;
+  at: string;
+  usage?: TokenUsage;
+  reportedUsage?: TokenUsage;
 }

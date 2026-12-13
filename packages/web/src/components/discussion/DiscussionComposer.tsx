@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
   ChevronDown,
+  EyeOff,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -52,7 +53,10 @@ interface DiscussionComposerProps {
   onToggleRolesEnabled: (enabled: boolean) => void;
   onChangePermissionLevel: (permissionLevel: DiscussionPermissionLevel) => void;
   onChangeMaxTurns: (maxTurns: number) => void;
-  onSend: (content: string) => Promise<void>;
+  onSend: (
+    content: string,
+    options?: { independent?: boolean; mentionAgentIds?: AgentId[] },
+  ) => Promise<void>;
   onStop: () => Promise<void>;
 }
 
@@ -106,6 +110,8 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
   onStop,
 }) => {
   const [content, setContent] = useState('');
+  const [independent, setIndependent] = useState(false);
+  const [independentMentions, setIndependentMentions] = useState<AgentId[]>([]);
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [discoveringModelFor, setDiscoveringModelFor] = useState<string | null>(null);
   const [discoveredModelsByAgent, setDiscoveredModelsByAgent] = useState<Record<string, string[]>>({});
@@ -134,6 +140,13 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [content]);
+
+  useEffect(() => {
+    setIndependentMentions((prev) => {
+      const valid = prev.filter((id) => participants.some((p) => p.agentId === id));
+      return valid.length === prev.length ? prev : valid;
+    });
+  }, [participants]);
 
   // Close member popover on outside click
   useEffect(() => {
@@ -168,16 +181,51 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
     );
   };
 
+  const extractMentionedAgentIds = (text: string): AgentId[] => {
+    const matched: AgentId[] = [];
+    for (const p of participants) {
+      const ag = agents.find((a) => a.id === p.agentId);
+      const candidates = [p.agentId, ag?.name, ag?.badge].filter(
+        (v): v is string => Boolean(v && v.trim()),
+      );
+      const hit = candidates.some((token) => {
+        const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`@${escaped}(?=$|[\\s,，。.:：;；!?！？)\\]】])`, 'i').test(text);
+      });
+      if (hit) matched.push(p.agentId);
+    }
+    return matched;
+  };
+
+  const toggleIndependentMention = (agentId: AgentId) => {
+    setIndependentMentions((prev) =>
+      prev.includes(agentId) ? prev.filter((id) => id !== agentId) : [...prev, agentId],
+    );
+  };
+
   const handleSubmit = async () => {
     const trimmed = content.trim();
     if (!trimmed || submitting || isRunning || participants.length === 0) return;
+    const wasIndependent = independent;
+    const savedMentions = independentMentions;
+    const mentionedFromText = extractMentionedAgentIds(trimmed);
+    const mergedMentions = Array.from(
+      new Set([...(wasIndependent ? savedMentions : []), ...mentionedFromText]),
+    );
     setEditingAgentId(null);
     setContent('');
+    setIndependent(false);
+    setIndependentMentions([]);
     try {
-      await onSend(trimmed);
+      await onSend(trimmed, {
+        ...(wasIndependent ? { independent: true } : {}),
+        ...(mergedMentions.length > 0 ? { mentionAgentIds: mergedMentions } : {}),
+      });
     } catch {
       // Restore draft if send fails
       setContent(trimmed);
+      setIndependent(wasIndependent);
+      setIndependentMentions(savedMentions);
     }
   };
 
@@ -234,8 +282,9 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
     }
   };
 
-  const placeholder =
-    participants.length > 1
+  const placeholder = independent
+    ? '一次性独立征询：各成员独立作答，收齐后公开（支持 @成员名 仅问指定成员，发完恢复普通）…'
+    : participants.length > 1
       ? `抛出问题或想法，${participants.length} 位 AI 将自动轮流讨论（可随时点停止，Enter 发送）…`
       : participants.length === 1
         ? `和 ${agents.find((a) => a.id === participants[0].agentId)?.name ?? participants[0].agentId} 聊聊方案、查代码或头脑风暴（Enter 发送，Shift+Enter 换行）…`
@@ -475,6 +524,56 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
           })}
         </div>
 
+        {/* 一次性独立征询提示条（仅开启时展示） */}
+        {independent && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--status-info)]/25 bg-[var(--status-info-soft)]/50 px-3 py-1.5 text-[11px] text-[var(--status-info)]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <EyeOff className="h-3 w-3 shrink-0" />
+              <span className="font-medium">一次性独立征询</span>
+              <span className="text-[var(--text-secondary)]">
+                收齐后公开，发完自动恢复普通
+              </span>
+              {participants.length > 1 && (
+                <div className="flex flex-wrap items-center gap-1 pl-1">
+                  <span className="text-[var(--text-muted)]">对象:</span>
+                  {participants.map((p) => {
+                    const ag = agents.find((a) => a.id === p.agentId);
+                    const picked = independentMentions.includes(p.agentId);
+                    return (
+                      <button
+                        key={p.agentId}
+                        type="button"
+                        onClick={() => toggleIndependentMention(p.agentId)}
+                        className={`rounded-full border px-1.5 py-0.2 text-[10px] transition ${
+                          picked
+                            ? 'border-[var(--status-info)] bg-[var(--status-info)] text-white'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--status-info)]/50'
+                        }`}
+                      >
+                        @{ag?.name ?? p.agentId}
+                      </button>
+                    );
+                  })}
+                  {independentMentions.length === 0 && (
+                    <span className="text-[10px] text-[var(--text-muted)]">（默认全员）</span>
+                  )}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setIndependent(false);
+                setIndependentMentions([]);
+              }}
+              className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              title="取消本次独立征询"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         {/* 中部：干净自适应输入框 */}
         <div className="px-3.5 pt-2.5 pb-1">
           <textarea
@@ -515,6 +614,28 @@ export const DiscussionComposer: React.FC<DiscussionComposerProps> = ({
                   rolesEnabled ? 'bg-[var(--accent-primary)]' : 'bg-[var(--text-disabled)]'
                 }`}
               />
+            </button>
+
+            {/* 一次性独立征询开关 */}
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={() => {
+                setIndependent((prev) => {
+                  if (prev) setIndependentMentions([]);
+                  return !prev;
+                });
+              }}
+              title="一次性独立征询：各成员独立作答互不可见，收齐后统一公开；可用 @成员名 或点选仅问指定成员，发送后自动恢复普通"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                independent
+                  ? 'border-[var(--status-info)]/50 bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <EyeOff className="h-3 w-3" />
+              <span>独立征询</span>
+              {independent && <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-info)]" />}
             </button>
 
             {/* 多人圆桌熔断上限 */}

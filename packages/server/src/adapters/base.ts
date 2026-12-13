@@ -44,7 +44,7 @@ export interface AdapterRunContext {
   roleIcon?: string;
   partnerAgentId?: AgentId;
   mode?: 'pipeline' | 'dynamic';
-  discussionMode?: 'turn' | 'distill';
+  discussionMode?: 'turn' | 'distill' | 'independent';
   userPrompt?: string;
   forceLgtmInSim?: boolean;
   onEvent: (event: Omit<AgentEvent, 'id' | 'timestamp'>) => void;

@@ -1,6 +1,7 @@
 import type {
   AgentConfig,
   AgentExecutionVerifyResponse,
+  AgentId,
   AgentModelDiscoveryResponse,
   AntigravityStandbyResult,
   CreateDiscussionRequest,
@@ -9,6 +10,7 @@ import type {
   DiscussionMessage,
   DiscussionRoom,
   DiscussionRoomSummary,
+  DiscussionTaskDraft,
   DistillDiscussionRequest,
   DistillDiscussionResponse,
   DoctorReport,
@@ -146,6 +148,7 @@ export interface CreateAgentPayload {
   cooldownMs: number;
   timeoutMs: number;
   systemPrompt: string;
+  capabilityNote?: string;
   mode: 'real' | 'simulate';
   enabled?: boolean;
 }
@@ -291,6 +294,39 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  pinDiscussionMessage: (id: string, payload: { messageId: string; pinned: boolean }) =>
+    request<DiscussionRoom>(`/api/discussions/${encodeURIComponent(id)}/pin`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createTaskFromDiscussion: (
+    id: string,
+    payload: {
+      mode: 'direct' | 'summarize' | 'plan';
+      messageIds?: string[];
+      synthesizerAgentId?: string;
+    },
+  ) =>
+    request<DiscussionTaskDraft>(`/api/discussions/${encodeURIComponent(id)}/task`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  returnDiscussionToRun: (
+    id: string,
+    payload: { linkId: string; feedback: string; nextAgentId?: AgentId },
+  ) =>
+    request<RunRecord>(`/api/discussions/${encodeURIComponent(id)}/return`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  askDiscussionExecutor: (
+    id: string,
+    payload: { linkId: string; stepId: string; question: string },
+  ) =>
+    request<DiscussionRoom>(`/api/discussions/${encodeURIComponent(id)}/ask`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   broadcastPublicMessage: (content: string, pin?: boolean) =>
     request<PublicMessage>('/api/hub/broadcast', {
       method: 'POST',
@@ -353,5 +389,10 @@ export const apiClient = {
   cancelRun: (runId: string) =>
     request<RunRecord>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
       method: 'POST',
+    }),
+  discussRun: (runId: string, payload?: { roomId?: string; question?: string }) =>
+    request<DiscussionRoom>(`/api/runs/${encodeURIComponent(runId)}/discuss`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     }),
 };

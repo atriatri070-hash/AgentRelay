@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentConfig,
   AgentEvent,
+  AgentId,
   CreateDiscussionRequest,
   CreateRunRequest,
   DirectMessage,
@@ -32,6 +33,15 @@ import {
   type CreateRolePayload,
   type McpBridgeConfig,
 } from '../api/client';
+import {
+  getDiscussionRevision,
+  mergeDiscussionMessageIntoRoom,
+  mergeDiscussionRoom,
+  mergeDiscussionSummaryIntoRoom,
+  mergeDiscussionSummaryList,
+  toDiscussionSummary,
+  upsertDiscussionSummary,
+} from '../utils/discussionMerge';
 
 export type WsConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 export type ActiveNavSection = 'discussion' | 'mission' | 'direct' | 'mcp' | 'doctor' | 'agents';
@@ -49,15 +59,6 @@ function sameWorkspacePath(a?: string | null, b?: string | null): boolean {
   if (!a || !b) return true;
   const norm = (v: string) => v.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   return norm(a) === norm(b);
-}
-
-function upsertDiscussionSummary(
-  list: DiscussionRoomSummary[],
-  incoming: DiscussionRoomSummary,
-): DiscussionRoomSummary[] {
-  const next = list.filter((item) => item.id !== incoming.id);
-  next.push(incoming);
-  return next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 function upsertRun(list: RunRecord[], incoming: RunRecord): RunRecord[] {
@@ -141,7 +142,7 @@ export function useRelayStore() {
   const [navSection, setNavSection] = useState<ActiveNavSection>('discussion');
 
   const [discussions, setDiscussions] = useState<DiscussionRoomSummary[]>([]);
-  const [activeDiscussionId, setActiveDiscussionId] = useState<string | null>(null);
+  const [activeDiscussionId, setActiveDiscussionIdState] = useState<string | null>(null);
   const [activeDiscussion, setActiveDiscussion] = useState<DiscussionRoom | null>(null);
   const [discussionLoading, setDiscussionLoading] = useState(false);
   const [discussionStream, setDiscussionStream] = useState<DiscussionStreamEvent | null>(null);
@@ -149,6 +150,8 @@ export function useRelayStore() {
 
   const workspacePathRef = useRef<string | null>(null);
   const activeDiscussionIdRef = useRef<string | null>(null);
+  const activeDiscussionRef = useRef<DiscussionRoom | null>(null);
+  const discussionsRef = useRef<DiscussionRoomSummary[]>([]);
 
   useEffect(() => {
     workspacePathRef.current = workspace?.currentPath ?? null;
@@ -157,6 +160,40 @@ export function useRelayStore() {
   useEffect(() => {
     activeDiscussionIdRef.current = activeDiscussionId;
   }, [activeDiscussionId]);
+
+  useEffect(() => {
+    activeDiscussionRef.current = activeDiscussion;
+  }, [activeDiscussion]);
+
+  useEffect(() => {
+    discussionsRef.current = discussions;
+  }, [discussions]);
+
+  const setActiveDiscussionId = useCallback((nextId: string | null) => {
+    activeDiscussionIdRef.current = nextId;
+    setActiveDiscussionIdState(nextId);
+    setDiscussionStream(null);
+    setActiveDiscussion((prev) => (prev && prev.id === nextId ? prev : null));
+  }, []);
+
+  const applyDiscussionRoom = useCallback(
+    (room: DiscussionRoom, options?: { focus?: boolean }) => {
+      if (!sameWorkspacePath(room.workspacePath, workspacePathRef.current)) return;
+      setDiscussions((prev) => upsertDiscussionSummary(prev, toDiscussionSummary(room)));
+      if (options?.focus) {
+        activeDiscussionIdRef.current = room.id;
+        setActiveDiscussionIdState(room.id);
+        setDiscussionStream(null);
+        setActiveDiscussion((prev) => mergeDiscussionRoom(prev, room));
+        return;
+      }
+      setActiveDiscussion((prev) => {
+        if (activeDiscussionIdRef.current !== room.id) return prev;
+        return mergeDiscussionRoom(prev, room);
+      });
+    },
+    [],
+  );
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -282,39 +319,33 @@ export function useRelayStore() {
 
   const loadDiscussion = useCallback(async (roomId: string) => {
     if (!roomId) return null;
-    setDiscussionLoading(true);
+    if (activeDiscussionIdRef.current === roomId) {
+      setDiscussionLoading(true);
+    }
     try {
       const room = await apiClient.getDiscussion(roomId);
-      if (activeDiscussionIdRef.current !== roomId) return room;
-      setActiveDiscussion((prev) => {
-        if (!prev || prev.id !== room.id) return room;
-        const byId = new Map(room.messages.map((m) => [m.id, m]));
-        for (const m of prev.messages) byId.set(m.id, m);
-        const mergedMessages = [...byId.values()].sort((a, b) => a.seq - b.seq);
-        const newerSummary = prev.updatedAt > room.updatedAt ? prev : room;
-        return {
-          ...newerSummary,
-          messages: mergedMessages,
-          messageCount: mergedMessages.length,
-        };
-      });
+      applyDiscussionRoom(room);
       return room;
     } catch (err) {
-      pushToast({
-        level: 'error',
-        title: '加载讨论话题失败',
-        message: err instanceof Error ? err.message : String(err),
-      });
+      if (activeDiscussionIdRef.current === roomId) {
+        pushToast({
+          level: 'error',
+          title: '加载讨论话题失败',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
       return null;
     } finally {
-      setDiscussionLoading(false);
+      if (activeDiscussionIdRef.current === roomId) {
+        setDiscussionLoading(false);
+      }
     }
-  }, [pushToast]);
+  }, [applyDiscussionRoom, pushToast]);
 
   const refreshDiscussions = useCallback(async () => {
     try {
       const list = await apiClient.getDiscussions();
-      setDiscussions(list);
+      setDiscussions((prev) => mergeDiscussionSummaryList(prev, list));
       return list;
     } catch {
       return [];
@@ -342,16 +373,20 @@ export function useRelayStore() {
       setAgents(agentList);
       setRoles(roleList);
       setPipelines(pipelineList);
-      setDiscussions(discussionList);
+      setDiscussions((prev) => mergeDiscussionSummaryList(prev, discussionList));
       setPlanContent(planRes.content ?? '');
       const currentRoomId = activeDiscussionIdRef.current;
-      if (currentRoomId && discussionList.some((d) => d.id === currentRoomId)) {
+      const nextRoomId =
+        currentRoomId && discussionList.some((d) => d.id === currentRoomId)
+          ? currentRoomId
+          : discussionList[0]?.id ?? null;
+      if (nextRoomId !== currentRoomId) {
+        activeDiscussionIdRef.current = nextRoomId;
+        setActiveDiscussionIdState(nextRoomId);
+        if (!nextRoomId) setActiveDiscussion(null);
+      } else if (currentRoomId) {
         void loadDiscussion(currentRoomId);
       }
-      setActiveDiscussionId((prev) => {
-        if (prev && discussionList.some((d) => d.id === prev)) return prev;
-        return discussionList[0]?.id ?? null;
-      });
       if (runList) {
         setRuns((previous) => {
           const liveRuns = new Map(previous.map((run) => [run.id, run]));
@@ -526,10 +561,15 @@ export function useRelayStore() {
             if (!sameWorkspacePath(summary.workspacePath, workspacePathRef.current)) break;
             setDiscussions((prev) => upsertDiscussionSummary(prev, summary));
             setActiveDiscussion((prev) => {
-              if (!prev || prev.id !== summary.id) return prev;
-              return { ...prev, ...summary, messages: prev.messages };
+              if (activeDiscussionIdRef.current !== summary.id) return prev;
+              return mergeDiscussionSummaryIntoRoom(prev, summary);
             });
-            if (summary.status !== 'running') {
+            const currentRoom = activeDiscussionRef.current;
+            const isNotStale =
+              !currentRoom ||
+              currentRoom.id !== summary.id ||
+              getDiscussionRevision(summary) >= getDiscussionRevision(currentRoom);
+            if (isNotStale && summary.status !== 'running') {
               setDiscussionStream((prev) => (prev?.roomId === summary.id ? null : prev));
             }
             break;
@@ -538,15 +578,8 @@ export function useRelayStore() {
             const msg = envelope.payload as DiscussionMessage & { workspacePath?: string };
             if (!sameWorkspacePath(msg.workspacePath, workspacePathRef.current)) break;
             setActiveDiscussion((prev) => {
-              if (!prev || prev.id !== msg.roomId) return prev;
-              if (prev.messages.some((item) => item.id === msg.id)) return prev;
-              const nextMessages = [...prev.messages, msg].sort((a, b) => a.seq - b.seq);
-              return {
-                ...prev,
-                messages: nextMessages,
-                messageCount: nextMessages.length,
-                lastMessagePreview: msg.content.replace(/\s+/g, ' ').slice(0, 80),
-              };
+              if (activeDiscussionIdRef.current !== msg.roomId) return prev;
+              return mergeDiscussionMessageIntoRoom(prev, msg);
             });
             setDiscussionStream((prev) =>
               prev && prev.roomId === msg.roomId && (!msg.agentId || prev.agentId === msg.agentId)
@@ -637,9 +670,8 @@ export function useRelayStore() {
       setWorkspace(info);
       workspacePathRef.current = info.currentPath;
       setDirectMessages({});
+      setDiscussions([]);
       setActiveDiscussionId(null);
-      setActiveDiscussion(null);
-      setDiscussionStream(null);
       const [, , discussionList] = await Promise.all([
         refreshHub(),
         refreshGitDiff(),
@@ -838,71 +870,125 @@ export function useRelayStore() {
   const createDiscussion = useCallback(
     async (payload?: CreateDiscussionRequest) => {
       const room = await apiClient.createDiscussion(payload);
-      const { messages: _m, ...summary } = room;
-      setDiscussions((prev) => upsertDiscussionSummary(prev, summary));
-      setActiveDiscussion(room);
-      setActiveDiscussionId(room.id);
+      applyDiscussionRoom(room, { focus: true });
       return room;
     },
-    [],
+    [applyDiscussionRoom],
   );
 
   const updateDiscussion = useCallback(
     async (roomId: string, payload: UpdateDiscussionConfigRequest) => {
       const updated = await apiClient.updateDiscussion(roomId, payload);
-      const { messages: _m, ...summary } = updated;
-      setDiscussions((prev) => upsertDiscussionSummary(prev, summary));
-      setActiveDiscussion((prev) => (prev?.id === roomId ? updated : prev));
+      applyDiscussionRoom(updated);
       return updated;
     },
-    [],
+    [applyDiscussionRoom],
   );
 
   const deleteDiscussion = useCallback(
     async (roomId: string) => {
       await apiClient.deleteDiscussion(roomId);
-      setDiscussions((prev) => {
-        const remaining = prev.filter((d) => d.id !== roomId);
-        if (activeDiscussionIdRef.current === roomId) {
-          setActiveDiscussionId(remaining[0]?.id ?? null);
-        }
-        return remaining;
-      });
+      const remaining = discussionsRef.current.filter((d) => d.id !== roomId);
+      setDiscussions((prev) => prev.filter((d) => d.id !== roomId));
+      if (activeDiscussionIdRef.current === roomId) {
+        setActiveDiscussionId(remaining[0]?.id ?? null);
+      }
       pushToast({
         level: 'info',
         title: '已删除讨论话题',
         message: '该话题记录已移除',
       });
     },
-    [pushToast],
+    [pushToast, setActiveDiscussionId],
   );
 
   const sendDiscussionMessage = useCallback(
     async (roomId: string, payload: SendDiscussionMessageRequest) => {
       const res = await apiClient.sendDiscussionMessage(roomId, payload);
-      const { messages: _m, ...summary } = res.room;
-      setDiscussions((prev) => upsertDiscussionSummary(prev, summary));
-      setActiveDiscussion((prev) => {
-        if (!prev || prev.id !== roomId) return res.room;
-        const byId = new Map(prev.messages.map((m) => [m.id, m]));
-        for (const m of res.room.messages) byId.set(m.id, m);
-        const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
-        return { ...res.room, messages: merged };
-      });
+      applyDiscussionRoom(res.room);
       return res;
     },
-    [],
+    [applyDiscussionRoom],
   );
 
   const stopDiscussion = useCallback(
     async (roomId: string) => {
       const updated = await apiClient.stopDiscussion(roomId);
-      const { messages: _m, ...summary } = updated;
-      setDiscussions((prev) => upsertDiscussionSummary(prev, summary));
-      setActiveDiscussion((prev) => (prev?.id === roomId ? { ...prev, ...summary } : prev));
+      applyDiscussionRoom(updated);
       return updated;
     },
+    [applyDiscussionRoom],
+  );
+
+  const pinDiscussionMessage = useCallback(
+    async (roomId: string, messageId: string, pinned: boolean) => {
+      const updated = await apiClient.pinDiscussionMessage(roomId, { messageId, pinned });
+      applyDiscussionRoom(updated);
+      return updated;
+    },
+    [applyDiscussionRoom],
+  );
+
+  const createDiscussionTaskDraft = useCallback(
+    async (
+      roomId: string,
+      payload: {
+        mode: 'direct' | 'summarize' | 'plan';
+        messageIds?: string[];
+        synthesizerAgentId?: string;
+      },
+    ) => {
+      return apiClient.createTaskFromDiscussion(roomId, payload);
+    },
     [],
+  );
+
+  const discussRun = useCallback(
+    async (runId: string, payload?: { roomId?: string; question?: string }) => {
+      const room = await apiClient.discussRun(runId, payload);
+      applyDiscussionRoom(room, { focus: true });
+      setNavSection('discussion');
+      void loadDiscussion(room.id);
+      void refreshDiscussions();
+      pushToast({
+        level: 'info',
+        title: '已转交圆桌讨论',
+        message: `已切换至「${room.title}」`,
+      });
+      return room;
+    },
+    [applyDiscussionRoom, loadDiscussion, pushToast, refreshDiscussions],
+  );
+
+  const returnDiscussionToRun = useCallback(
+    async (
+      roomId: string,
+      payload: { linkId: string; feedback: string; nextAgentId?: AgentId },
+    ) => {
+      const updatedRun = await apiClient.returnDiscussionToRun(roomId, payload);
+      setRuns((prev) => upsertRun(prev, updatedRun));
+      setActiveRunId(updatedRun.id);
+      setNavSection('mission');
+      void loadDiscussion(roomId);
+      void refreshDiscussions();
+      pushToast({
+        level: 'success',
+        title: '已带回原任务重跑',
+        message: `${updatedRun.pipelineName} 已收到反馈并继续执行`,
+        runId: updatedRun.id,
+      });
+      return updatedRun;
+    },
+    [loadDiscussion, pushToast, refreshDiscussions, setActiveRunId],
+  );
+
+  const askDiscussionExecutor = useCallback(
+    async (roomId: string, payload: { linkId: string; stepId: string; question: string }) => {
+      const updated = await apiClient.askDiscussionExecutor(roomId, payload);
+      applyDiscussionRoom(updated);
+      return updated;
+    },
+    [applyDiscussionRoom],
   );
 
   const distillDiscussion = useCallback(
@@ -992,6 +1078,11 @@ export function useRelayStore() {
     sendDiscussionMessage,
     stopDiscussion,
     distillDiscussion,
+    pinDiscussionMessage,
+    createDiscussionTaskDraft,
+    discussRun,
+    returnDiscussionToRun,
+    askDiscussionExecutor,
     directMessages,
     activeDirectChannelId,
     setActiveDirectChannelId,

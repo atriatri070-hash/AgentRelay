@@ -97,6 +97,10 @@ export class SimulatorAdapter {
     const rolePrefix = this.formatRolePrefix(ctx);
 
     if (ctx.discussionMode) {
+      if (ctx.discussionMode === 'distill' && ctx.prompt.includes('---AGENTRELAY_PIPELINE---')) {
+        const steps = [{name:'实施与验证', kind:'handoff', agentId:agent.id, instruction:'执行用户确认的任务并提供验收证据'}];
+        return { output: [userPrompt, '---AGENTRELAY_PIPELINE---', JSON.stringify({ steps })].join('\n'), exitCode:0 };
+      }
       const output = ctx.discussionMode === 'distill'
         ? '# 圆桌沉淀草稿（演练）\n\n请根据讨论确认目标、待决定事项与验收标准。'
         : `${rolePrefix}建议先明确预期结果和验收标准，再逐项验证「${userPrompt.slice(0, 60)}」。`;

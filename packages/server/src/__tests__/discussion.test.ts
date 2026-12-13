@@ -601,3 +601,107 @@ test('沉淀只返回草稿，显式保存支持 plan、rules 与安全的自定
   assert.deepEqual(fs.readdirSync(outside), []);
   assert.equal(fs.readFileSync(path.join(workspace, '.agent-hub/public/feed.jsonl'), 'utf8'), '');
 });
+
+test('独立征询冻结历史、隐藏中间回复、收齐后恢复普通队列与置顶', async (t) => {
+  const { app, workspace, manager } = setup(t);
+  const api = await connect(app);
+  const room = manager.createRoom(workspace, { participants: [{agentId:'codex'}, {agentId:'claude'}], maxTurns: 1 });
+  const calls = scripted(app, (ctx, i) => {
+    if (i === 1) assert.equal(manager.getRoom(workspace, room.id).messages.length, 1);
+    return '独立内容' + i + ' [CONSENSUS]';
+  });
+  const route = '/discussions/' + room.id;
+  const sent = await api.request(route + '/messages', 'POST', {content:'求解', independent:true});
+  const done = await settled(manager, workspace, room.id);
+  assert.equal(done.messages.length, 3);
+  assert.ok(done.revision! > sent.room.revision);
+  assert.ok(!calls[1].prompt.includes('独立内容0'));
+  assert.ok(calls.every(c => !c.resumeSessionId && c.agent.permissionLevel === 'readonly'));
+  const pinned = await api.request(route + '/pin','POST',{messageId:done.messages[1].id,pinned:true});
+  assert.equal(pinned.messages[1].pinned,true);
+  for (let n=0;n<10;n++) {
+    manager.sendMessage(workspace, room.id, {content:'普通'+n});
+    await settled(manager,workspace,room.id);
+  }
+  manager.sendMessage(workspace,room.id,{content:'新问题',independent:true,mentionAgentIds:['claude']});
+  const last = await settled(manager,workspace,room.id);
+  assert.equal(last.currentTurns,1);
+  assert.equal(calls.at(-1)?.agent.id,'claude');
+  assert.equal(calls.at(-1)?.prompt.match(/独立内容0/g)?.length,1);
+  assert.ok(!calls.at(-1)?.prompt.includes('独立内容1 ['));
+});
+
+test('直接引用不调用模型，规划仅接受白名单字段，错误计划保留正文', async t => {
+  const {app, workspace, manager} = setup(t);
+  const api = await connect(app);
+  app.store.updateAgent('codex',{capabilityNote:'仅规划时可见'});
+  const room = manager.createRoom(workspace,{participants:[{agentId:'codex'}]});
+  const route = '/discussions/' + room.id + '/task';
+  const calls = scripted(app,(_,i)=>i===0?'实现要求':i===1?
+    '任务正文\n---AGENTRELAY_PIPELINE---\n{"steps":[{"name":"写","kind":"handoff","agentId":"codex","instruction":"实现","gateCommand":"not-allowed"},{"name":"查","kind":"review","agentId":"claude","instruction":"验收","rejectTo":1}]}':
+    '保留正文\n---AGENTRELAY_PIPELINE---\n{"steps":[{}]}');
+  manager.sendMessage(workspace,room.id,{content:'需求'});
+  const done = await settled(manager,workspace,room.id);
+  const draft = await api.request(route,'POST',{mode:'direct',messageIds:[done.messages[1].id]});
+  assert.equal(draft.prompt,'实现要求');
+  assert.equal(calls.length,1);
+  assert.ok(!calls[0].prompt.includes('仅规划时可见'));
+  const plan = await api.request(route,'POST',{mode:'plan'});
+  assert.ok(calls[1].prompt.includes('仅规划时可见'));
+  assert.equal(plan.steps[0].gateCommand,undefined);
+  assert.equal(plan.steps[1].rejectTargetStepId,plan.steps[0].id);
+  const broken = await api.request(route,'POST',{mode:'plan'});
+  assert.ok(broken.warning);
+  assert.equal(broken.prompt,'保留正文');
+  assert.equal(broken.steps,undefined);
+  await api.request(route,'POST',{mode:'direct',messageIds:['unknown']},400);
+});
+
+test('转交与恢复保留原任务，@ 只读续接独占，过期回传拒绝', async t => {
+  const { app, manager, workspace } = setup(t);
+  const api = await connect(app);
+  const calls = scripted(app, (ctx,i) => i === 0 ? '任务快照' : i === 1 ? '[NEED_HUMAN: 方向？]' : '[DONE]');
+  const room = manager.createRoom(workspace,{participants:[{agentId:'codex'}]});
+  manager.sendMessage(workspace,room.id,{content:'任务'});
+  await settled(manager,workspace,room.id);
+  const route = '/discussions/'+room.id;
+  const draft = await api.request(route+'/task','POST',{mode:'direct'});
+  const run = await api.request('/runs','POST',{mode:'pipeline',prompt:draft.prompt,discussionSource:draft.source,
+    customSteps:[{id:'code',name:'开发',kind:'handoff',agentId:'codex',instruction:'执行',maxRounds:4}]},201);
+  const paused = await app.orchestrator.waitForRunCompletion(run.id);
+  assert.equal(paused?.status,'waiting_human');
+  assert.equal(paused?.discussionSource?.roomId,room.id);
+  const linked = await api.request('/runs/'+run.id+'/discuss','POST',{roomId:room.id,question:'如何选择'});
+  const {id:linkId,stepId} = linked.links[0];
+  assert.equal(linked.links[0].executors.length,1);
+  const ask = {linkId,stepId,question:'之前检查过吗？'};
+  const original = app.registry.execute.bind(app.registry);
+  let release!:()=>void;
+  const wait = new Promise<void>(r=>{release=r});
+  app.registry.execute = async (ctx,sim) => {
+    assert.equal(ctx.resumeSessionId,'session-1');
+    assert.equal(ctx.agent.permissionLevel,'readonly');
+    assert.ok(!ctx.prompt.includes('任务快照'));
+    await wait;
+    return original(ctx,sim);
+  };
+  const pending=api.request(route+'/ask','POST',ask);
+  await waitFor(()=>app.orchestrator.isBusy(run.id)||undefined);
+  try {
+    await api.request('/runs/'+run.id+'/resume','POST',{action:'inject',feedback:'抢占'},400);
+  } finally {release();}
+  const answered=await pending;
+  assert.equal(answered.participants[0].cliSessionId,'session-0');
+  assert.equal(app.store.getRun(run.id)?.turns?.length,1);
+  assert.equal(app.store.getRun(run.id)?.consultations?.length,1);
+  assert.equal(app.store.getRun(run.id)?.status,'waiting_human');
+  app.registry.execute=original;
+  const data={linkId,feedback:'保留测试边界'};
+  const resumed=await api.request(route+'/return','POST',data);
+  assert.equal(resumed.id,run.id);
+  await api.request(route+'/return','POST',data,409);
+  const finished=await app.orchestrator.waitForRunCompletion(run.id);
+  assert.equal(finished?.status,'completed');
+  assert.equal(finished?.turns?.length,2);
+  assert.ok(calls.at(-1)?.prompt.includes('保留测试边界'));
+});

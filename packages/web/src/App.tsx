@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Loader2, Power, RefreshCw } from 'lucide-react';
+import type { DiscussionTaskDraft } from '@agent-relay/shared';
 import { apiClient } from './api/client';
 import { useRelayStore } from './hooks/useRelayStore';
 import { useTheme } from './hooks/useTheme';
 import { Sidebar } from './components/Sidebar';
 import { PipelineHeader } from './components/PipelineHeader';
-import { MissionControl } from './components/MissionControl';
+import { MissionControl, type MissionSeed } from './components/MissionControl';
 import { DiscussionWorkspace } from './components/discussion/DiscussionWorkspace';
 import { DirectChannel } from './components/DirectChannel';
 import { RightInspector } from './components/RightInspector';
@@ -25,7 +26,7 @@ export const App: React.FC = () => {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [launcherExpanded, setLauncherExpanded] = useState(true);
   const [newTaskSignal, setNewTaskSignal] = useState(0);
-  const [missionPrefill, setMissionPrefill] = useState<{ id: number; text: string } | null>(null);
+  const [missionSeed, setMissionSeed] = useState<MissionSeed | null>(null);
   const [shutdownSubmitting, setShutdownSubmitting] = useState(false);
   const [shutdownState, setShutdownState] = useState<ShutdownState>('idle');
 
@@ -209,9 +210,27 @@ export const App: React.FC = () => {
       : `请严格按照已落盘的技术方案 ${docPath} 与 .agent-hub/public/rules.md 开始实施开发与验收。`;
     store.setActiveRunId(null);
     setLauncherExpanded(true);
-    setMissionPrefill({ id: Date.now(), text: promptText });
+    setMissionSeed({ id: Date.now(), kind: 'plan', text: promptText });
     setNewTaskSignal((n) => n + 1);
     store.setNavSection('mission');
+  };
+
+  const handleApplyTaskDraft = (draft: DiscussionTaskDraft) => {
+    store.setActiveRunId(null);
+    setLauncherExpanded(true);
+    setMissionSeed({ id: Date.now(), kind: 'discussion', draft });
+    setNewTaskSignal((n) => n + 1);
+    store.setNavSection('mission');
+  };
+
+  const handleJumpToRun = (runId: string) => {
+    store.setActiveRunId(runId);
+    store.setNavSection('mission');
+  };
+
+  const handleJumpToDiscussion = (roomId: string) => {
+    store.setActiveDiscussionId(roomId);
+    store.setNavSection('discussion');
   };
 
   const activeDirectMessages = store.activeDirectChannelId
@@ -258,6 +277,7 @@ export const App: React.FC = () => {
             onNewTaskClick={() => {
               store.setActiveRunId(null);
               setLauncherExpanded(true);
+              setMissionSeed({ id: Date.now(), kind: 'blank' });
               setNewTaskSignal((n) => n + 1);
             }}
             onPauseRun={store.pauseRun}
@@ -271,6 +291,7 @@ export const App: React.FC = () => {
             <DiscussionWorkspace
               agents={store.agents}
               roles={store.roles}
+              runs={store.runs}
               doctorReport={store.doctorReport}
               hub={store.hub}
               planContent={store.planContent}
@@ -286,6 +307,12 @@ export const App: React.FC = () => {
               onDeleteDiscussion={store.deleteDiscussion}
               onSendMessage={store.sendDiscussionMessage}
               onStopDiscussion={store.stopDiscussion}
+              onPinMessage={store.pinDiscussionMessage}
+              onCreateTaskDraft={store.createDiscussionTaskDraft}
+              onApplyTaskDraft={handleApplyTaskDraft}
+              onReturnToRun={store.returnDiscussionToRun}
+              onAskExecutor={store.askDiscussionExecutor}
+              onJumpToRun={handleJumpToRun}
               onDistillDiscussion={store.distillDiscussion}
               onRefreshHub={store.refreshHub}
               onRefreshPlan={store.refreshHubPlan}
@@ -294,7 +321,10 @@ export const App: React.FC = () => {
               onClearPublicMessages={store.clearPublicMessages}
               onDeletePublicMessage={store.deletePublicMessage}
               onStartMissionWithPlan={handleStartMissionWithPlan}
-              onGoToMission={() => store.setNavSection('mission')}
+              onGoToMission={() => {
+                setMissionSeed({ id: Date.now(), kind: 'blank' });
+                store.setNavSection('mission');
+              }}
             />
           )}
 
@@ -303,15 +333,19 @@ export const App: React.FC = () => {
               agents={store.agents}
               roles={store.roles}
               pipelines={store.pipelines}
+              discussions={store.discussions}
               activeRun={store.activeRun}
               workspacePath={store.workspace?.currentPath}
               launcherExpanded={launcherExpanded}
               focusPromptSignal={newTaskSignal}
-              prefillPrompt={missionPrefill}
+              missionSeed={missionSeed}
+              onConsumeMissionSeed={() => setMissionSeed(null)}
               onToggleLauncher={setLauncherExpanded}
               onCloseRun={() => store.setActiveRunId(null)}
               onLaunchRun={store.launchRun}
               onResumeRun={store.resumeRun}
+              onDiscussRun={store.discussRun}
+              onJumpToDiscussion={handleJumpToDiscussion}
               onSavePipeline={store.savePipeline}
               onDeletePipeline={store.deletePipeline}
             />

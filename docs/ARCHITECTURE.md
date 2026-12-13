@@ -62,6 +62,7 @@ AgentRelay/
 ├── AgentRelay.vbs                     # Windows 无黑框静默启动器（单实例复用 + 智能随窗退出）
 ├── docs/
 │   ├── ARCHITECTURE.md                # 本文档：系统总架构与接口契约
+│   ├── HANDOFF-automatic-gate-rework.md # 门禁失败自动返工前后端契约交接说明
 │   └── RFC-002-standby-claim-ack-and-model-routing.md  # 桌面待命领单与模型路由专项设计
 ├── data/                              # 本地控制塔持久化数据目录（默认不提交）
 │   ├── agents.json                    # Agent 成员配置（内置 4 家 + 自定义拓展）
@@ -89,11 +90,13 @@ AgentRelay/
     │       │   ├── protocol.ts        # 协议标签解析 ([DONE]/[INTENT]/[DID] 等) 与安全空话检测
     │       │   ├── guardrails.ts      # 冷却间隔、超时与熔断护栏
     │       │   ├── standbyBroker.ts   # 桌面待命会话登记、模型匹配、任务派发与租约管理
-    │       │   └── discussionManager.ts # 独立圆桌对话状态机（1v1/多人自动接力、熔断急停、只读约束与文档沉淀）
+    │       │   ├── sessionUsage.ts    # Codex 会话累计用量基线维护与续接差值记账 (codex:session-delta)
+    │       │   ├── taskDraft.ts       # 圆桌转任务规划协议提示与步骤白名单校验（最多 12 步）
+    │       │   └── discussionManager.ts # 独立圆桌状态机（两档权限、独立征询、置顶、转任务、流水线双向转交与沉淀）
     │       ├── adapters/
-    │       │   ├── registry.ts        # 适配器注册中心
-    │       │   ├── base.ts            # CLI 进程管理、参数构建、会话续接参数注入、零 CoT 行解析
-    │       │   ├── antigravity.ts     # Antigravity CLI (`agy`) stream-json 与会话续接驱动
+    │       │   ├── registry.ts        # 适配器注册中心（按圆桌权限校验驱动能力）
+    │       │   ├── base.ts            # CLI 进程管理、参数构建、Windows Codex MXC 偏好、会话续接与零 CoT 行解析
+    │       │   ├── antigravity.ts     # Antigravity CLI (`agy`) stream-json、会话续接与 Windows 系统代理自动透传
     │       │   ├── antigravityDesktop.ts # Windows Antigravity 桌面端自动拉起与待命预填
     │       │   ├── claude.ts          # Claude Code CLI (`claude -p --output-format stream-json`)
     │       │   ├── codex.ts           # Codex CLI (`codex exec --json`)
@@ -109,42 +112,49 @@ AgentRelay/
     │       ├── doctor/doctor.ts       # 环境自检、模型探测 (含 agy models / ~/.codex 缓存) 与真实执行验证
     │       └── __tests__/
     │           ├── engine.test.ts     # 全链路集成与回归测试（80+ 用例）
-    │           └── discussion.test.ts # 圆桌对话只读/熔断/中止/沉淀专项测试（9 用例）
+    │           ├── gateRetry.test.ts  # 门禁失败自动返工、轮次预算与防跳过专项测试
+    │           ├── sessionUsage.test.ts # Codex 会话累计差值记账与水位基线测试
+    │           └── discussion.test.ts # 圆桌权限/会话/置顶/独立征询/转任务与流水线回流测试
     ├── mcp/                           # @agent-relay/mcp：桌面端 stdio MCP Server 与长轮询脚本
     │   └── src/
     │       ├── index.ts               # JSON-RPC stdio MCP 服务器，暴露 10 个 relay_* 工具
     │       ├── wait-handoff.ts        # 桌面待命长轮询脚本（领单后输出凭据并退出）
     │       └── __tests__/mcp.test.ts  # MCP 协议与端到端 stdio 传输测试
     └── web/                           # @agent-relay/web：React 19 + Vite + Tailwind v4 控制塔前端
+        ├── tests/
+        │   └── discussionMerge.test.mjs # 圆桌房间快照按 revision 合并单元测试
         └── src/
-            ├── App.tsx                # 三栏主框架（左侧栏 + @container 主区 + 可调宽右侧检查器）
+            ├── App.tsx                # 三栏主框架（可折叠左侧栏 + @container 主区 + 可折叠调宽右侧检查器）
             ├── theme/tokens.css       # Claude 暖色双主题（暖炭暗色 / 暖米白浅色）语义变量
             ├── hooks/
             │   ├── useRelayStore.ts   # 全局状态、REST 调用、WS 实时订阅与断线重连
             │   └── useTheme.ts        # 明暗主题持久化与系统偏好联动
             ├── api/client.ts          # 强类型 REST 客户端与会话 Cookie 建立
-            ├── utils/agentStyle.ts    # Agent 视觉色标、状态徽章与时间格式化
+            ├── utils/
+            │   ├── agentStyle.ts      # Agent 视觉色标、状态徽章与时间格式化
+            │   └── discussionMerge.ts # HTTP/WS 圆桌快照版本合并（防乱序覆盖）
             └── components/
-                ├── Sidebar.tsx        # 导航栏（首屏圆桌对话 + 指挥台）、工作区切换、待命状态、明暗切换与一键退出服务
-                ├── discussion/        # 首屏「圆桌对话」工作台（0→1 讨论、沉淀与合并公共广场）
-                │   ├── DiscussionWorkspace.tsx  # 话题列表、居中聊天流、共识/待拍板/停机状态与一键去开工
-                │   ├── DiscussionComposer.tsx   # 品牌图标多选成员、帽子分工开关、Codex 思考强度、熔断上限与急停
+                ├── Sidebar.tsx        # 可折叠窄图标轨导航栏（圆桌对话 + 指挥台）、工作区切换、待命状态、明暗切换与退出服务
+                ├── discussion/        # 首屏「圆桌对话」工作台（0→1 讨论、沉淀与流水线双向协同）
+                │   ├── DiscussionWorkspace.tsx  # 话题列表、居中聊天流、置顶/转任务、流水线关联横幅与一键去开工
+                │   ├── DiscussionComposer.tsx   # 多选成员、帽子分工、Codex 思考强度、两档权限切换、独立征询与急停
+                │   ├── DiscussionModals.tsx     # 置顶写入确认、转任务草稿、询问原执行者与带回原任务重跑弹窗
                 │   └── WorkspaceDocsDrawer.tsx  # plan.md / rules.md 沉淀编辑、自定义 .md 写入与流水线战报抽屉
                 ├── PipelineHeader.tsx # 顶部任务切换、步骤进度条、暂停/继续/急停控制
-                ├── MissionControl.tsx # 指挥台主容器（发起台、预检卡、审批卡、双标签步骤概览/原始日志）
+                ├── MissionControl.tsx # 指挥台主容器（发起台、预检卡、审批/门禁阻塞卡、转交圆桌与双标签视图）
                 ├── mission/           # MissionControl 子模块
                 │   ├── missionUtils.ts        # 步骤克隆/归一化/比对、耗时与用量格式化、标签映射
                 │   ├── MissionWidgets.tsx     # ModelInput、ToggleSwitch、StepRoleBadge
-                │   ├── PreflightPanel.tsx     # 异常优先极简发车预检面板（折叠就绪项、高亮阻塞与实质提示）
-                │   ├── PipelineStepEditor.tsx # 可视化步骤编辑器（增删改排序、Codex 思考强度、模板保存）
+                │   ├── PreflightPanel.tsx     # 异常优先极简预检面板（常显实测门禁计划、折叠就绪项与高亮阻塞）
+                │   ├── PipelineStepEditor.tsx # 可视化步骤编辑器（增删改排序、门禁自动返工开关、Codex 思考强度）
                 │   ├── StepBriefCard.tsx      # 步骤行动简报、验收证据链、模型/思考强度与会话水位条
                 │   └── EventRow.tsx           # 实时日志条目与协议标签高亮渲染
                 ├── DirectChannel.tsx  # 点对点私聊与外交官对线记录视图
                 ├── McpBridgePanel.tsx # MCP 配置生成、待命唤醒词与角色切换器
                 ├── DoctorPanel.tsx    # 环境自检、连通测试与真实执行验证面板
-                ├── AgentManager.tsx   # Agent 成员配置（CLI 权限分级、Codex 思考强度、模型探测）与角色帽子库 CRUD
+                ├── AgentManager.tsx   # Agent 成员配置（CLI 权限分级、能力备注、Codex 思考强度、模型探测）与角色帽子库
                 ├── AntigravityStandbyControls.tsx # Antigravity 桌面端一键拉起待命控件
-                ├── RightInspector.tsx # 可拖拽调宽 / 一键宽屏 / 自动换行的 .agent-hub & Git Diff 检查器
+                ├── RightInspector.tsx # 可折叠窄图标轨 / 拖拽调宽 / 一键宽屏的 .agent-hub & Git Diff 检查器
                 ├── WorkspaceModal.tsx # 工作区切换弹窗
                 ├── ToastContainer.tsx # 全局通知气泡
                 └── ui/
@@ -201,15 +211,22 @@ AgentRelay/
 
 ---
 
+### 圆桌与任务的状态边界
+
+- **两档圆桌权限与会话隔离**：`discussionManager.ts` 为每个话题维护 `permissionLevel: 'full' | 'readonly'`（新建与历史旧房间默认 `'full'`）以及递增 `revision`；`'full'` 模式默认放开 CLI 工具与联网权限（同时解锁 `deepseek-cli` / `custom-cli`），并在系统提示词最顶端注入最高优先级不改源码纪律；切到 `'readonly'` 时走原生只读沙箱并自动重置各成员会话。前端 `discussionMerge.ts` 按 `revision` 合并 HTTP 与 WebSocket 快照，避免过时响应覆盖完成状态；独立征询隔离成员会话，暂存本轮回答，不向其他成员流式公开。
+- **圆桌转执行任务**：`POST /api/discussions/:id/task` 生成可编辑草稿。直接引用在本地完成，整理与规划使用新的只读会话；只有规划时才传入成员能力备注（`capabilityNote`）与步骤协议。`taskDraft.ts` 校验步骤（最多 12 步），启动后在 `RunRecord.discussionSource` 保留来源房间、版本和消息标识。
+- **流水线与圆桌双向转交**：暂停或等待人工介入时可通过 `POST /api/runs/:runId/discuss` 转交圆桌并记录暂停位置。询问原执行者（`POST /api/discussions/:id/ask`）与恢复操作互斥，只续接已核实会话并独立记账；带回结论（`POST /api/discussions/:id/return`）时重新校验关联，以 `inject` 重跑当前步骤，不跳过验收。
+- **Codex 会话差值记账**：`sessionUsage.ts` 保存 Codex 会话累计值，续接使用差值（`codex:session-delta`）。缺少上次基线时，该次用量未知，后续从新基线计算。水位参考最近一轮输入及提示词估算，单轮可能含多次请求，无法精确表示模型剩余上下文。历史任务不回填。
+
 ## 5. Agent 驱动层与通信协议
 
 ### 5.1 内置与可拓展驱动（`AdapterDriverType`）
 
 | 驱动 ID | 适用对象 | 调用方式 / 特点 | 会话续接 |
 | :--- | :--- | :--- | :---: |
-| `antigravity-cli` | Antigravity CLI (`agy`) | `agy -p "{{prompt}}" --output-format stream-json`，支持权限分级（`--dangerously-skip-permissions` / `--mode accept-edits` / `--mode plan --sandbox`），不传 `--agent` 避免配额倍率坑 | `--conversation <id>` |
+| `antigravity-cli` | Antigravity CLI (`agy`) | `agy -p "{{prompt}}" --output-format stream-json`，支持权限分级（`--dangerously-skip-permissions` / `--mode accept-edits` / `--mode plan --sandbox`），Windows 自动透传系统 HTTP 代理至 `HTTPS_PROXY`，不传 `--agent` 避免配额倍率坑 | `--conversation <id>` |
 | `claude-cli` | Claude Code | `claude -p "{{prompt}}" --output-format stream-json`，支持权限分级（`--dangerously-skip-permissions` / `--permission-mode acceptEdits` / `--permission-mode plan`） | `--resume <id>` |
-| `codex-cli` | OpenAI Codex CLI | `codex exec --json "{{prompt}}"`，支持权限分级（bypass / `-s workspace-write` / `-s read-only`）与原生思考强度 `-c model_reasoning_effort=<low\|medium\|high\|xhigh>` | `exec resume <id>` |
+| `codex-cli` | OpenAI Codex CLI | `codex exec --json "{{prompt}}"`，支持权限分级（bypass / `-s workspace-write` / `-s read-only`）、Windows 默认 `prefer_mxc=true`、原生思考强度 `-c model_reasoning_effort=<low\|medium\|high\|xhigh>` 与会话差值记账 | `exec resume <id>` |
 | `deepseek-cli` | deepseekharness (`dsh`) | 支持 `--profile headless --json -` 通过 stdin 接收完整指令，提取终态回复 | — |
 | `custom-cli` | 任意本地 CLI 工具 | 自定义命令与 `{{prompt}}` / `{{workspace}}` / `{{model}}` 参数模板 | — |
 | `openai-compat` | 任意 OpenAI 兼容 API | 读取环境变量中的 API Key（不明文落盘），支持流式与输入上限保护 | — |
@@ -237,13 +254,14 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
 ## 6. 发车预检、可追溯验收证据与遥测
 
 1. **发车预检（`preflight.ts` / `POST /api/runs/preflight`）**：
-   - 发起任务前检查每一步的 Agent 启用状态、CLI/桌面待命就绪情况、模型匹配性（含 `strictModel` 约束与 `allowAgentSubstitution` 授权），生成 `configFingerprint`；
-   - 若存在阻塞项，用户可在预检卡中选择指定模型、临时替换允许替换的 Agent 或跳过可选步；发车时校验指纹防陈旧配置（过期返回 HTTP `409`）。
-2. **可追溯验收证据（`acceptance.ts`）**：
+   - 发起任务前检查每一步的 Agent 启用状态、CLI/桌面待命就绪情况、模型匹配性（含 `strictModel` 约束与 `allowAgentSubstitution` 授权）以及实测门禁与返工计划（`StepGatePlan` / `gateConfigurationErrors`），生成 `configFingerprint`；
+   - 只要存在非跳过门禁步，预检面板始终展示完整门禁命令、必测/可选级别与自动返工上限；预检未完成或失败时禁止发车，发车时校验指纹防陈旧配置（过期返回 HTTP `409`）。
+2. **可追溯验收证据与门禁自动返工（`acceptance.ts` + `orchestrator.ts`）**：
    - 将所有验收项区分来源记录为 `AcceptanceEvidence`：`gate_command`（真实门禁命令退出码与输出）、`review_agent`（代码审查结论）、`human_approval`（人工放行）、`output_protocol`（协议校验）、`model_self_report`（模型自述）。
-   - 若步骤定义了自定义 `acceptance.criteria`，即使门禁返回 0 或审查输出通用 `[LGTM]`，在未核验项未闭环前仍会暂停交由人类确认。
-3. **运行遥测（`computeRunTelemetrySummary`）**：
-   - 汇总每轮真实/演练回合数、底层重连次数（stdout/stderr 同次去重）、原始日志条数、累计执行耗时及任务级 Token 用量覆盖度。
+   - 审查步可按需开启「门禁失败时打回实现步」（`retryOnGateFailure`），与 `CHANGES_REQUESTED` 共用 `maxRounds` 预算，失败时携带裁剪后的真实门禁证据自动打回 `rejectTargetStepId` 返工复验；超时或无法启动时直接暂停，不盲目返工。
+   - 必测门禁未通过导致暂停时记录 `StepExecution.approvalBlockedReason`，前端隐藏「批准继续」并展示门禁日志入口，防止纯批准跳过失败门禁；自定义 `acceptance.criteria` 未闭环前同样暂停交由人类确认。
+3. **运行遥测（`computeRunTelemetrySummary` + `sessionUsage.ts`）**：
+   - 汇总每轮真实/演练回合数、底层重连次数（stdout/stderr 同次去重）、原始日志条数、累计执行耗时及任务级 Token 用量覆盖度；Codex 续接回合自动按累计基线求差值（`codex:session-delta`），询问原执行者单独计入 `RunRecord.consultations`。
 
 ---
 
@@ -277,11 +295,15 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
 | **环境自检** | `GET /api/doctor` | 全面检测 Node、Git 及各 Agent CLI / 桌面端就绪状态 |
 | | `POST /api/doctor/test/:id` | 单 Agent 连通性测试 |
 | | `POST /api/doctor/verify-execution/:id` | 单 Agent 真实端到端执行验证 |
-| **圆桌对话** | `GET / POST /api/discussions` | 获取当前工作区圆桌话题列表 / 新建话题 |
-| | `GET / PATCH / DELETE /api/discussions/:id` | 读取话题详情 / 更新参与者、帽子开关、Codex 思考强度与熔断上限 / 删除话题 |
-| | `POST /api/discussions/:id/messages` | 发送人类消息并异步启动 1v1 或多人自动只读讨论 |
+| **圆桌对话** | `GET / POST /api/discussions` | 获取当前工作区圆桌话题列表 / 新建话题（默认 `permissionLevel: 'full'`） |
+| | `GET / PATCH / DELETE /api/discussions/:id` | 读取话题详情 / 更新参与者、权限档位、帽子开关、Codex 思考强度与熔断上限 / 删除话题 |
+| | `POST /api/discussions/:id/messages` | 发送人类消息并启动 1v1、多人接力或独立征询（`independent: true`）讨论 |
+| | `POST /api/discussions/:id/pin` | 置顶/取消置顶圆桌消息并支持确认后写入公共方案或规则 |
+| | `POST /api/discussions/:id/task` | 基于选中消息生成可编辑执行任务草稿（直接引用 / 整理 / 规划步骤） |
+| | `POST /api/discussions/:id/ask` | 在关联任务暂停期间，向原执行者发起只读会话续接询问（独立记账） |
+| | `POST /api/discussions/:id/return` | 校验关联与暂停状态后，以 `inject` 将圆桌结论带回原任务重跑当前步骤 |
 | | `POST /api/discussions/:id/stop` | 立即中止当前发言 CLI 子进程并清空后续排队 |
-| | `POST /api/discussions/:id/distill` | 只读汇总生成 `plan.md` / `rules.md` / 自定义 `.md` 草稿（不自动覆盖磁盘） |
+| | `POST /api/discussions/:id/distill` | 汇总生成 `plan.md` / `rules.md` / 自定义 `.md` 草稿（不自动覆盖磁盘） |
 | **Hub 公共区** | `GET /api/hub/overview` | 获取 `.agent-hub/` 文件树、`INDEX.md`、`rules.md`、广场消息、私聊频道与游标 |
 | | `GET /api/hub/file?path=<relPath>` | 安全只读读取 `.agent-hub/` 下指定文件 |
 | | `GET / PUT /api/hub/plan` | 读取与显式保存 `.agent-hub/public/plan.md` |
@@ -301,6 +323,7 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
 | | `GET /api/runs/:runId/events?limit=&before=` | 按字节游标分页读取历史原始事件流 |
 | | `POST /api/runs/preflight` | 发车前就绪预检（返回阻塞项、可执行解决方案与配置指纹） |
 | | `POST /api/runs` | 发起新任务（支持 `customSteps`、单步覆盖、`contextMode`、`resumeFallbackPolicy` 等） |
+| | `POST /api/runs/:runId/discuss` | 将暂停或等待人工介入的任务转交圆桌讨论并建立双向关联 |
 | | `POST /api/runs/:runId/resume` | 人工介入恢复（`approve` / `reject` / `inject` + 反馈或目标 Agent） |
 | | `POST /api/runs/:runId/pause` | 暂停运行 |
 | | `POST /api/runs/:runId/cancel` | 紧急停止运行并清理活跃子进程/门禁 |
@@ -336,9 +359,9 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
 2. **零原生割裂控件**：
    - 全站已彻底替换浏览器原生 `<select>` 与 `<datalist>`，统一使用 [Select.tsx](../packages/web/src/components/ui/Select.tsx)（Portal 浮层防裁切、触底自动翻转、键盘导航）、[Combobox.tsx](../packages/web/src/components/ui/Combobox.tsx)（可搜索模型选择器）与 [RoleIcon.tsx](../packages/web/src/components/ui/RoleIcon.tsx)（极简细线单色图标，兼容旧 Emoji）。
 3. **容器响应式与灵活排布**：
-   - [App.tsx](../packages/web/src/App.tsx) 为 `<main>` 启用 Tailwind v4 `@container`，全主区多列布局随剩余宽度动态折行，避免被右侧检查器挤压溢出。
+   - [App.tsx](../packages/web/src/App.tsx) 为 `<main>` 启用 Tailwind v4 `@container`，全主区多列布局随剩余宽度动态折行，避免被右侧检查器挤压溢出；左侧 [Sidebar.tsx](../packages/web/src/components/Sidebar.tsx) 与右侧 [RightInspector.tsx](../packages/web/src/components/RightInspector.tsx) 均支持独立折叠为窄图标轨（48px / 40px）。
    - [RightInspector.tsx](../packages/web/src/components/RightInspector.tsx) 支持左边缘拖拽调宽（鼠标/触控，双击恢复默认，自动记忆）、顶栏一键宽屏、Diff 自动换行开关及点击文件快速滚动定位。
-   - [MissionControl.tsx](../packages/web/src/components/MissionControl.tsx) 与 [PublicSquare.tsx](../packages/web/src/components/PublicSquare.tsx) 采用页面级统一总滚动条，避免展开面板顶出视口。
+   - [MissionControl.tsx](../packages/web/src/components/MissionControl.tsx) 与 [WorkspaceDocsDrawer.tsx](../packages/web/src/components/discussion/WorkspaceDocsDrawer.tsx) 采用统一滚动区，避免展开面板顶出视口。
 
 ---
 
@@ -360,4 +383,4 @@ Agent 在回复中可附带以下标记，由引擎确定性解析（代码围�
    - 免代码：在网页端「成员与角色 → + 新增自定义 Agent」使用 `custom-cli` 或 `openai-compat`。
    - 代码插件：在 `packages/server/src/adapters/` 实现 `AgentAdapter` 并在 `registry.ts` 注册。
 4. **提交前必跑门禁**：
-   - 任何代码改动完成后必须运行 `npm run build && npm test`，确认 4 个 workspace 编译零错误、全套服务端与 MCP 测试 100% 通过。
+   - 任何代码改动完成后必须运行 `npm run build && npm test`，确认 4 个 workspace 编译零错误、全套服务端、MCP 与前端测试 100% 通过。

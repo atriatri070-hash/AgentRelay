@@ -8,14 +8,19 @@ import {
   ChevronRight,
   ClipboardList,
   Compass,
+  ExternalLink,
   GitBranch,
   Layers,
+  Loader2,
+  MessagesSquare,
+  Pause,
   Play,
   RotateCcw,
   Send,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -25,6 +30,10 @@ import type {
   CodexReasoningEffort,
   ContextMode,
   CreateRunRequest,
+  DiscussionRoom,
+  DiscussionRoomSummary,
+  DiscussionSource,
+  DiscussionTaskDraft,
   PipelineStepDef,
   PipelineTemplate,
   PreflightStepResolution,
@@ -57,19 +66,31 @@ import {
   sanitizeReviewTargets,
 } from './mission/missionUtils';
 
+export type MissionSeed =
+  | { id: number; kind: 'blank' }
+  | { id: number; kind: 'plan'; text: string }
+  | { id: number; kind: 'discussion'; draft: DiscussionTaskDraft };
+
 interface MissionControlProps {
   agents: AgentConfig[];
   roles: RolePreset[];
   pipelines: PipelineTemplate[];
+  discussions: DiscussionRoomSummary[];
   activeRun: RunRecord | null;
   workspacePath?: string;
   launcherExpanded: boolean;
   focusPromptSignal?: number;
-  prefillPrompt?: { id: number; text: string } | null;
+  missionSeed?: MissionSeed | null;
+  onConsumeMissionSeed?: () => void;
   onToggleLauncher: (open: boolean) => void;
   onCloseRun?: () => void;
   onLaunchRun: (payload: CreateRunRequest) => Promise<RunRecord>;
   onResumeRun: (runId: string, payload: ResumeRunRequest) => Promise<RunRecord>;
+  onDiscussRun: (
+    runId: string,
+    payload?: { roomId?: string; question?: string },
+  ) => Promise<DiscussionRoom>;
+  onJumpToDiscussion: (roomId: string) => void;
   onSavePipeline?: (template: Omit<PipelineTemplate, 'builtin'>) => Promise<PipelineTemplate>;
   onDeletePipeline?: (id: string) => Promise<void>;
 }
@@ -78,15 +99,19 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   agents,
   roles,
   pipelines,
+  discussions,
   activeRun,
   workspacePath,
   launcherExpanded,
   focusPromptSignal = 0,
-  prefillPrompt = null,
+  missionSeed = null,
+  onConsumeMissionSeed,
   onToggleLauncher,
   onCloseRun,
   onLaunchRun,
   onResumeRun,
+  onDiscussRun,
+  onJumpToDiscussion,
   onSavePipeline,
   onDeletePipeline,
 }) => {
@@ -112,6 +137,12 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [contextMode, setContextMode] = useState<ContextMode>('standard');
   const [advancedOptionsOpen, setAdvancedOptionsOpen] = useState<boolean>(false);
   const [prompt, setPrompt] = useState<string>('');
+  const [pendingDiscussionSource, setPendingDiscussionSource] = useState<DiscussionSource | null>(null);
+  const [pendingDiscussionWarning, setPendingDiscussionWarning] = useState<string | null>(null);
+  const [aiPlannedSteps, setAiPlannedSteps] = useState<PipelineStepDef[] | null>(null);
+  const [usingAiSteps, setUsingAiSteps] = useState<boolean>(() =>
+    Boolean(missionSeed?.kind === 'discussion' && missionSeed.draft.steps?.length),
+  );
   const [launching, setLaunching] = useState<boolean>(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [preflight, setPreflight] = useState<RunPreflightResponse | null>(null);
@@ -119,6 +150,12 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const [preflightError, setPreflightError] = useState<string | null>(null);
   const [preflightResolutions, setPreflightResolutions] = useState<Record<string, PreflightStepResolution>>({});
   const [preflightRefreshTick, setPreflightRefreshTick] = useState<number>(0);
+
+  const [discussModalOpen, setDiscussModalOpen] = useState<boolean>(false);
+  const [discussRoomId, setDiscussRoomId] = useState<string>('');
+  const [discussQuestion, setDiscussQuestion] = useState<string>('');
+  const [discussSubmitting, setDiscussSubmitting] = useState<boolean>(false);
+  const [discussError, setDiscussError] = useState<string | null>(null);
 
   const [eventFilter, setEventFilter] = useState<'all' | AgentEventType>('all');
   const [runDetailTab, setRunDetailTab] = useState<'overview' | 'logs'>('overview');
@@ -149,6 +186,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevWorkspacePathRef = useRef<string | undefined>(workspacePath);
 
   useEffect(() => {
     if (focusPromptSignal <= 0) return;
@@ -159,17 +197,73 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   }, [focusPromptSignal]);
 
   useEffect(() => {
-    if (!prefillPrompt) return;
-    setPrompt(prefillPrompt.text);
-  }, [prefillPrompt]);
+    if (!missionSeed) return;
+    setLaunchError(null);
+    setPreflightResolutions({});
+    setExpandedInstructions({});
+    if (missionSeed.kind === 'blank') {
+      setPendingDiscussionSource(null);
+      setPendingDiscussionWarning(null);
+      setAiPlannedSteps(null);
+      setUsingAiSteps(false);
+      onConsumeMissionSeed?.();
+      return;
+    }
+    if (missionSeed.kind === 'plan') {
+      setPendingDiscussionSource(null);
+      setPendingDiscussionWarning(null);
+      setAiPlannedSteps(null);
+      setUsingAiSteps(false);
+      setPrompt(missionSeed.text);
+      onConsumeMissionSeed?.();
+      return;
+    }
+    const { draft } = missionSeed;
+    setPrompt(draft.prompt);
+    setPendingDiscussionSource(draft.source);
+    setPendingDiscussionWarning(draft.warning ?? null);
+    if (draft.steps && draft.steps.length > 0) {
+      const cloned = cloneSteps(draft.steps);
+      setMode('pipeline');
+      setAiPlannedSteps(cloned);
+      setUsingAiSteps(true);
+      setSelectedPipelineId('');
+      setDraftSteps(cloned);
+    } else {
+      setAiPlannedSteps(null);
+      setUsingAiSteps(false);
+    }
+    onConsumeMissionSeed?.();
+  }, [missionSeed, onConsumeMissionSeed]);
+
+  useEffect(() => {
+    if (prevWorkspacePathRef.current === workspacePath) return;
+    prevWorkspacePathRef.current = workspacePath;
+    setPendingDiscussionSource(null);
+    setPendingDiscussionWarning(null);
+    setAiPlannedSteps(null);
+    setUsingAiSteps(false);
+    setDiscussModalOpen(false);
+  }, [workspacePath]);
+
+  useEffect(() => {
+    setDiscussModalOpen(false);
+    setDiscussError(null);
+  }, [activeRun?.id]);
 
   const selectedPipeline = useMemo(
-    () => pipelines.find((p) => p.id === selectedPipelineId) ?? null,
-    [pipelines, selectedPipelineId],
+    () => (usingAiSteps ? null : pipelines.find((p) => p.id === selectedPipelineId) ?? null),
+    [pipelines, selectedPipelineId, usingAiSteps],
   );
 
   useEffect(() => {
-    if (pipelines.length === 0) return;
+    if (
+      pipelines.length === 0 ||
+      usingAiSteps ||
+      (missionSeed?.kind === 'discussion' && Boolean(missionSeed.draft.steps?.length))
+    ) {
+      return;
+    }
     if (!selectedPipelineId) {
       const first = pipelines[0];
       setSelectedPipelineId(first.id);
@@ -185,7 +279,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     if (selectedPipeline && draftSteps.length === 0) {
       setDraftSteps(cloneSteps(selectedPipeline.steps));
     }
-  }, [pipelines, selectedPipelineId, selectedPipeline, draftSteps.length]);
+  }, [pipelines, selectedPipelineId, selectedPipeline, draftSteps.length, usingAiSteps, missionSeed]);
 
   useEffect(() => {
     if (agents.length > 0 && !agents.some((a) => a.id === entryAgentId)) {
@@ -200,6 +294,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   }, [activeRun?.events.length, activeRun?.status]);
 
   const handleSelectPipeline = (pipelineId: string) => {
+    setUsingAiSteps(false);
     setSelectedPipelineId(pipelineId);
     const tpl = pipelines.find((p) => p.id === pipelineId);
     setDraftSteps(tpl ? cloneSteps(tpl.steps) : []);
@@ -210,7 +305,26 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     setLaunchError(null);
   };
 
+  const handleSelectAiSteps = () => {
+    if (!aiPlannedSteps || aiPlannedSteps.length === 0) return;
+    setUsingAiSteps(true);
+    setSelectedPipelineId('');
+    setDraftSteps(cloneSteps(aiPlannedSteps));
+    setPreflightResolutions({});
+    setExpandedInstructions({});
+    setSaveTemplateOpen(false);
+    setTemplateError(null);
+    setLaunchError(null);
+  };
+
   const handleResetFormation = () => {
+    if (usingAiSteps && aiPlannedSteps) {
+      setDraftSteps(cloneSteps(aiPlannedSteps));
+      setPreflightResolutions({});
+      setExpandedInstructions({});
+      setLaunchError(null);
+      return;
+    }
     if (!selectedPipeline) return;
     setDraftSteps(cloneSteps(selectedPipeline.steps));
     setPreflightResolutions({});
@@ -219,12 +333,13 @@ export const MissionControl: React.FC<MissionControlProps> = ({
   };
 
   const isDraftModified = useMemo(() => {
+    if (usingAiSteps) return draftSteps.length > 0;
     if (!selectedPipeline) return draftSteps.length > 0;
     return !areStepsEqual(
       draftSteps.map(normalizeStepForSubmit),
       selectedPipeline.steps.map(normalizeStepForSubmit),
     );
-  }, [draftSteps, selectedPipeline]);
+  }, [draftSteps, selectedPipeline, usingAiSteps]);
 
   useEffect(() => {
     if (!launcherExpanded) return;
@@ -242,8 +357,8 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       void apiClient
         .preflightRun({
           mode,
-          pipelineId: mode === 'pipeline' ? selectedPipelineId || undefined : undefined,
-          customSteps: mode === 'pipeline' && isDraftModified ? normalizedDraft : undefined,
+          pipelineId: mode === 'pipeline' && !usingAiSteps ? selectedPipelineId || undefined : undefined,
+          customSteps: mode === 'pipeline' && (usingAiSteps || isDraftModified) ? normalizedDraft : undefined,
           preflightResolutions: activeResolutions.length > 0 ? activeResolutions : undefined,
           entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
           entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
@@ -277,6 +392,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
     launcherExpanded,
     mode,
     selectedPipelineId,
+    usingAiSteps,
     draftSteps,
     isDraftModified,
     preflightResolutions,
@@ -462,10 +578,11 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       );
       await onLaunchRun({
         mode,
-        pipelineId: mode === 'pipeline' ? selectedPipelineId || undefined : undefined,
-        customSteps: mode === 'pipeline' && isDraftModified ? normalizedDraft : undefined,
+        pipelineId: mode === 'pipeline' && !usingAiSteps ? selectedPipelineId || undefined : undefined,
+        customSteps: mode === 'pipeline' && (usingAiSteps || isDraftModified) ? normalizedDraft : undefined,
         preflightResolutions: activeResolutions.length > 0 ? activeResolutions : undefined,
         preflightFingerprint: preflight?.configFingerprint,
+        discussionSource: pendingDiscussionSource ?? undefined,
         entryAgentId: mode === 'dynamic' ? entryAgentId : undefined,
         entryRoleId: mode === 'dynamic' && entryRoleId ? entryRoleId : undefined,
         entryModel: mode === 'dynamic' ? entryModel.trim() || undefined : undefined,
@@ -480,6 +597,10 @@ export const MissionControl: React.FC<MissionControlProps> = ({
         autoApprove,
       });
       setPrompt('');
+      setPendingDiscussionSource(null);
+      setPendingDiscussionWarning(null);
+      setAiPlannedSteps(null);
+      setUsingAiSteps(false);
       setEntryModel('');
       setPreflightResolutions({});
       onToggleLauncher(false);
@@ -489,6 +610,64 @@ export const MissionControl: React.FC<MissionControlProps> = ({
       setLaunching(false);
     }
   };
+
+  const openDiscussModal = () => {
+    if (!activeRun) return;
+    const sourceRoomId = activeRun.discussionSource?.roomId;
+    const defaultRoomId =
+      sourceRoomId && discussions.some((d) => d.id === sourceRoomId) ? sourceRoomId : '';
+    setDiscussRoomId(defaultRoomId);
+    setDiscussQuestion('');
+    setDiscussError(null);
+    setDiscussModalOpen(true);
+  };
+
+  const handleConfirmDiscussRun = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeRun || discussSubmitting) return;
+    setDiscussSubmitting(true);
+    setDiscussError(null);
+    try {
+      await onDiscussRun(activeRun.id, {
+        roomId: discussRoomId || undefined,
+        question: discussQuestion.trim() || undefined,
+      });
+      setDiscussModalOpen(false);
+    } catch (err) {
+      setDiscussError(err instanceof Error ? err.message : '转交圆桌失败');
+    } finally {
+      setDiscussSubmitting(false);
+    }
+  };
+
+  const linkedDiscussionsForActiveRun = useMemo(() => {
+    if (!activeRun) return [] as Array<{ roomId: string; title: string; isSource: boolean; hasOpenLink: boolean }>;
+    const map = new Map<string, { roomId: string; title: string; isSource: boolean; hasOpenLink: boolean }>();
+    if (activeRun.discussionSource) {
+      const matched = discussions.find((d) => d.id === activeRun.discussionSource?.roomId);
+      map.set(activeRun.discussionSource.roomId, {
+        roomId: activeRun.discussionSource.roomId,
+        title: matched?.title || activeRun.discussionSource.title,
+        isSource: true,
+        hasOpenLink: Boolean(
+          matched?.links?.some((l) => l.runId === activeRun.id && l.status === 'open'),
+        ),
+      });
+    }
+    for (const room of discussions) {
+      const runLinks = room.links?.filter((l) => l.runId === activeRun.id) ?? [];
+      if (runLinks.length === 0) continue;
+      const existing = map.get(room.id);
+      const hasOpenLink = runLinks.some((l) => l.status === 'open');
+      map.set(room.id, {
+        roomId: room.id,
+        title: room.title,
+        isSource: existing?.isSource ?? false,
+        hasOpenLink: (existing?.hasOpenLink ?? false) || hasOpenLink,
+      });
+    }
+    return [...map.values()];
+  }, [activeRun, discussions]);
 
   const handleHitlAction = async (action: 'approve' | 'reject' | 'inject') => {
     if (!activeRun) return;
@@ -648,7 +827,7 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                   }`}
                 >
                   <GitBranch className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  动态委派
+                  单成员 / 动态委派
                 </button>
               </div>
 
@@ -726,12 +905,91 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               </div>
             )}
 
+            {/* 来自圆桌的来源与警告条（普通任务不展示、不继承） */}
+            {(pendingDiscussionSource || pendingDiscussionWarning) && (
+              <div className="space-y-2">
+                {pendingDiscussionSource && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/40 bg-[var(--accent-primary-soft)] px-3 py-2 text-xs">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2 text-[var(--text-primary)]">
+                      <MessagesSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      <span className="font-medium">来源圆桌：{pendingDiscussionSource.title}</span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {pendingDiscussionSource.messageIds.length} 条消息 · 版本 {pendingDiscussionSource.revision}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onJumpToDiscussion(pendingDiscussionSource.roomId)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-primary)] hover:underline"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        返回原圆桌
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingDiscussionSource(null);
+                          setPendingDiscussionWarning(null);
+                        }}
+                        title="清除圆桌来源关联（按普通任务创建）"
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                        清除来源
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {pendingDiscussionWarning && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-[var(--status-warning)]/45 bg-[var(--status-warning-soft)] px-3 py-2 text-xs text-[var(--status-warning)]"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span className="leading-relaxed">{pendingDiscussionWarning}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* 预设流水线卡片选择 + 本轮可视化步骤编辑器 */}
             {mode === 'pipeline' ? (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 gap-2 @xl:grid-cols-3">
+                  {aiPlannedSteps && aiPlannedSteps.length > 0 && (
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={handleSelectAiSteps}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectAiSteps();
+                        }
+                      }}
+                      className={`flex cursor-pointer items-center justify-between gap-2 rounded-[var(--radius-md)] border px-3.5 py-2.5 text-left shadow-[var(--shadow-card)] transition ${
+                        usingAiSteps
+                          ? 'border-[var(--accent-primary)] bg-[var(--accent-primary-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]'
+                      }`}
+                    >
+                      <span className="inline-flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold text-[var(--text-primary)]">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                        <span className="truncate">AI 规划步骤</span>
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          {usingAiSteps ? draftSteps.length : aiPlannedSteps.length} 步
+                        </span>
+                        {usingAiSteps && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                        )}
+                      </div>
+                    </div>
+                  )}
                   {pipelines.map((tpl) => {
-                    const selected = tpl.id === selectedPipelineId;
+                    const selected = !usingAiSteps && tpl.id === selectedPipelineId;
                     const stepCount = selected && draftSteps.length > 0 ? draftSteps.length : tpl.steps.length;
                     return (
                       <div
@@ -1064,6 +1322,34 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                 {activeRun.prompt}
               </div>
 
+              {linkedDiscussionsForActiveRun.length > 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-[var(--text-muted)]">关联圆桌:</span>
+                  {linkedDiscussionsForActiveRun.map((item) => (
+                    <button
+                      key={item.roomId}
+                      type="button"
+                      onClick={() => onJumpToDiscussion(item.roomId)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 transition hover:brightness-105 ${
+                        item.hasOpenLink
+                          ? 'border-[var(--status-warning)]/45 bg-[var(--status-warning-soft)] font-medium text-[var(--status-warning)]'
+                          : 'border-[var(--accent-primary)]/35 bg-[var(--accent-primary-soft)] text-[var(--accent-primary)]'
+                      }`}
+                    >
+                      <MessagesSquare className="h-3 w-3" />
+                      <span className="max-w-[200px] truncate">{item.title}</span>
+                      {item.isSource && (
+                        <span className="text-[10px] opacity-80">来源</span>
+                      )}
+                      {item.hasOpenLink && (
+                        <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warning)]" />
+                      )}
+                      <ExternalLink className="h-2.5 w-2.5 opacity-75" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {runTelemetry && (() => {
                 const usageView = formatUsageLabel(runTelemetry.usage);
                 const totalLogs = Math.max(runTelemetry.logEventCount, logEvents.length);
@@ -1283,6 +1569,43 @@ export const MissionControl: React.FC<MissionControlProps> = ({
               </p>
             )}
 
+            {/* 已暂停任务操作卡片（paused） */}
+            {activeRun.status === 'paused' && (
+              <div className="rounded-[var(--radius-lg)] border border-[var(--status-warning)]/55 bg-[var(--status-warning-soft)]/55 p-4 shadow-[var(--shadow-card)]">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-[var(--status-warning)]">
+                    <Pause className="h-4 w-4 shrink-0" />
+                    <span>任务已暂停</span>
+                    <span className="rounded bg-[var(--bg-canvas)]/70 px-2 py-0.5 font-mono text-[10px]">
+                      PAUSED
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={openDiscussModal}
+                      className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/45 bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary-soft)]"
+                    >
+                      <MessagesSquare className="h-3.5 w-3.5" />
+                      转交圆桌
+                    </button>
+                    <button
+                      type="button"
+                      disabled={hitlSubmitting}
+                      onClick={() => void handleHitlAction('approve')}
+                      className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--status-success)] px-3 py-1.5 text-xs font-semibold text-white transition hover:brightness-105 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      继续执行
+                    </button>
+                  </div>
+                </div>
+                <p className="mt-2 text-xs text-[var(--text-secondary)]">
+                  可点击「继续执行」直接恢复流水线，或点击「转交圆桌」带当前上下文与团队讨论方案后再带回重跑。
+                </p>
+              </div>
+            )}
+
             {/* 人工介入审批卡片（waiting_human） */}
             {activeRun.status === 'waiting_human' && (
               <div className="space-y-2.5">
@@ -1424,6 +1747,15 @@ export const MissionControl: React.FC<MissionControlProps> = ({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={hitlSubmitting}
+                              onClick={openDiscussModal}
+                              className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--accent-primary)]/45 bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--accent-primary)] transition hover:bg-[var(--accent-primary-soft)] disabled:opacity-50"
+                            >
+                              <MessagesSquare className="h-3.5 w-3.5" />
+                              转交圆桌
+                            </button>
                             {!approvalBlockedReason && (
                               <button
                                 type="button"
@@ -1468,6 +1800,120 @@ export const MissionControl: React.FC<MissionControlProps> = ({
           </>
         )}
       </div>
+      )}
+
+      {/* 转交圆桌弹层 */}
+      {discussModalOpen && activeRun && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-overlay)] p-4 backdrop-blur-xs"
+          onClick={() => !discussSubmitting && setDiscussModalOpen(false)}
+        >
+          <form
+            onSubmit={(e) => void handleConfirmDiscussRun(e)}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-[var(--radius-lg)] border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-[var(--shadow-panel)]"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <MessagesSquare className="h-4 w-4 text-[var(--accent-primary)]" />
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  转交圆桌讨论
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={discussSubmitting}
+                onClick={() => setDiscussModalOpen(false)}
+                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 p-5 text-xs">
+              <p className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                将当前任务（
+                <span className="font-medium text-[var(--text-primary)]">
+                  {activeRun.pipelineName}
+                </span>
+                ）与暂停上下文转入圆桌，讨论完成后可直接带回反馈确认重跑。
+              </p>
+
+              <div>
+                <label className="mb-1.5 block font-medium text-[var(--text-secondary)]">
+                  目标圆桌房间
+                </label>
+                <CustomSelect
+                  ariaLabel="选择目标圆桌房间"
+                  disabled={discussSubmitting}
+                  value={discussRoomId}
+                  onChange={setDiscussRoomId}
+                  options={[
+                    { value: '', label: '+ 新建圆桌房间' },
+                    ...discussions.map((d) => ({
+                      value: d.id,
+                      label: d.title,
+                      sublabel:
+                        d.id === activeRun.discussionSource?.roomId
+                          ? '原来源圆桌（默认）'
+                          : `${d.messageCount} 条消息`,
+                    })),
+                  ]}
+                />
+              </div>
+
+              <div>
+                <label className="mb-1.5 block font-medium text-[var(--text-secondary)]">
+                  补充讨论问题（可选）
+                </label>
+                <textarea
+                  rows={3}
+                  value={discussQuestion}
+                  onChange={(e) => setDiscussQuestion(e.target.value)}
+                  placeholder="例如：这一步门禁失败了，帮我看看应该改实现还是调整约束？"
+                  className="w-full resize-y rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] p-3 text-xs leading-relaxed text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </div>
+
+              {discussError && (
+                <div
+                  role="alert"
+                  className="rounded-[var(--radius-sm)] border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[var(--status-danger)]"
+                >
+                  {discussError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3 text-xs">
+              <button
+                type="button"
+                disabled={discussSubmitting}
+                onClick={() => setDiscussModalOpen(false)}
+                className="rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={discussSubmitting}
+                className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent-primary)] px-3.5 py-1.5 font-medium text-white transition hover:bg-[var(--accent-primary-hover)] disabled:opacity-50"
+              >
+                {discussSubmitting ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>转交中…</span>
+                  </>
+                ) : (
+                  <>
+                    <MessagesSquare className="h-3.5 w-3.5" />
+                    <span>进入圆桌讨论</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

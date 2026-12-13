@@ -221,6 +221,7 @@ const AgentEditorCard: React.FC<{
   const [timeoutMs, setTimeoutMs] = useState(agent.timeoutMs);
   const [enabled, setEnabled] = useState(agent.enabled);
   const [systemPrompt, setSystemPrompt] = useState(agent.systemPrompt);
+  const [capabilityNote, setCapabilityNote] = useState(agent.capabilityNote ?? '');
   const [apiBaseUrl, setApiBaseUrl] = useState(agent.apiBaseUrl ?? '');
   const [apiKeyEnv, setApiKeyEnv] = useState(agent.apiKeyEnv ?? '');
   const [model, setModel] = useState(agent.model ?? '');
@@ -249,6 +250,7 @@ const AgentEditorCard: React.FC<{
     setTimeoutMs(agent.timeoutMs);
     setEnabled(agent.enabled);
     setSystemPrompt(agent.systemPrompt);
+    setCapabilityNote(agent.capabilityNote ?? '');
     setApiBaseUrl(agent.apiBaseUrl ?? '');
     setApiKeyEnv(agent.apiKeyEnv ?? '');
     setModel(agent.model ?? '');
@@ -275,6 +277,7 @@ const AgentEditorCard: React.FC<{
       timeoutMs: Number(timeoutMs) || 60000,
       enabled: activateDesktop || enabled,
       systemPrompt,
+      capabilityNote: capabilityNote.trim(),
       model: model.trim(),
       ...(agent.driver === 'codex-cli'
         ? { reasoningEffort: reasoningEffort as unknown as CodexReasoningEffort }
@@ -509,6 +512,25 @@ const AgentEditorCard: React.FC<{
             ]}
           />
         </div>
+      </div>
+
+      {/* 能力备注（仅供 AI 规划参考） */}
+      <div className="mt-3.5">
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <label className="text-xs font-medium text-[var(--text-secondary)]">
+            能力备注
+          </label>
+          <span className="text-[11px] text-[var(--text-muted)]">
+            仅供 AI 规划流水线分工参考，不注入普通提示词
+          </span>
+        </div>
+        <input
+          type="text"
+          value={capabilityNote}
+          onChange={(e) => setCapabilityNote(e.target.value)}
+          placeholder="例如：擅长前端交互与 CSS 排查、复杂代码审查或后端重构（可留空）"
+          className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-disabled)] focus:border-[var(--border-focus)]"
+        />
       </div>
 
       {/* Codex 专属思考强度开关 */}
@@ -959,6 +981,7 @@ const CreateAgentModal: React.FC<{
   const [timeoutMs, setTimeoutMs] = useState(180000);
   const [mode, setMode] = useState<AgentExecutionMode>('real');
   const [systemPrompt, setSystemPrompt] = useState(DEFAULT_AGENT_SYSTEM_PROMPT);
+  const [capabilityNote, setCapabilityNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -992,6 +1015,7 @@ const CreateAgentModal: React.FC<{
         cooldownMs,
         timeoutMs,
         systemPrompt,
+        capabilityNote: capabilityNote.trim() || undefined,
         mode,
         enabled: true,
       });
@@ -1118,6 +1142,19 @@ const CreateAgentModal: React.FC<{
                 className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)] outline-none"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-[var(--text-secondary)]">
+              能力备注（仅供 AI 规划参考，可选）
+            </label>
+            <input
+              type="text"
+              value={capabilityNote}
+              onChange={(e) => setCapabilityNote(e.target.value)}
+              placeholder="例如：擅长前端界面、测试编写或安全审查"
+              className="w-full rounded-[var(--radius-sm)] border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+            />
           </div>
 
           {driver === 'custom-cli' ? (

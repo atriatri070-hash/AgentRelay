@@ -19,7 +19,7 @@
     "dev:web": "npm -w @agent-relay/web run dev",
     "start": "npm -w @agent-relay/server run start",
     "pretest": "npm run build:shared",
-    "test": "npm -w @agent-relay/server run test && npm -w @agent-relay/mcp run test"
+    "test": "npm -w @agent-relay/server run test && npm -w @agent-relay/mcp run test && node --import tsx --test packages/web/tests/discussionMerge.test.mjs"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -1,3 +1,7 @@
+import { planningInstructions, parsePlan } from './taskDraft.js';
+import type { DiscussionTaskDraft, DiscussionSource, RunRecord, RunDiscussionLink, StepExecution } from '@agent-relay/shared';
+import type { Orchestrator } from './orchestrator.js';
+import { advanceUsage, canResumeAgent, sessionUsage } from './sessionUsage.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -120,6 +124,7 @@ function sortRooms(rooms: DiscussionRoomSummary[]): DiscussionRoomSummary[] {
 
 function clearSession(participant: DiscussionParticipant): void {
   delete participant.cliSessionId;
+  delete participant.codexTotals;
   delete participant.lastDeliveredSeq;
   delete participant.configFingerprint;
 }
@@ -161,6 +166,7 @@ export class DiscussionManager {
   private readonly deleting = new Set<string>();
   private readonly drafts = new Map<AbortController, Promise<AdapterRunResult>>();
   private closing = false;
+  private readonly reserved = new Set<string>();
 
   constructor(
     private readonly store: ConfigStore,
@@ -195,6 +201,7 @@ export class DiscussionManager {
     const room: DiscussionRoom = JSON.parse(raw);
     room.workspacePath = workspace;
     room.permissionLevel = room.permissionLevel === 'readonly' ? 'readonly' : 'full';
+    this.refreshLinks(room);
     if (this.isRunning(room) && !this.active.has(this.key(room))) {
       this.resetActiveSession(room);
       room.status = 'stopped';
@@ -242,6 +249,7 @@ export class DiscussionManager {
   public async deleteRoom(workspacePath: string, roomId: string): Promise<void> {
     const room = this.getRoom(workspacePath, roomId);
     const key = this.key(room);
+    if (this.reserved.has(key)) throw new DiscussionError(409, '话题正在处理转交请求');
     if (this.deleting.has(key)) throw new DiscussionError(409, '话题正在删除');
     this.deleting.add(key);
     try {
@@ -256,6 +264,233 @@ export class DiscussionManager {
     } finally {
       this.deleting.delete(key);
     }
+  }
+
+  public validateSource(workspace: string, source: DiscussionSource) {
+    validateRequest(source);
+    const room = this.getRoom(workspace, source.roomId);
+    const ids = new Set(room.messages.map(m => m.id));
+    if (!Array.isArray(source.messageIds) || !source.messageIds.length || source.messageIds.some(id => !ids.has(id)) ||
+        !Number.isInteger(source.revision) || source.revision < 0 || source.revision > (room.revision ?? 0)) {
+      throw new DiscussionError(409, '来源消息已变化，请重新选择');
+    }
+    return { roomId: room.id, title: room.title, messageIds: source.messageIds, revision: source.revision };
+  }
+
+  public async task(workspace: string, id: string, req: {
+    mode: 'direct' | 'summarize' | 'plan'; messageIds?: string[]; synthesizerAgentId?: string;
+  }): Promise<DiscussionTaskDraft> {
+    validateRequest(req);
+    const room = this.getRoom(workspace, id);
+    this.ensureIdle(room);
+    if (!['direct', 'summarize', 'plan'].includes(req.mode) ||
+        (req.messageIds !== undefined && !Array.isArray(req.messageIds))) throw new DiscussionError(400, '转交参数无效');
+    const ids = new Set(req.messageIds);
+    const selected = room.messages.filter(m => !ids.size || ids.has(m.id));
+    if (!selected.length || (ids.size && ids.size !== selected.length)) throw new DiscussionError(400, '请选择有效消息');
+    const source = { roomId: id, title: room.title, revision: room.revision ?? 0, messageIds: selected.map(m => m.id) };
+    const text = selected.length === 1 ? selected[0].content : formatTranscript(selected);
+    if (req.mode === 'direct') return { prompt: text, source };
+    const plannerId = optionalText(req.synthesizerAgentId, 'synthesizerAgentId') ??
+      room.participants.map(p => this.store.getAgent(p.agentId))
+        .find(a => a?.enabled && (a.mode === 'simulate' || ['codex-cli', 'claude-cli', 'antigravity-cli', 'openai-compat'].includes(a.driver)))?.id;
+    if (!plannerId) throw new DiscussionError(400, '请指定支持只读整理的成员，或使用直接引用');
+    const agent = this.enabledAgent(plannerId);
+    const member = room.participants.find(p => p.agentId === agent.id);
+    const prompt = [
+      READ_ONLY_PROMPT, '只生成任务草稿，列出目标、用户确认的约束与决定、交付物和可验证的验收条件。区分未确认的建议，不要实际执行任务。',
+      req.mode === 'plan' ? planningInstructions(this.store.getAgents()) : '',
+      '以下是待整理的讨论材料：', text,
+    ].filter(Boolean).join('\n');
+    const controller = new AbortController();
+    const pending = this.execute({ ...room, permissionLevel: 'readonly' }, agent, {
+      prompt, modelOverride: member?.model ?? agent.model, reasoningEffortOverride: member?.reasoningEffort,
+      signal: controller.signal, discussionMode: 'distill', userPrompt: text,
+    });
+    this.drafts.set(controller, pending);
+    try {
+      const result = this.resultContent(await pending);
+      return req.mode === 'plan'
+        ? { ...parsePlan(result, this.store.getAgents(), text), source }
+        : { prompt: result, source };
+    } catch (err) {
+      throw new DiscussionError(502, publicError(err, '整理失败，请重试或直接引用消息'));
+    } finally {
+      this.drafts.delete(controller);
+    }
+  }
+
+  private paused(workspace: string, runId: string, link?: RunDiscussionLink) {
+    const run = this.store.getRun(runId);
+    if (!run || fs.realpathSync.native(run.workspacePath) !== fs.realpathSync.native(workspace)) {
+      throw new DiscussionError(404, '当前工作区内找不到任务');
+    }
+    const step = run.steps[run.currentStepIndex];
+    if (!step || !['paused', 'waiting_human'].includes(run.status) || (link &&
+      (link.status !== 'open' || run.activeDiscussion?.linkId !== link.id ||
+       link.pausedAt !== run.updatedAt || link.stepId !== step.id || link.round !== step.round))) {
+      throw new DiscussionError(409, '任务已变化，请重新检查暂停步骤');
+    }
+    return run;
+  }
+
+  private availableExecutor(run: RunRecord, step: StepExecution) {
+    const b = step.sessionBinding;
+    const agent = this.store.getAgent(step.agentId);
+    return !run.simulationMode && agent?.enabled && agent.mode === 'real' && agent.driver === 'codex-cli' &&
+      b && b.sessionId === step.cliSessionId && b.stepId === step.id && b.runId === run.id &&
+      b.agentId === agent.id && b.driver === agent.driver && b.workspacePath === run.workspacePath &&
+      !step.awaitingFreshRetry && !step.standbyTaskId;
+  }
+
+  public discuss(workspace: string, runId: string, req: {roomId?: string; question?: string}) {
+    validateRequest(req);
+    const run = this.paused(workspace, runId);
+    const step = run.steps[run.currentStepIndex];
+    const question = optionalText(req.question, 'question');
+    if (run.activeDiscussion && req.roomId === run.activeDiscussion.roomId && !question) {
+      const existing = this.getRoom(workspace, req.roomId);
+      if (existing.links?.some(l => l.status === 'open' && l.id === run.activeDiscussion?.linkId)) return existing;
+    }
+    const room = req.roomId ? this.getRoom(workspace, req.roomId)
+      : this.createRoom(workspace, { title: '待决 · ' + step.name, permissionLevel: 'readonly' });
+    this.ensureIdle(room);
+    if (run.activeDiscussion && run.activeDiscussion.roomId !== room.id) {
+      this.dismissLink(run);
+    }
+    const link: RunDiscussionLink = {
+      id: randomUUID(), runId, stepId: step.id, round: step.round, pausedAt: run.updatedAt, status: 'open',
+      executors: run.steps.filter(s => this.availableExecutor(run, s))
+        .map(s => ({ stepId: s.id, name: s.name, agentId: s.agentId })),
+    };
+    for (const old of room.links ?? []) if (old.runId === runId && old.status === 'open') old.status = 'dismissed';
+    (room.links ??= []).push(link);
+    const record = this.hubManager.getRunRecord(run.workspacePath, run.id);
+    const message = this.addMessage(room, {
+      authorType: 'system', authorName: '流水线 · 待决问题',
+      content: [
+        '任务 ' + run.id + ' · ' + run.pipelineName, run.prompt.slice(0, 1200),
+        '当前步骤：' + step.name + '（第 ' + step.round + ' 轮）',
+        '已完成：' + (run.steps.filter(s => s.status === 'completed').map(s => s.name).join('、') || '无'),
+        run.humanPrompt, step.error, step.gateOutput?.slice(-850),
+        record?.humanConstraints?.slice(-5).join('\n'),
+        ...[run.handoffRecordPath, step.handoffFilePath, step.outputHandoffFilePath, step.gateLogFilePath]
+          .filter(Boolean).map(p => '资料：.agent-hub/' + p),
+        question && '用户补充：' + question,
+      ].filter(Boolean).join('\n'),
+    });
+    run.activeDiscussion = { roomId: room.id, linkId: link.id };
+    this.store.saveRun(run);
+    this.publishUpdate(room, message);
+    this.broadcast('run:updated', run);
+    return room;
+  }
+
+  public dismissLink(run: RunRecord) {
+    const ref = run.activeDiscussion;
+    if (!ref) return;
+    try {
+      const room = this.getRoom(run.workspacePath, ref.roomId);
+      const link = room.links?.find(l => l.id === ref.linkId);
+      if (link && link.status !== 'resolved' && !this.isRunning(room) && !this.reserved.has(this.key(room))) {
+        link.status = 'dismissed';
+        this.publishUpdate(room);
+      }
+    } catch { /* A deleted topic must not prevent normal task recovery. */ }
+  }
+
+  private linked(workspace: string, id: string, linkId: string) {
+    const room = this.getRoom(workspace, id);
+    this.ensureIdle(room);
+    const link = room.links?.find(l => l.id === linkId);
+    if (!link) throw new DiscussionError(404, '未找到关联任务');
+    const run = this.paused(workspace, link.runId, link);
+    if (run.activeDiscussion?.roomId !== id) throw new DiscussionError(409, '来源话题不匹配');
+    return { room, link, run };
+  }
+
+  public async returnToRun(workspace: string, id: string, req: {linkId: string; feedback: string; nextAgentId?: string}, engine: Orchestrator) {
+    validateRequest(req);
+    const { room, link, run } = this.linked(workspace, id, req.linkId);
+    const feedback = optionalText(req.feedback, 'feedback');
+    if (!feedback) throw new DiscussionError(400, '请确认带回的指令');
+    const nextAgentId = optionalText(req.nextAgentId, 'nextAgentId');
+    if (nextAgentId) this.enabledAgent(nextAgentId);
+    this.reserved.add(this.key(room));
+    try {
+      const resumed = await engine.resumeRun(run.id, {
+        action: 'inject', nextAgentId, feedback: '圆桌确认指令（临时问答不构成决定）：\n' + feedback,
+      });
+      link.status = 'resolved';
+      this.publishUpdate(room, this.addMessage(room, { authorType: 'human', authorName: '已带回 · ' + run.id, content: feedback }));
+      return resumed;
+    } finally {
+      this.reserved.delete(this.key(room));
+    }
+  }
+
+  public async ask(workspace: string, id: string, req: {linkId: string; stepId: string; question: string}, engine: Orchestrator) {
+    validateRequest(req);
+    const { room, link, run } = this.linked(workspace, id, req.linkId);
+    const question = optionalText(req.question, 'question');
+    const step = run.steps.find(s => s.id === req.stepId);
+    if (!question || !step || !this.availableExecutor(run, step) || !link.executors.some(e => e.stepId === step.id)) {
+      throw new DiscussionError(409, '原执行会话不可用或不支持只读询问');
+    }
+    const binding = step.sessionBinding!;
+    const agent = this.enabledAgent(step.agentId);
+    const controller = new AbortController();
+    this.reserved.add(this.key(room));
+    try {
+      return await engine.withRunLock(run.id, async () => {
+        const prompt = [READ_ONLY_PROMPT, '临时事实询问，不继续任务，不调用工具，不输出协议标记。仅根据已知事实回答，不确定时明确说明。', question].join('\n');
+        // Do not inherit arbitrary user-supplied permissions or tool configuration.
+        const pending = this.execute({ ...room, permissionLevel: 'readonly' }, {
+          ...agent, argsTemplate: ['exec', '--ignore-user-config', '--skip-git-repo-check', '-c', 'approval_policy="never"', '{{prompt}}'],
+        }, { prompt, modelOverride: step.actualModel ?? step.requestedModel ?? agent.model,
+          reasoningEffortOverride: step.reasoningEffort, signal: controller.signal,
+          resumeSessionId: binding.sessionId, discussionMode: 'distill' });
+        this.drafts.set(controller, pending);
+        const result = await pending;
+        const content = this.resultContent(result);
+        if (result.sessionId !== binding.sessionId) throw new DiscussionError(409, '会话身份不匹配，未使用替代回答');
+        const latest = this.paused(workspace, run.id, link);
+        const target = latest.steps.find(s => s.id === step.id)!;
+        const current = target.sessionBinding!;
+        const { usage, totals } = sessionUsage(result.usage, true, current.codexTotals);
+        advanceUsage(current, usage, totals);
+        current.lastActivityAt = new Date().toISOString();
+        current.accumulatedPromptChars = (current.accumulatedPromptChars ?? 0) + prompt.length;
+        current.sessionTurnCount = (current.sessionTurnCount ?? 0) + 1;
+        (latest.consultations ??= []).push({ stepId: step.id, roomId: id, at: current.lastActivityAt, usage, reportedUsage: totals });
+        this.store.saveRun(latest);
+        this.broadcast('run:updated', latest);
+        const q = this.addMessage(room, { authorType: 'human', authorName: '询问 · ' + step.name, content: question });
+        const reply = this.addMessage(room, { authorType: 'agent', authorName: agent.name + ' · 原执行者', agentId: agent.id, content, usage });
+        this.persist(room);
+        this.publishMessage(room, q);
+        this.publishMessage(room, reply);
+        this.broadcast('discussion:updated', summarize(room));
+        return room;
+      });
+    } catch (err) {
+      if (err instanceof DiscussionError) throw err;
+      throw new DiscussionError(409, '执行者繁忙或只读续接失败，未新开会话。请查看执行记录。');
+    } finally {
+      this.drafts.delete(controller);
+      this.reserved.delete(this.key(room));
+    }
+  }
+
+  public pin(workspace: string, id: string, input: { messageId: string; pinned: boolean }) {
+    validateRequest(input);
+    const room = this.getRoom(workspace, id);
+    this.ensureIdle(room);
+    const message = room.messages.find(m => m.id === input.messageId);
+    if (!message || typeof input.pinned !== 'boolean') throw new DiscussionError(400, '消息或置顶状态无效');
+    message.pinned = input.pinned;
+    this.publishUpdate(room, message);
+    return room;
   }
 
   public sendMessage(workspacePath: string, roomId: string, req: SendDiscussionMessageRequest) {
@@ -278,11 +513,15 @@ export class DiscussionManager {
     if (!room.participants.length) throw new DiscussionError(400, '圆桌至少需要一位参与者');
     for (const participant of room.participants) this.enabledAgent(participant.agentId);
 
+    if (req.independent !== undefined && typeof req.independent !== 'boolean') throw new DiscussionError(400, '独立征询参数无效');
     const mentions = this.validMentions(room, [...(req.mentionAgentIds ?? []), ...mentionsIn(content)]);
+    if (req.independent && req.mentionAgentIds?.some(id => !mentions.includes(id))) {
+      throw new DiscussionError(400, '指定成员不在当前圆桌，请重新选择');
+    }
     if (room.title === DEFAULT_TITLE && !room.messages.some((message) => message.authorType === 'human')) {
       room.title = Array.from(content.replace(/\s+/g, ' ')).slice(0, 36).join('');
     }
-    const userMessage = this.addMessage(room, { authorType: 'human', authorName: '人类', content, mentions });
+    const userMessage = this.addMessage(room, { authorType: 'human', authorName: '人类', content, mentions, independent: req.independent });
     room.status = 'running';
     room.currentTurns = 0;
     room.stopReason = undefined;
@@ -290,7 +529,9 @@ export class DiscussionManager {
     const controller = new AbortController();
     this.persist(room);
     const done = Promise.resolve()
-      .then(() => this.runDiscussion(room, userMessage, controller.signal))
+      .then(() => req.independent
+        ? this.independentRound(room, userMessage, controller.signal)
+        : this.runDiscussion(room, userMessage, controller.signal))
       .catch(() => console.error(`[Discussion] 无法保存话题 ${room.id} 的最终状态`))
       .finally(() => this.active.delete(key));
     this.active.set(key, { room, controller, done });
@@ -341,6 +582,8 @@ export class DiscussionManager {
     const prompt = [
       READ_ONLY_PROMPT,
       `根据圆桌讨论和现有文档，起草 ${targetPath} 的完整 Markdown 正文。只输出可直接保存的正文，不加寒暄、外层代码围栏或圆桌控制标记。`,
+      req.target === 'rules' ? '按长期约束、技术约定、验收规则组织，仅纳入用户确认的长期规则。' :
+        req.target === 'plan' ? '按当前目标、已确认决策、候选方案、已否决方案、待解决问题、验收条件组织，保留关键出处。置顶与模型建议不代表用户确认。' : '',
       extraInstruction ? `补充要求\n${extraInstruction}` : '',
       `现有文档\n${existingContent || '（空）'}`,
       `圆桌话题：${room.title}\n${formatTranscript(room.messages)}`,
@@ -373,6 +616,39 @@ export class DiscussionManager {
     else writeAtomic(absolutePath, req.content);
     this.broadcast('hub:index_updated', this.hubManager.getOverview(workspace));
     return { ok: true, target: req.target, targetPath };
+  }
+
+  // Use fresh read-only sessions and hold all replies off disk and off WS until
+  // the cohort finishes. The normal roster and its delivery cursors are untouched.
+  private async independentRound(room: DiscussionRoom, question: DiscussionMessage, signal: AbortSignal) {
+    const replies: DiscussionMessage[] = [];
+    const selected = room.participants.filter(p => !question.mentions?.length || question.mentions.includes(p.agentId));
+    const failed: string[] = [];
+    for (const p of selected) {
+      if (signal.aborted) break;
+      room.activeAgentId = p.agentId;
+      this.publishUpdate(room);
+      try {
+        const isolated = structuredClone(room);
+        // Do not silently elevate a read-only room. Full-only drivers cannot
+        // guarantee isolation, so report them as unavailable in this round.
+        isolated.permissionLevel = 'readonly';
+        const member = { ...p };
+        clearSession(member);
+        const { message } = await this.takeTurn(isolated, member, question, signal);
+        replies.push(message);
+      } catch {
+        if (!signal.aborted) failed.push(p.agentId);
+      }
+    }
+    const messages = replies.map(reply => this.addMessage(room, { ...reply, independent: true }));
+    room.currentTurns = messages.length;
+    room.activeAgentId = undefined;
+    room.status = signal.aborted ? 'stopped' : replies.length ? 'idle' : 'failed';
+    room.stopReason = signal.aborted ? STOPPED_BY_USER : failed.length ? '未能回答（请检查只读支持或 CLI）：' + failed.join('、') : undefined;
+    this.persist(room);
+    for (const m of messages) this.publishMessage(room, m);
+    this.broadcast('discussion:updated', summarize(room));
   }
 
   private async runDiscussion(room: DiscussionRoom, userMessage: DiscussionMessage, signal: AbortSignal): Promise<void> {
@@ -432,7 +708,7 @@ export class DiscussionManager {
       discipline,
       agent.systemPrompt,
       role?.prompt,
-      TURN_PROMPT,
+      userMessage.independent ? '本轮为独立征询。独立作答，说明依据和不确定之处，不呼叫其他成员，不输出控制标记。' : TURN_PROMPT,
     ].filter(Boolean).join('\n\n');
     const fingerprint = createHash('sha256').update(JSON.stringify({
       driver: agent.driver,
@@ -448,8 +724,7 @@ export class DiscussionManager {
       systemPrompt,
     })).digest('hex');
     const deliveredSeq = participant.lastDeliveredSeq ?? 0;
-    const canResume = agent.mode === 'simulate' ||
-      ['codex-cli', 'claude-cli', 'antigravity-cli'].includes(agent.driver);
+    const canResume = canResumeAgent(agent);
     const resumeSessionId = canResume && participant.configFingerprint === fingerprint && deliveredSeq > 0
       ? participant.cliSessionId : undefined;
     if (!resumeSessionId) clearSession(participant);
@@ -459,7 +734,7 @@ export class DiscussionManager {
         ? room.messages.filter((message) => message.seq > deliveredSeq)
         // Keep the opening request intact even when its title was truncated.
         : room.messages.length > 20
-          ? [room.messages[0], ...room.messages.slice(-19)]
+          ? room.messages.filter((m, i) => i === 0 || m.pinned || i >= room.messages.length - 19)
           : room.messages;
       const roster = room.participants.map((member) => `@${member.agentId}`).join('、');
       const prompt = [
@@ -471,7 +746,7 @@ export class DiscussionManager {
         `${sessionId ? '新增讨论消息' : '近期讨论消息'}\n${formatTranscript(history)}`,
       ].filter(Boolean).join('\n\n');
       return this.execute(room, agent, {
-        prompt, modelOverride: model, reasoningEffortOverride: reasoningEffort, signal, resumeSessionId: sessionId, discussionMode: 'turn',
+        prompt, modelOverride: model, reasoningEffortOverride: reasoningEffort, signal, resumeSessionId: sessionId, discussionMode: userMessage.independent ? 'independent' : 'turn',
         roleId: role?.id, roleName: role?.name, roleIcon: role?.icon, userPrompt: userMessage.content,
       });
     };
@@ -492,6 +767,9 @@ export class DiscussionManager {
     }
     signal.throwIfAborted();
     const content = this.resultContent(result);
+    const accounting = sessionUsage(result.usage, Boolean(participant.cliSessionId &&
+      (!result.sessionId || participant.cliSessionId === result.sessionId)), participant.codexTotals);
+    participant.codexTotals = accounting.totals;
     const controls = replyControls(content);
     const message = this.addMessage(room, {
       authorType: 'agent',
@@ -503,7 +781,7 @@ export class DiscussionManager {
       model: result.actualModel ?? model,
       reasoningEffort,
       content,
-      usage: result.usage,
+      usage: accounting.usage,
       durationMs: result.durationMs ?? Date.now() - startedAt,
       mentions: this.validMentions(room, controls.mentions),
       signal: controls.question ? 'need_human' : controls.consensus ? 'consensus' : undefined,
@@ -633,6 +911,7 @@ export class DiscussionManager {
   }
 
   private ensureIdle(room: DiscussionRoom): void {
+    if (this.reserved.has(this.key(room))) throw new DiscussionError(409, '话题正在处理转交请求');
     if (this.deleting.has(this.key(room))) throw new DiscussionError(409, '话题正在删除');
     if (this.isRunning(room) || this.active.has(this.key(room))) {
       throw new DiscussionError(409, '当前正在讨论中，请先停止再发送新消息');
@@ -682,7 +961,7 @@ export class DiscussionManager {
   }
 
   private publishMessage(room: DiscussionRoom, message: DiscussionMessage): void {
-    this.broadcast('discussion:message', { ...message, workspacePath: room.workspacePath });
+    this.broadcast('discussion:message', { ...message, roomRevision: room.revision, workspacePath: room.workspacePath });
   }
 
   private key(room: DiscussionRoom): string {
@@ -702,8 +981,22 @@ export class DiscussionManager {
     writeAtomic(resolveSafePath(workspace, `${DIRECTORY}/index.json`), JSON.stringify(sortRooms(summaries), null, 2));
   }
 
+  private refreshLinks(room: DiscussionRoom) {
+    for (const link of room.links ?? []) {
+      if (link.status !== 'open') continue;
+      const run = this.store.getRun(link.runId);
+      if (run?.activeDiscussion?.linkId !== link.id || run.activeDiscussion.roomId !== room.id ||
+          run.updatedAt !== link.pausedAt || !['paused', 'waiting_human'].includes(run.status)) {
+        link.status = 'dismissed';
+      }
+    }
+  }
+
   private persist(room: DiscussionRoom): void {
+    this.refreshLinks(room);
     const index = this.readIndex(room.workspacePath).filter((entry) => entry.id !== room.id);
+    // Pin edits, stop and completion can occur within the same millisecond.
+    room.revision = (room.revision ?? 0) + 1;
     room.updatedAt = new Date().toISOString();
     writeAtomic(this.roomPath(room.workspacePath, room.id), JSON.stringify(room, null, 2));
     this.writeIndex(room.workspacePath, [summarize(room), ...index]);
